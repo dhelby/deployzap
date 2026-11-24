@@ -1,0 +1,464 @@
+import Foundation
+import ImageIO
+import zlib
+
+public struct DownloadedClientFiles: Sendable {
+    public let device: ClientDevice
+    public let confData: Data?
+    public let confQRData: Data?
+    public let vpnURIData: Data?
+    public let vpnURIQRData: Data?
+
+    public init(
+        device: ClientDevice,
+        confData: Data?,
+        confQRData: Data?,
+        vpnURIData: Data?,
+        vpnURIQRData: Data?
+    ) {
+        self.device = device
+        self.confData = confData
+        self.confQRData = confQRData
+        self.vpnURIData = vpnURIData
+        self.vpnURIQRData = vpnURIQRData
+    }
+
+    public static func isValidPNG(_ rawData: Data?) -> Bool {
+        guard let rawData, rawData.count >= 45 else { return false }
+        let data = rawData.startIndex == 0 ? rawData : Data(rawData)
+        let signature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        guard data.prefix(8).elementsEqual(signature) else { return false }
+
+        @inline(__always)
+        func readUInt32BE(_ buf: Data, at index: Int) -> UInt32 {
+            (UInt32(buf[index]) << 24)
+                | (UInt32(buf[index + 1]) << 16)
+                | (UInt32(buf[index + 2]) << 8)
+                | UInt32(buf[index + 3])
+        }
+
+        let ihdrType: [UInt8] = [0x49, 0x48, 0x44, 0x52]
+        let idatType: [UInt8] = [0x49, 0x44, 0x41, 0x54]
+        let iendType: [UInt8] = [0x49, 0x45, 0x4E, 0x44]
+        let maxCompressedBytes = 16 * 1024 * 1024
+        let maxInflatedBytes = 32 * 1024 * 1024
+        let maxDimension: UInt32 = 16384
+
+        var offset = 8
+        var chunkIndex = 0
+        var seenIHDR = false
+        var ihdrWidth: UInt32 = 0
+        var ihdrHeight: UInt32 = 0
+        var ihdrBitDepth: UInt8 = 0
+        var ihdrChannels = 0
+        var ihdrInterlace: UInt8 = 0
+        var seenIDAT = false
+        var endedIDATRun = false
+        var seenIEND = false
+        var idatCompressed = Data()
+
+        while offset < data.count {
+            if seenIEND { return false }
+            guard data.count - offset >= 12 else { return false }
+
+            let length = readUInt32BE(data, at: offset)
+            guard length <= UInt32(maxCompressedBytes),
+                  Int(length) <= data.count - offset - 12 else {
+                return false
+            }
+
+            let typeStart = offset + 4
+            let payloadStart = offset + 8
+            let payloadEnd = payloadStart + Int(length)
+            let expectedCRC = readUInt32BE(data, at: payloadEnd)
+
+            let actualCRC: UInt32 = data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return 0 }
+                let ptr = base.assumingMemoryBound(to: UInt8.self).advanced(by: typeStart)
+                return UInt32(truncatingIfNeeded: zlib.crc32(0, ptr, uInt(4 + Int(length))))
+            }
+            guard actualCRC == expectedCRC else { return false }
+
+            let typeSlice = data[typeStart ..< payloadStart]
+            if chunkIndex == 0 {
+                guard typeSlice.elementsEqual(ihdrType), length == 13 else { return false }
+                ihdrWidth = readUInt32BE(data, at: payloadStart)
+                ihdrHeight = readUInt32BE(data, at: payloadStart + 4)
+                guard ihdrWidth > 0, ihdrWidth <= maxDimension,
+                      ihdrHeight > 0, ihdrHeight <= maxDimension else {
+                    return false
+                }
+                ihdrBitDepth = data[payloadStart + 8]
+                let colorType = data[payloadStart + 9]
+                let compression = data[payloadStart + 10]
+                let filter = data[payloadStart + 11]
+                ihdrInterlace = data[payloadStart + 12]
+                switch colorType {
+                case 0:
+                    guard [1, 2, 4, 8, 16].contains(ihdrBitDepth) else { return false }
+                    ihdrChannels = 1
+                case 2:
+                    guard [8, 16].contains(ihdrBitDepth) else { return false }
+                    ihdrChannels = 3
+                case 3:
+                    guard [1, 2, 4, 8].contains(ihdrBitDepth) else { return false }
+                    ihdrChannels = 1
+                case 4:
+                    guard [8, 16].contains(ihdrBitDepth) else { return false }
+                    ihdrChannels = 2
+                case 6:
+                    guard [8, 16].contains(ihdrBitDepth) else { return false }
+                    ihdrChannels = 4
+                default:
+                    return false
+                }
+                guard compression == 0, filter == 0, ihdrInterlace <= 1 else { return false }
+                seenIHDR = true
+            } else if typeSlice.elementsEqual(ihdrType) {
+                return false
+            } else if typeSlice.elementsEqual(idatType) {
+                if endedIDATRun { return false }
+                seenIDAT = true
+                guard idatCompressed.count + Int(length) <= maxCompressedBytes else { return false }
+                idatCompressed.append(data[payloadStart ..< payloadEnd])
+            } else if typeSlice.elementsEqual(iendType) {
+                guard length == 0 else { return false }
+                seenIEND = true
+            } else if seenIDAT {
+                endedIDATRun = true
+            }
+
+            offset = payloadEnd + 4
+            chunkIndex += 1
+        }
+
+        guard seenIHDR, seenIDAT, !idatCompressed.isEmpty, seenIEND, offset == data.count else {
+            return false
+        }
+
+        // Verify the combined IDAT zlib stream decompresses cleanly to Z_STREAM_END within bounded output.
+        var stream = z_stream()
+        let initStatus = inflateInit_(&stream, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
+        guard initStatus == Z_OK else { return false }
+        defer { inflateEnd(&stream) }
+
+        var totalInflated = 0
+        var scratch = [UInt8](repeating: 0, count: 65536)
+        let zlibValid = idatCompressed.withUnsafeBytes { rawBuf -> Bool in
+            guard let srcBase = rawBuf.bindMemory(to: Bytef.self).baseAddress else { return false }
+            stream.next_in = UnsafeMutablePointer<Bytef>(mutating: srcBase)
+            stream.avail_in = uInt(idatCompressed.count)
+
+            while true {
+                let status: Int32 = scratch.withUnsafeMutableBufferPointer { dstBuf in
+                    stream.next_out = dstBuf.baseAddress
+                    stream.avail_out = uInt(dstBuf.count)
+                    return inflate(&stream, Z_NO_FLUSH)
+                }
+                let produced = scratch.count - Int(stream.avail_out)
+                totalInflated += produced
+                if totalInflated > maxInflatedBytes {
+                    return false
+                }
+                if status == Z_STREAM_END {
+                    return stream.avail_in == 0 && totalInflated > 0
+                }
+                if status != Z_OK {
+                    return false
+                }
+                if stream.avail_out != 0 && stream.avail_in == 0 {
+                    return false
+                }
+            }
+        }
+        guard zlibValid else { return false }
+
+        if ihdrInterlace == 0 {
+            let bitsPerRow = Int(ihdrWidth) * ihdrChannels * Int(ihdrBitDepth)
+            let bytesPerScanline = 1 + ((bitsPerRow + 7) / 8)
+            let expectedRawBytes = Int(ihdrHeight) * bytesPerScanline
+            guard totalInflated == expectedRawBytes else { return false }
+        }
+
+        // Decode with ImageIO to ensure the rendered image matches IHDR dimensions and produces pixel data.
+        let sourceOptions: [CFString: Any] = [
+            kCGImageSourceTypeIdentifierHint: "public.png" as CFString,
+            kCGImageSourceShouldCache: false
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary),
+              let uti = CGImageSourceGetType(source) as String?,
+              uti == "public.png",
+              CGImageSourceGetCount(source) >= 1,
+              CGImageSourceGetStatus(source) == .statusComplete,
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else {
+            return false
+        }
+        let decodeOptions: [CFString: Any] = [
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceShouldAllowFloat: false
+        ]
+        guard let image = CGImageSourceCreateImageAtIndex(source, 0, decodeOptions as CFDictionary),
+              image.width == Int(ihdrWidth),
+              image.height == Int(ihdrHeight),
+              let providerData = image.dataProvider?.data,
+              CFDataGetLength(providerData) > 0 else {
+            return false
+        }
+        return true
+    }
+
+    public var hasValidConf: Bool {
+        guard let confData,
+              let text = String(data: confData, encoding: .utf8) else {
+            return false
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && trimmed.contains("[Interface]")
+    }
+
+    public var validVpnURIString: String? {
+        guard let vpnURIData,
+              let text = String(data: vpnURIData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              text.hasPrefix("vpn://"),
+              text.count > 6 else {
+            return nil
+        }
+        return text
+    }
+
+    public var hasValidQRImage: Bool {
+        Self.isValidPNG(vpnURIQRData) || Self.isValidPNG(confQRData)
+    }
+
+    public func validate(
+        saveConf: Bool,
+        saveQRAndVpnURI: Bool,
+        throwConfigDownloadErrorOnMissingConf: Bool = false
+    ) throws {
+        let safeName = ClientDevice.sanitizeName(device.name)
+        let req = device.type.exportRequirements(saveConf: saveConf, saveQRAndVpnURI: saveQRAndVpnURI)
+        if req.requiresConf && !hasValidConf {
+            if throwConfigDownloadErrorOnMissingConf {
+                throw UserFacingError.configDownloadFailed(clientName: safeName)
+            }
+            throw UserFacingError.exportFilesMissing(clientName: safeName)
+        }
+        if req.requiresVpnURI && validVpnURIString == nil {
+            throw UserFacingError.exportFilesMissing(clientName: safeName)
+        }
+        if req.requiresQR && !hasValidQRImage {
+            throw UserFacingError.exportFilesMissing(clientName: safeName)
+        }
+    }
+}
+
+public enum LocalExporter {
+    /// Writes downloaded client files and `server-access.txt` (chmod 600) into the user's selected folder.
+    public static func exportAll(
+        config: DeployConfig,
+        language: AppLanguage,
+        finalSSHPort: Int,
+        awgProtocol: String,
+        awgPort: Int,
+        awgSubnetCIDR: String,
+        clientIPv4Whitelisted: String,
+        ufwCleanedPort22: Bool,
+        fail2banActive: Bool,
+        downloadedClients: [DownloadedClientFiles]
+    ) throws -> DeploymentResult {
+        let fm = FileManager.default
+        let baseURL = URL(fileURLWithPath: (config.exportFolderPath as NSString).expandingTildeInPath, isDirectory: true)
+        try fm.createDirectory(at: baseURL, withIntermediateDirectories: true)
+
+        var exportedArtifacts: [ExportedClientArtifact] = []
+        let clientsDir = baseURL.appendingPathComponent("clients", isDirectory: true)
+        if !downloadedClients.isEmpty && (config.saveConfFiles || config.saveQRAndVpnURI) {
+            try SecureFileWriter.ensurePrivateDirectory(at: clientsDir)
+        }
+
+        for item in downloadedClients {
+            let safeName = ClientDevice.sanitizeName(item.device.name)
+
+            // Verify every required format for this device exists and has valid non-empty content before creating folders.
+            try item.validate(saveConf: config.saveConfFiles, saveQRAndVpnURI: config.saveQRAndVpnURI)
+
+            let deviceDir = clientsDir.appendingPathComponent(safeName, isDirectory: true)
+            if config.saveConfFiles || config.saveQRAndVpnURI {
+                try SecureFileWriter.ensurePrivateDirectory(at: deviceDir)
+            }
+
+            var confPath: String?
+            var confQRPath: String?
+            var vpnURIPath: String?
+            var vpnURIQRPath: String?
+            let vpnURIContent = item.validVpnURIString
+
+            if config.saveConfFiles, item.hasValidConf, let confData = item.confData {
+                let url = deviceDir.appendingPathComponent("\(safeName).conf")
+                try SecureFileWriter.writePrivate(data: confData, to: url)
+                confPath = url.path
+            }
+
+            if config.saveQRAndVpnURI {
+                if DownloadedClientFiles.isValidPNG(item.confQRData), let qrData = item.confQRData {
+                    let url = deviceDir.appendingPathComponent("\(safeName)_conf_qr.png")
+                    try SecureFileWriter.writePrivate(data: qrData, to: url)
+                    confQRPath = url.path
+                }
+                if let validURI = vpnURIContent {
+                    let url = deviceDir.appendingPathComponent("\(safeName).vpnuri.txt")
+                    try SecureFileWriter.writePrivateText(validURI + "\n", to: url)
+                    vpnURIPath = url.path
+                }
+                if DownloadedClientFiles.isValidPNG(item.vpnURIQRData), let uriQRData = item.vpnURIQRData {
+                    let url = deviceDir.appendingPathComponent("\(safeName)_amnezia_qr.png")
+                    try SecureFileWriter.writePrivate(data: uriQRData, to: url)
+                    vpnURIQRPath = url.path
+                }
+            }
+
+            exportedArtifacts.append(
+                ExportedClientArtifact(
+                    name: safeName,
+                    deviceType: item.device.type,
+                    confPath: confPath,
+                    confQRPath: confQRPath,
+                    vpnURIPath: vpnURIPath,
+                    vpnURIQRPath: vpnURIQRPath,
+                    vpnURIContent: vpnURIContent
+                )
+            )
+        }
+
+        var accessFilePath: String?
+        if config.saveServerAccessFile {
+            let accessURL = baseURL.appendingPathComponent("server-access.txt")
+            let content = buildServerAccessSummary(
+                config: config,
+                language: language,
+                finalSSHPort: finalSSHPort,
+                awgProtocol: awgProtocol,
+                awgPort: awgPort,
+                awgSubnetCIDR: awgSubnetCIDR,
+                clientIPv4Whitelisted: clientIPv4Whitelisted,
+                ufwCleanedPort22: ufwCleanedPort22,
+                fail2banActive: fail2banActive,
+                clients: exportedArtifacts
+            )
+            try SecureFileWriter.writePrivateText(content, to: accessURL)
+            accessFilePath = accessURL.path
+        }
+
+        return DeploymentResult(
+            host: config.trimmedHost,
+            finalSSHPort: finalSSHPort,
+            rootUser: config.sshUser.trimmingCharacters(in: .whitespacesAndNewlines),
+            finalRootPassword: config.activePasswordAfterHardening,
+            awgProtocol: awgProtocol,
+            awgPort: awgPort,
+            awgSubnetCIDR: awgSubnetCIDR,
+            clientIPv4Whitelisted: clientIPv4Whitelisted,
+            ufwCleanedPort22: ufwCleanedPort22,
+            fail2banActive: fail2banActive,
+            exportDirectory: baseURL.path,
+            serverAccessFilePath: accessFilePath,
+            exportedClients: exportedArtifacts
+        )
+    }
+
+    public static func buildServerAccessSummary(
+        config: DeployConfig,
+        language: AppLanguage,
+        finalSSHPort: Int,
+        awgProtocol: String,
+        awgPort: Int,
+        awgSubnetCIDR: String,
+        clientIPv4Whitelisted: String,
+        ufwCleanedPort22: Bool,
+        fail2banActive: Bool,
+        clients: [ExportedClientArtifact]
+    ) -> String {
+        let formatter = ISO8601DateFormatter()
+        let dateStr = formatter.string(from: Date())
+        let host = config.trimmedHost
+        let user = config.sshUser.trimmingCharacters(in: .whitespacesAndNewlines)
+        let password = config.activePasswordAfterHardening
+        let sshCmd = "ssh -p \(finalSSHPort) \(user)@\(host)"
+
+        let clientLines = clients.map { art in
+            "  - \(art.name) (\(art.deviceType.label(lang: language)))"
+        }.joined(separator: "\n")
+        let extraExclusions = HardeningScripts.formatFail2banExclusions(
+            awgSubnetCIDR: awgSubnetCIDR,
+            clientIPv4: clientIPv4Whitelisted,
+            extraIgnoreIPs: config.fail2banExtraIgnoreIPs
+        )
+        let exclusionsLine = extraExclusions.isEmpty ? "127.0.0.1/8, ::1" : "127.0.0.1/8, ::1, \(extraExclusions)"
+
+        if language == .ru {
+            return """
+            ============================================================
+            DeployZap — Данные доступа к серверу и сводка настройки
+            Дата: \(dateStr)
+            ============================================================
+
+            [ДОСТУП ПО SSH]
+            Сервер (IP/Хост): \(host)
+            Пользователь:     \(user)
+            Пароль:           \(password)
+            SSH-порт:         \(finalSSHPort)
+            Команда входа:    \(sshCmd)
+
+            [AMNEZIAWG VPN]
+            Имя сервера:      \(config.serverName)
+            Протокол:         AmneziaWG \(awgProtocol)
+            UDP-порт:         \(awgPort)
+            Подсеть туннеля:  \(awgSubnetCIDR)
+            DNS клиентов:     \(config.clientDNS)
+
+            [ЗАЩИТА (UFW + FAIL2BAN)]
+            UFW порт 22:      \(ufwCleanedPort22 ? "Удалён" : "Без изменений (порт 22 активен)")
+            Fail2ban:         \(fail2banActive ? "Активен (/etc/fail2ban/jail.local)" : "Проверьте статус")
+            Правило бана:     \(config.fail2banBanTime) через UFW после \(config.fail2banMaxRetry) ошибок за \(config.fail2banFindTime)
+            Исключения:       \(exclusionsLine)
+
+            [КЛИЕНТСКИЕ КОНФИГИ (\(clients.count))]
+            \(clientLines)
+
+            Храните этот файл в защищённом месте (права доступа: 600).
+            """
+        } else {
+            return """
+            ============================================================
+            DeployZap — Server Access Credentials & Setup Summary
+            Date: \(dateStr)
+            ============================================================
+
+            [SSH ACCESS]
+            Server (IP/Host): \(host)
+            Username:         \(user)
+            Password:         \(password)
+            SSH Port:         \(finalSSHPort)
+            Connect Command:  \(sshCmd)
+
+            [AMNEZIAWG VPN]
+            Server Name:      \(config.serverName)
+            Protocol:         AmneziaWG \(awgProtocol)
+            UDP Port:         \(awgPort)
+            Tunnel Subnet:    \(awgSubnetCIDR)
+            Client DNS:       \(config.clientDNS)
+
+            [SECURITY (UFW + FAIL2BAN)]
+            UFW Port 22:      \(ufwCleanedPort22 ? "Removed" : "Unchanged (port 22 active)")
+            Fail2ban:         \(fail2banActive ? "Active (/etc/fail2ban/jail.local)" : "Check status")
+            Ban Policy:       \(config.fail2banBanTime) via UFW after \(config.fail2banMaxRetry) failures in \(config.fail2banFindTime)
+            Exclusions:       \(exclusionsLine)
+
+            [CLIENT CONFIGS (\(clients.count))]
+            \(clientLines)
+
+            Keep this file in a secure location (file mode: 600).
+            """
+        }
+    }
+}

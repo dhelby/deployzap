@@ -1,0 +1,26 @@
+# Build & Xcode / SwiftPM artifacts
+.build/
+build/
+.swiftpm/
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+*.xcuserstate
+
+# macOS & Editors
+.DS_Store
+.idea/
+.vscode/
+
+# Internal working docs & reviews
+START.md
+codeReview.md
+textEdits.md
+
+# Local exports, keys, and runtime state
+server-access.txt
+known_hosts
+server_history.json
+*.conf
+*.key
+*.vpnuri.txt
