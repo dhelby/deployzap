@@ -2,10 +2,11 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd "${ROOT_DIR}/.." && pwd)"
 APP_NAME="DeployZap"
 BUILD_DIR="${ROOT_DIR}/build"
 APP_BUNDLE="${BUILD_DIR}/${APP_NAME}.app"
-ICON_SRC="${1:-${ROOT_DIR}/Resources/AppIcon.png}"
+ICON_SRC="${1:-${REPO_ROOT}/assets/AppIcon.png}"
 
 echo "==> Building ${APP_NAME} (Release, arm64, macOS 26+)..."
 cd "${ROOT_DIR}"

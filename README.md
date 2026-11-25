@@ -31,6 +31,19 @@ Built with **Swift 6**, **SwiftUI**, and macOS Liquid Glass, DeployZap automates
 
 ---
 
+## Repository Structure
+
+```text
+deployzap/
+├── macos/      # Native macOS 26+ SwiftUI / Swift 6 app & tests
+├── windows/    # Reserved for the Windows C# / .NET solution
+├── assets/     # Shared icons and brand assets
+├── .gitignore  # Rules for Xcode/Swift, .NET/VS, macOS, and local secrets
+└── README.md
+```
+
+---
+
 ## Requirements
 
 - **Mac:** macOS 26.0+ on Apple Silicon (`arm64`)
@@ -43,10 +56,10 @@ Built with **Swift 6**, **SwiftUI**, and macOS Liquid Glass, DeployZap automates
 
 ```bash
 # Build a signed Release .app bundle for Apple Silicon (macOS 26+)
-./scripts/build_app.sh
+./macos/scripts/build_app.sh
 
 # Launch the app
-open ./build/DeployZap.app
+open ./macos/build/DeployZap.app
 ```
 
 ---
@@ -54,7 +67,7 @@ open ./build/DeployZap.app
 ## Running Tests
 
 ```bash
-swift test -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
+cd macos && swift test -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
 ```
 
 ---

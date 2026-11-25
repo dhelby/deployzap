@@ -15,7 +15,21 @@ DerivedData/
 # Internal working docs & reviews
 START.md
 codeReview.md
+codeReview_by_Kimi.md
 textEdits.md
+
+# .NET / Visual Studio (Windows)
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+TestResults/
+packages/
+*.nupkg
+publish/
 
 # Local exports, keys, and runtime state
 server-access.txt
