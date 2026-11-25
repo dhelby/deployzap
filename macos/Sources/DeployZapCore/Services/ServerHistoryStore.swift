@@ -81,6 +81,39 @@ public struct ServerHistoryEntry: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+public enum ServerHistoryStoreError: LocalizedError, Equatable, Sendable {
+    case unreadableFile(path: String, detail: String)
+    case corruptedJSON(path: String)
+    case legacyScrubFailed(path: String, detail: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unreadableFile(let path, let detail):
+            return "Failed to read server history at \(path): \(detail)"
+        case .corruptedJSON(let path):
+            return "Corrupted JSON in server history at \(path)"
+        case .legacyScrubFailed(let path, let detail):
+            return "Failed to scrub legacy passwords from \(path): \(detail)"
+        }
+    }
+}
+
+public struct ServerHistoryLoadResult: Equatable, Sendable {
+    public let entries: [ServerHistoryEntry]
+    public let loadError: ServerHistoryStoreError?
+    public let legacyScrubError: ServerHistoryStoreError?
+
+    public init(
+        entries: [ServerHistoryEntry],
+        loadError: ServerHistoryStoreError? = nil,
+        legacyScrubError: ServerHistoryStoreError? = nil
+    ) {
+        self.entries = entries
+        self.loadError = loadError
+        self.legacyScrubError = legacyScrubError
+    }
+}
+
 /// Persists up to 5 recent VPS deployment configurations (strict `0600` permissions, NEVER storing root passwords)
 /// so the user can reconnect and resume cleanly after a network drop or app restart.
 public struct ServerHistoryStore: Sendable {
@@ -100,12 +133,34 @@ public struct ServerHistoryStore: Sendable {
         }
     }
 
-    public func load() -> [ServerHistoryEntry] {
-        guard let data = try? Data(contentsOf: fileURL) else { return [] }
+    public func loadDetailed() -> ServerHistoryLoadResult {
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch let nsError as NSError {
+            if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError {
+                return ServerHistoryLoadResult(entries: [])
+            }
+            if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError,
+               underlying.domain == NSPOSIXErrorDomain && underlying.code == ENOENT {
+                return ServerHistoryLoadResult(entries: [])
+            }
+            return ServerHistoryLoadResult(
+                entries: [],
+                loadError: .unreadableFile(path: fileURL.path, detail: nsError.localizedDescription)
+            )
+        }
+
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let rawEntries = try? decoder.decode([ServerHistoryEntry].self, from: data) else {
-            return []
+        let rawEntries: [ServerHistoryEntry]
+        do {
+            rawEntries = try decoder.decode([ServerHistoryEntry].self, from: data)
+        } catch {
+            return ServerHistoryLoadResult(
+                entries: [],
+                loadError: .corruptedJSON(path: fileURL.path)
+            )
         }
 
         var hadLegacyPasswords = false
@@ -120,10 +175,19 @@ public struct ServerHistoryStore: Sendable {
 
         let sorted = Array(sanitized.sorted { $0.updatedAt > $1.updatedAt }.prefix(Self.maxEntries))
         // Auto-migrate legacy history files by immediately stripping any previously persisted passwords on disk.
+        var scrubError: ServerHistoryStoreError?
         if hadLegacyPasswords {
-            try? save(sorted)
+            do {
+                try save(sorted)
+            } catch {
+                scrubError = .legacyScrubFailed(path: fileURL.path, detail: error.localizedDescription)
+            }
         }
-        return sorted
+        return ServerHistoryLoadResult(entries: sorted, loadError: nil, legacyScrubError: scrubError)
+    }
+
+    public func load() -> [ServerHistoryEntry] {
+        loadDetailed().entries
     }
 
     @discardableResult
@@ -136,7 +200,11 @@ public struct ServerHistoryStore: Sendable {
         var sanitizedEntry = entry
         sanitizedEntry.config = entry.config.withoutPasswords()
 
-        var list = load()
+        let loaded = loadDetailed()
+        if let loadError = loaded.loadError {
+            throw loadError
+        }
+        var list = loaded.entries
         let hostKey = sanitizedEntry.displayHost.lowercased()
         list.removeAll { $0.id == sanitizedEntry.id || (!hostKey.isEmpty && $0.displayHost.lowercased() == hostKey) }
         list.insert(sanitizedEntry, at: 0)
@@ -154,7 +222,11 @@ public struct ServerHistoryStore: Sendable {
 
     @discardableResult
     public func removePersisting(id: UUID) throws -> [ServerHistoryEntry] {
-        var list = load()
+        let loaded = loadDetailed()
+        if let loadError = loaded.loadError {
+            throw loadError
+        }
+        var list = loaded.entries
         list.removeAll { $0.id == id }
         try save(list)
         return list

@@ -6,6 +6,7 @@ public enum UserFacingError: Equatable, Sendable, Error {
     case invalidIPAddress
     case hostNotFound
     case hostKeyMismatch(host: String, port: Int)
+    case knownHostsReadFailed(path: String)
     case authenticationFailed
     case connectionRefused
     case connectionTimeout
@@ -20,21 +21,26 @@ public enum UserFacingError: Equatable, Sendable, Error {
     case sshPortBlockedRolledBack(port: Int, oldPort: Int)
     case rebootRequiredBeforeResume(rebootNumber: Int)
     case rebootVerificationRequired(rebootNumber: Int)
+    case rebootStateMismatch(rebootNumber: Int, expectedState: Int, actualState: Int)
+    case incompleteInstallStateDetected
     case remoteStateReadFailed(path: String)
     case installerSignatureInvalid
     case aptRepositoryUnavailable
     case dnsUpdateFailed
     case bundledProfilesRemovalFailed
+    case fail2banVerificationFailed
     case liveAWGConfigReadFailed(file: String, field: String)
     case ufwRuleConflict(ruleNumber: Int, portSpec: String)
     case ufwVerificationFailed
     case rebootTimeout(rebootNumber: Int)
     case configDownloadFailed(clientName: String)
+    case clientStateMismatch(clientName: String)
     case exportFilesMissing(clientName: String)
     case localExportFailed(path: String)
     case unsupportedOS(String)
     case invalidConfiguration
     case cancelled
+    case sshOutputLimitExceeded
     case remoteCommandFailed(exitCode: Int32)
     case connectionOther(String)
 

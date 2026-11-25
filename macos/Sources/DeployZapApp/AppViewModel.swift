@@ -172,7 +172,11 @@ public final class AppViewModel {
 
     public init() {
         self.orchestrator = DeploymentOrchestrator(ssh: sshService)
-        self.historyEntries = historyStore.load()
+        let loaded = historyStore.loadDetailed()
+        self.historyEntries = loaded.entries
+        if loaded.loadError != nil || loaded.legacyScrubError != nil {
+            self.historyPersistenceWarning = L10n(language).historyPersistenceFailedBanner
+        }
     }
 
     // MARK: - Step Navigation & Validation
@@ -198,7 +202,7 @@ public final class AppViewModel {
             return true
         case .hardening: return config.isStep2Valid
         case .vpnConfig: return config.isStep3Valid
-        case .clientsExport: return config.isStep4Valid
+        case .clientsExport: return config.isStep4Valid && isExportFolderWritable
         case .deployment: return deploymentResult != nil
         case .summary: return true
         }
@@ -680,6 +684,10 @@ public final class AppViewModel {
         }
     }
 
+    public var isExportFolderWritable: Bool {
+        LocalExporter.isExportFolderWritable(config.exportFolderPath)
+    }
+
     public func markExportFolderEdited() {
         hasUserEditedExportFolder = true
     }
@@ -950,7 +958,8 @@ public final class AppViewModel {
         sshPortChangedInRun = entry.sshPortChanged
 
         let hasPassword = !config.currentPassword.isEmpty
-            || (resumeStage.rawValue > PipelineStageID.hardening.rawValue && !config.activePasswordAfterHardening.isEmpty)
+            || ((resumeStage.rawValue > PipelineStageID.hardening.rawValue || entry.passwordChanged)
+                && !config.activePasswordAfterHardening.isEmpty)
         if hasPassword {
             clearPendingResume(resetRunFlags: false)
             launchResumedDeployment(from: resumeStage)
@@ -958,14 +967,7 @@ public final class AppViewModel {
             // Passwords are never stored on disk — ask user to enter root password on Step 1 before resuming.
             // Keep `config.currentSSHPort` as the initial port so `previousSSHPort` survives app restarts,
             // while probing/testing SSH over the already-migrated port via `activeSSHPortOverride`.
-            let portOverride: Int?
-            if (entry.sshPortChanged || entry.hardeningCompleted),
-               resumeStage.rawValue > PipelineStageID.hardening.rawValue,
-               let targetPort = loaded.targetSSHPortNumber {
-                portOverride = targetPort
-            } else {
-                portOverride = nil
-            }
+            let portOverride = PendingResumeTarget.resolvePortOverride(for: entry, resumeStage: resumeStage)
             pendingResumeTarget = PendingResumeTarget(
                 entryID: entry.id,
                 host: loaded.trimmedHost,
@@ -1055,6 +1057,32 @@ public final class AppViewModel {
         } catch {
             historyPersistenceWarning = L10n(language).historyPersistenceFailedBanner
             historyEntries = historyStore.load()
+        }
+    }
+
+    public var activeRunningStage: PipelineStageID? {
+        if let running = stages.first(where: {
+            if case .running = $0.status { return true }
+            return false
+        }) {
+            return running.id
+        }
+        if isDeploying {
+            return stages.first(where: {
+                if case .completed = $0.status { return false }
+                return true
+            })?.id ?? .preflight
+        }
+        return nil
+    }
+
+    public func prepareForForcedTermination() {
+        if isDeploying {
+            cancelDeployment()
+        }
+        if isCleaningServer {
+            step1Task?.cancel()
+            isCleaningServer = false
         }
     }
 

@@ -3,6 +3,7 @@ import DeployZapCore
 
 struct Step5DeploymentView: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var vm: AppViewModel
 
     private var l10n: L10n { L10n(vm.language) }
@@ -135,16 +136,22 @@ struct Step5DeploymentView: View {
 
         return ZStack {
             if vm.isDeploying && vm.failedStage == nil {
-                Circle()
-                    .fill(color.opacity(0.32))
-                    .frame(width: 16, height: 16)
-                    .phaseAnimator([false, true]) { content, phase in
-                        content
-                            .scaleEffect(phase ? 1.25 : 0.75)
-                            .opacity(phase ? 0.25 : 0.85)
-                    } animation: { _ in
-                        .easeInOut(duration: 1.0)
-                    }
+                if reduceMotion {
+                    Circle()
+                        .fill(color.opacity(0.28))
+                        .frame(width: 16, height: 16)
+                } else {
+                    Circle()
+                        .fill(color.opacity(0.32))
+                        .frame(width: 16, height: 16)
+                        .phaseAnimator([false, true]) { content, phase in
+                            content
+                                .scaleEffect(phase ? 1.25 : 0.75)
+                                .opacity(phase ? 0.25 : 0.85)
+                        } animation: { _ in
+                            .easeInOut(duration: 1.0)
+                        }
+                }
             }
             Circle()
                 .fill(color)

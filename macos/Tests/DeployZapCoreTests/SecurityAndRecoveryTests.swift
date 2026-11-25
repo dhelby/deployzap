@@ -97,7 +97,7 @@ private actor MockSSHTransport: SSHTransport {
         pinnedHostKeys.remove(KnownHostsStore.hostPattern(host: host, port: port))
     }
 
-    func hasPinnedHostKey(host: String, port: Int) async -> Bool {
+    func hasPinnedHostKey(host: String, port: Int) async throws -> Bool {
         pinnedHostKeys.contains(KnownHostsStore.hostPattern(host: host, port: port))
     }
 }
@@ -141,12 +141,12 @@ struct SecurityAndRecoveryTests {
         try store.ensureFileExists()
         try SecureFileWriter.writePrivateText("203.0.113.10 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyData\n", to: fileURL)
 
-        #expect(store.hasEntry(host: "203.0.113.10", port: 22) == true)
-        #expect(store.hasEntry(host: "203.0.113.10", port: 48291) == false)
+        #expect(try store.hasEntry(host: "203.0.113.10", port: 22) == true)
+        #expect(try store.hasEntry(host: "203.0.113.10", port: 48291) == false)
 
         try store.migrateEntries(host: "203.0.113.10", fromPort: 22, toPort: 48291)
-        #expect(store.hasEntry(host: "203.0.113.10", port: 22) == true)
-        #expect(store.hasEntry(host: "203.0.113.10", port: 48291) == true)
+        #expect(try store.hasEntry(host: "203.0.113.10", port: 22) == true)
+        #expect(try store.hasEntry(host: "203.0.113.10", port: 48291) == true)
 
         let raw = try String(contentsOf: fileURL, encoding: .utf8)
         #expect(raw.contains("[203.0.113.10]:48291 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyData"))
@@ -156,8 +156,8 @@ struct SecurityAndRecoveryTests {
         #expect(perms == 0o600)
 
         try store.removeEntries(host: "203.0.113.10", port: 22)
-        #expect(store.hasEntry(host: "203.0.113.10", port: 22) == false)
-        #expect(store.hasEntry(host: "203.0.113.10", port: 48291) == true)
+        #expect(try store.hasEntry(host: "203.0.113.10", port: 22) == false)
+        #expect(try store.hasEntry(host: "203.0.113.10", port: 48291) == true)
 
         // Classify OpenSSH host key mismatch stderr
         let mismatch = UserFacingError.classifySSHStderr(
@@ -211,12 +211,12 @@ struct SecurityAndRecoveryTests {
         """ + "\n"
         try SecureFileWriter.writePrivateText(initialContent, to: fileURL)
 
-        #expect(store.hasEntry(host: "198.51.100.16", port: 22) == true)
-        #expect(store.hasEntry(host: "198.51.100.42", port: 22) == true)
+        #expect(try store.hasEntry(host: "198.51.100.16", port: 22) == true)
+        #expect(try store.hasEntry(host: "198.51.100.42", port: 22) == true)
 
         try store.removeEntries(host: "198.51.100.16", port: 22)
-        #expect(store.hasEntry(host: "198.51.100.16", port: 22) == false)
-        #expect(store.hasEntry(host: "198.51.100.42", port: 22) == true)
+        #expect(try store.hasEntry(host: "198.51.100.16", port: 22) == false)
+        #expect(try store.hasEntry(host: "198.51.100.42", port: 22) == true)
 
         let remaining = try String(contentsOf: fileURL, encoding: .utf8)
         #expect(!remaining.contains("198.51.100.16"))
@@ -669,6 +669,9 @@ struct SecurityAndRecoveryTests {
             if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
             }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
+            }
             if cmd.contains("DZ_INSTALLER_B2SUM") {
                 return SSHCommandResult(
                     exitCode: 0,
@@ -735,6 +738,9 @@ struct SecurityAndRecoveryTests {
             }
             if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
             }
             if cmd.contains("DZ_INSTALLER_B2SUM") {
                 return SSHCommandResult(
@@ -956,10 +962,14 @@ struct SecurityAndRecoveryTests {
         let mock = MockSSHTransport(pinnedInitial: [("198.51.100.16", 222)]) { _, cmd, _, _ in
             if cmd.contains("cat /root/awg/setup_state") {
                 let reads = await state.bootReads
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=\(reads >= 2 ? 2 : 0)\n", stderr: "")
+                let st = reads >= 4 ? 3 : (reads >= 2 ? 2 : 0)
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=\(st)\n", stderr: "")
             }
             if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
             }
             if cmd.contains("DZ_INSTALLER_B2SUM") {
                 return SSHCommandResult(
@@ -1061,6 +1071,9 @@ struct SecurityAndRecoveryTests {
             }
             if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
             }
             if cmd == "cat /proc/sys/kernel/random/boot_id" {
                 return SSHCommandResult(exitCode: 0, stdout: "boot-2\n", stderr: "")
@@ -1515,6 +1528,9 @@ struct SecurityAndRecoveryTests {
             if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
             }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
+            }
             if cmd.contains("DZ_INSTALLER_B2SUM") {
                 return SSHCommandResult(
                     exitCode: 0,
@@ -1561,6 +1577,9 @@ struct SecurityAndRecoveryTests {
             }
             if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
             }
             if cmd == "cat /proc/sys/kernel/random/boot_id" {
                 return SSHCommandResult(exitCode: 0, stdout: "boot-same\n", stderr: "")
@@ -1629,6 +1648,9 @@ struct SecurityAndRecoveryTests {
             if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
             }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
+            }
             if cmd == "cat /proc/sys/kernel/random/boot_id" {
                 return SSHCommandResult(exitCode: 0, stdout: "boot-2\n", stderr: "")
             }
@@ -1684,6 +1706,9 @@ struct SecurityAndRecoveryTests {
             if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
             }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
+            }
             if cmd.contains("DZ_INSTALLER_B2SUM") {
                 return SSHCommandResult(
                     exitCode: 0,
@@ -1732,6 +1757,9 @@ struct SecurityAndRecoveryTests {
             }
             if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
             }
             if cmd.contains("DZ_INSTALLER_B2SUM") {
                 return SSHCommandResult(
@@ -1798,6 +1826,9 @@ struct SecurityAndRecoveryTests {
             }
             if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
             }
             if cmd == "cat /proc/sys/kernel/random/boot_id" {
                 return SSHCommandResult(exitCode: 0, stdout: "boot-2\n", stderr: "")
@@ -3128,8 +3159,8 @@ struct SecurityAndRecoveryTests {
             if cmd.contains("cat /root/awg/setup_state") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE_ABSENT=1\n", stderr: "")
             }
-            if cmd.contains("DZ_FILE_EXISTS=1") && cmd.contains("/root/awg/manage_amneziawg.sh") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_FILE_EXISTS=1\n", stderr: "")
+            if cmd.contains("DZ_INSTALL_MANAGE=") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_INSTALL_MANAGE=1\nDZ_INSTALL_CONF=1\nDZ_INSTALL_SVC=1\nDZ_INSTALL_IFACE=1\n", stderr: "")
             }
             if cmd.contains("DZ_DNS_UPDATED") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_DNS_UPDATED=1\n", stderr: "")
@@ -3361,6 +3392,9 @@ struct SecurityAndRecoveryTests {
                 }
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_UFW_PORT22_REMOVED=1\nDZ_UFW_CLEANED=1\nDZ_F2B_ACTIVE=1\n", stderr: "")
             }
+            if cmd.contains("DZ_CLIENT_STATUS:") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_CLIENT_STATUS:iphone_1:CONF=0:PEER=0:PSK=0\n===DZ_BUNDLE_START===\n", stderr: "")
+            }
             if cmd.contains("manage_amneziawg.sh add") && cmd.contains("===DZ_BEGIN:") {
                 if await state.next6() == 1 {
                     return SSHCommandResult(exitCode: 255, stdout: "", stderr: "ssh: connect to host 203.0.113.10 port 24635: Connection refused")
@@ -3470,7 +3504,7 @@ struct SecurityAndRecoveryTests {
             )
             Issue.record("Expected immediate failure on auth error")
         } catch let err as DeploymentError {
-            #expect(err.userFacingError == .bundledProfilesRemovalFailed)
+            #expect(err.userFacingError == .authenticationFailed)
         }
         #expect(await authCalls.count == 1)
 
@@ -3488,10 +3522,12 @@ struct SecurityAndRecoveryTests {
         let bootCounter = BootCounter()
         let rebootLogMock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 24635)]) { _, cmd, _, _ in
             if cmd.contains("cat /root/awg/setup_state") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE_ABSENT=1\n", stderr: "")
+                let reads = await bootCounter.reads
+                let st = reads >= 2 ? 2 : 0
+                return SSHCommandResult(exitCode: 0, stdout: st == 0 ? "DZ_SETUP_STATE_ABSENT=1\n" : "DZ_SETUP_STATE=\(st)\n", stderr: "")
             }
-            if cmd.contains("DZ_FILE_EXISTS=") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_FILE_EXISTS=0\n", stderr: "")
+            if cmd.contains("DZ_INSTALL_MANAGE=") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_INSTALL_MANAGE=0\nDZ_INSTALL_CONF=0\nDZ_INSTALL_SVC=0\nDZ_INSTALL_IFACE=0\n", stderr: "")
             }
             if cmd.contains("DZ_INSTALLER_B2SUM") {
                 return SSHCommandResult(
@@ -3502,6 +3538,9 @@ struct SecurityAndRecoveryTests {
             }
             if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
             }
             if cmd == "cat /proc/sys/kernel/random/boot_id" {
                 let b = await bootCounter.next()
@@ -3643,5 +3682,580 @@ struct SecurityAndRecoveryTests {
         #expect(content.contains("(Reading database… 137646 files installed.)"))
         #expect(content.contains("Downloading done"))
         #expect(!content.contains("(Reading database… 5%"))
+    }
+
+    // MARK: - Package A Regression Tests (Kimi Audit 3.1-3.6, 4.2, 4.5, 4.7)
+
+    @Test("Kimi 3.1: Corrupted UTF-8 or unreadable known_hosts fails closed without enabling TOFU or erasing entries")
+    func knownHostsCorruptedUTF8FailsClosed() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapKHCorrupt-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let khURL = dir.appendingPathComponent("known_hosts")
+        // Write invalid UTF-8 bytes after a valid-looking prefix
+        let invalidBytes = Data([0xFF, 0xFE, 0x80, 0x81, 0x0A])
+        try invalidBytes.write(to: khURL)
+
+        let store = KnownHostsStore(fileURL: khURL)
+        #expect(throws: KnownHostsError.invalidUTF8(path: khURL.path)) {
+            _ = try store.hasEntry(host: "203.0.113.10", port: 22)
+        }
+        #expect(throws: KnownHostsError.invalidUTF8(path: khURL.path)) {
+            try store.migrateEntries(host: "203.0.113.10", fromPort: 22, toPort: 48291)
+        }
+        #expect(throws: KnownHostsError.invalidUTF8(path: khURL.path)) {
+            try store.removeEntries(host: "203.0.113.10", port: 22)
+        }
+
+        // File must remain completely untouched after read failures
+        let afterBytes = try Data(contentsOf: khURL)
+        #expect(afterBytes == invalidBytes)
+
+        // SSHService.inspectServer must refuse TOFU and fail cleanly with knownHostsReadFailed
+        let ssh = SSHService(knownHosts: store)
+        let creds = SSHCredentials(host: "203.0.113.10", port: 22, username: "root", password: "secret")
+        do {
+            _ = try await ssh.inspectServer(credentials: creds, allowTrustOnFirstUse: true)
+            Issue.record("Expected knownHostsReadFailed when known_hosts contains invalid UTF-8")
+        } catch let err as SSHError {
+            #expect(err.userFacingError == .knownHostsReadFailed(path: khURL.path))
+        }
+    }
+
+    @Test("Kimi 3.2: Resume on hardening boundary uses targetPort when sshPortChanged is true and handles password rotation")
+    func resumeOnHardeningBoundaryUsesTargetPort() async throws {
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.50"
+        cfg.currentSSHPort = "22"
+        cfg.currentPassword = "old-password-1"
+        cfg.changeRootPassword = true
+        cfg.newRootPassword = "new-password-2"
+        cfg.changeSSHPort = true
+        cfg.newSSHPort = "48291"
+
+        // Entry interrupted on .hardening AFTER sshPortChanged became true
+        let entry = ServerHistoryEntry(
+            status: .inProgress(stageRaw: PipelineStageID.hardening.rawValue),
+            hardeningCompleted: true,
+            passwordChanged: false,
+            sshPortChanged: true,
+            config: cfg
+        )
+        #expect(PendingResumeTarget.resolvePortOverride(for: entry, resumeStage: .hardening) == 48291)
+
+        // Orchestrator resuming at .hardening when port 22 is already closed and 48291 accepts old password -> rotates password on 48291 cleanly
+        let tempExport = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapKimi32-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempExport) }
+        cfg.exportFolderPath = tempExport.path
+        cfg.clientDNS = ""
+        cfg.clients = [ClientDevice(name: "iphone_1", type: .ios)]
+        cfg.saveConfFiles = true
+        cfg.saveQRAndVpnURI = false
+        cfg.saveServerAccessFile = false
+
+        let mock = MockSSHTransport(pinnedInitial: [("203.0.113.50", 48291)]) { creds, cmd, stdinData, _ in
+            if creds.port == 22 {
+                return SSHCommandResult(exitCode: 255, stdout: "", stderr: "ssh: connect to host 203.0.113.50 port 22: Connection refused")
+            }
+            if cmd.contains("DZ_OLD_SSH_PORT_OPEN") && creds.port == 48291 {
+                if creds.password == "old-password-1" {
+                    return SSHCommandResult(exitCode: 0, stdout: "DZ_OLD_SSH_PORT_OPEN=0\nDZ_OK\n", stderr: "")
+                }
+                return SSHCommandResult(exitCode: 255, stdout: "", stderr: "Permission denied")
+            }
+            if cmd == "chpasswd" {
+                let raw = stdinData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                #expect(raw == "root:new-password-2\n")
+                #expect(creds.port == 48291)
+                return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+            }
+            if cmd.contains("cat /root/awg/setup_state") {
+                #expect(creds.port == 48291)
+                #expect(creds.password == "new-password-2")
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE_ABSENT=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_INSTALL_MANAGE=") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_INSTALL_MANAGE=1\nDZ_INSTALL_CONF=1\nDZ_INSTALL_SVC=1\nDZ_INSTALL_IFACE=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_BUNDLED_REMOVED") {
+                return SSHCommandResult(exitCode: 1, stdout: "", stderr: "stop-at-stage5")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        do {
+            _ = try await DeploymentOrchestrator(ssh: mock, timing: fastTiming).run(
+                config: cfg,
+                currentLanguage: { .en },
+                startFromStage: .hardening,
+                callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected stop at postHardening")
+        } catch let err as DeploymentError {
+            if case .remoteStepFailed(let stage, _) = err {
+                #expect(stage == .postHardening)
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+        let chpasswdCalls = await mock.calls.filter { $0.command == "chpasswd" }
+        #expect(chpasswdCalls.count == 1)
+        #expect(chpasswdCalls.first?.port == 48291)
+    }
+
+    @Test("Kimi 3.3 & 3.4: Reboot requires expected setup_state, rejects empty boot_id, and requires full install markers")
+    func rebootPostconditionsAndStrictCompletedInstallProbe() async throws {
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.55"
+        cfg.currentPassword = "pw"
+        cfg.changeRootPassword = false
+        cfg.changeSSHPort = false
+        cfg.clientDNS = ""
+
+        // Case 1: Empty boot_id must be rejected cleanly
+        let emptyBootMock = MockSSHTransport(pinnedInitial: [("203.0.113.55", 22)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE_ABSENT=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_INSTALL_MANAGE=") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_INSTALL_MANAGE=0\nDZ_INSTALL_CONF=0\nDZ_INSTALL_SVC=0\nDZ_INSTALL_IFACE=0\n", stderr: "")
+            }
+            if cmd.contains("DZ_INSTALLER_B2SUM") {
+                return SSHCommandResult(exitCode: 0, stdout: "SCRIPT_VERSION=\"6.3.8\"\nDZ_INSTALLER_B2SUM=\(realBivlkedV637Blake2bHex)\n===DZ_MINISIG_BEGIN===\n\(realBivlkedV637Minisig)\n===DZ_MINISIG_END===\n", stderr: "")
+            }
+            if cmd == "cat /proc/sys/kernel/random/boot_id" {
+                return SSHCommandResult(exitCode: 0, stdout: "   \n", stderr: "")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
+        }
+        do {
+            _ = try await DeploymentOrchestrator(ssh: emptyBootMock, timing: fastTiming).run(
+                config: cfg, currentLanguage: { .en }, startFromStage: .baseStep1Reboot1, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected remoteStateReadFailed on empty boot_id")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .remoteStateReadFailed(path: "/proc/sys/kernel/random/boot_id"))
+        }
+
+        // Case 2: New boot_id arrives, but setup_state remained 1 (< expected 2) -> rebootStateMismatch!
+        actor BootPolls {
+            var count = 0
+            func next() -> Int { count += 1; return count }
+        }
+        let polls = BootPolls()
+        let staleStateMock = MockSSHTransport(pinnedInitial: [("203.0.113.55", 22)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_INSTALLER_B2SUM") {
+                return SSHCommandResult(exitCode: 0, stdout: "SCRIPT_VERSION=\"6.3.8\"\nDZ_INSTALLER_B2SUM=\(realBivlkedV637Blake2bHex)\n===DZ_MINISIG_BEGIN===\n\(realBivlkedV637Minisig)\n===DZ_MINISIG_END===\n", stderr: "")
+            }
+            if cmd == "cat /proc/sys/kernel/random/boot_id" {
+                let n = await polls.next()
+                return SSHCommandResult(exitCode: 0, stdout: n == 1 ? "boot-before\n" : "boot-after\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
+            }
+            if cmd.contains("bash /root/deployzap/install_amneziawg.sh") {
+                return SSHCommandResult(exitCode: 255, stdout: "Reboot initiated\n", stderr: "Connection closed by remote host")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
+        }
+        do {
+            _ = try await DeploymentOrchestrator(ssh: staleStateMock, timing: fastTiming).run(
+                config: cfg, currentLanguage: { .en }, startFromStage: .baseStep1Reboot1, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected rebootStateMismatch when boot_id changes without expected setup_state")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .rebootStateMismatch(rebootNumber: 1, expectedState: 2, actualState: 1))
+        }
+
+        // Case 3: manage_amneziawg.sh exists without active service/awg0.conf -> incompleteInstallStateDetected
+        let partialMock = MockSSHTransport(pinnedInitial: [("203.0.113.55", 22)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE_ABSENT=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_INSTALL_MANAGE=") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_INSTALL_MANAGE=1\nDZ_INSTALL_CONF=1\nDZ_INSTALL_SVC=0\nDZ_INSTALL_IFACE=0\n", stderr: "")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        do {
+            _ = try await DeploymentOrchestrator(ssh: partialMock, timing: fastTiming).run(
+                config: cfg, currentLanguage: { .en }, startFromStage: .baseFinalize, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected incompleteInstallStateDetected when manage script exists without active service")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .incompleteInstallStateDetected)
+        }
+    }
+
+    @Test("Kimi 3.5: Stage 6 exit-255 verifies live peers, catches PSK/file mismatches, and creates only missing clients")
+    func idempotentClientAddRecoveryOnExit255() async throws {
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.60"
+        cfg.currentPassword = "pw"
+        cfg.changeRootPassword = false
+        cfg.changeSSHPort = false
+        cfg.clientDNS = ""
+        cfg.disablePSK = false
+        cfg.saveConfFiles = true
+        cfg.saveQRAndVpnURI = false
+        cfg.saveServerAccessFile = false
+        cfg.clients = [
+            ClientDevice(name: "iphone_1", type: .ios),
+            ClientDevice(name: "router_1", type: .router)
+        ]
+
+        @Sendable func bundleBlock(_ name: String, confText: String) -> String {
+            let b64 = Data(confText.utf8).base64EncodedString()
+            return """
+            ===DZ_BEGIN:\(name):conf===
+            \(b64)
+            ===DZ_END:\(name):conf===
+            """
+        }
+
+        // Case 1: exit 255 after BOTH clients were actually created -> verify finds both, exports without re-running add!
+        let export1 = FileManager.default.temporaryDirectory.appendingPathComponent("DeployZap35A-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: export1) }
+        cfg.exportFolderPath = export1.path
+
+        let mockBothCreated = MockSSHTransport(pinnedInitial: [("203.0.113.60", 22)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE_ABSENT=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_INSTALL_MANAGE=") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_INSTALL_MANAGE=1\nDZ_INSTALL_CONF=1\nDZ_INSTALL_SVC=1\nDZ_INSTALL_IFACE=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_BUNDLED_REMOVED") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_BUNDLED_REMOVED=1\nDZ_AWG_ADDR=10.9.9.1/24\nDZ_AWG_PORT=39743\nDZ_AWG_PROTO=3.1\nDZ_UFW_ACTIVE=1\nDZ_UFW_PORT22_PRESENT=0\nDZ_F2B_ACTIVE=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_UFW_CLEANED=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_UFW_CLEANED=1\nDZ_F2B_ACTIVE=1\n", stderr: "")
+            }
+            if cmd.contains("manage_amneziawg.sh add") {
+                return SSHCommandResult(exitCode: 255, stdout: "", stderr: "Connection reset by peer")
+            }
+            if cmd.contains("DZ_CLIENT_STATUS:") {
+                let out = """
+                DZ_CLIENT_STATUS:iphone_1:CONF=1:PEER=1:PSK=1
+                DZ_CLIENT_STATUS:router_1:CONF=1:PEER=1:PSK=1
+                ===DZ_BUNDLE_START===
+                \(bundleBlock("iphone_1", confText: "[Interface]\nPrivateKey = A\nPresharedKey = P1\n"))
+                \(bundleBlock("router_1", confText: "[Interface]\nPrivateKey = B\nPresharedKey = P2\n"))
+                """
+                return SSHCommandResult(exitCode: 0, stdout: out, stderr: "")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        let res1 = try await DeploymentOrchestrator(ssh: mockBothCreated, timing: fastTiming).run(
+            config: cfg, currentLanguage: { .en }, startFromStage: .postHardening, callbacks: makeNoopCallbacks()
+        )
+        #expect(res1.exportedClients.count == 2)
+        let addCalls1 = await mockBothCreated.calls.filter { $0.command.contains("manage_amneziawg.sh add") }
+        #expect(addCalls1.count == 1)
+
+        // Case 2: Pre-existing profile has PSK=0 while disablePSK == false -> throws clientStateMismatch instead of exporting stale files
+        let mockMismatch = MockSSHTransport(pinnedInitial: [("203.0.113.60", 22)]) { _, cmd, _, _ in
+            if cmd.contains("DZ_AWG_ADDR=") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_AWG_ADDR=10.9.9.1/24\nDZ_AWG_PORT=39743\nDZ_AWG_PROTO=3.1\nDZ_UFW_ACTIVE=1\nDZ_UFW_PORT22_PRESENT=0\nDZ_F2B_ACTIVE=1\n", stderr: "")
+            }
+            if cmd.contains("manage_amneziawg.sh add") {
+                return SSHCommandResult(exitCode: 255, stdout: "", stderr: "Connection closed by remote host")
+            }
+            if cmd.contains("DZ_CLIENT_STATUS:") {
+                let out = """
+                DZ_CLIENT_STATUS:iphone_1:CONF=1:PEER=1:PSK=0
+                DZ_CLIENT_STATUS:router_1:CONF=0:PEER=0:PSK=0
+                ===DZ_BUNDLE_START===
+                \(bundleBlock("iphone_1", confText: "[Interface]\nPrivateKey = A\n"))
+                """
+                return SSHCommandResult(exitCode: 0, stdout: out, stderr: "")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        do {
+            _ = try await DeploymentOrchestrator(ssh: mockMismatch, timing: fastTiming).run(
+                config: cfg, currentLanguage: { .en }, startFromStage: .clientsAndExport, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected clientStateMismatch on PSK mismatch")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .clientStateMismatch(clientName: "iphone_1"))
+        }
+
+        // Case 3: Only first client created before drop -> adds ONLY second client ("router_1") and exports both
+        let export3 = FileManager.default.temporaryDirectory.appendingPathComponent("DeployZap35C-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: export3) }
+        cfg.exportFolderPath = export3.path
+
+        actor PartialState {
+            var addCount = 0
+            func nextAdd() -> Int { addCount += 1; return addCount }
+        }
+        let partialState = PartialState()
+        let mockPartial = MockSSHTransport(pinnedInitial: [("203.0.113.60", 22)]) { _, cmd, _, _ in
+            if cmd.contains("DZ_AWG_ADDR=") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_AWG_ADDR=10.9.9.1/24\nDZ_AWG_PORT=39743\nDZ_AWG_PROTO=3.1\nDZ_UFW_ACTIVE=1\nDZ_UFW_PORT22_PRESENT=0\nDZ_F2B_ACTIVE=1\n", stderr: "")
+            }
+            if cmd.contains("manage_amneziawg.sh add") {
+                if await partialState.nextAdd() == 1 {
+                    return SSHCommandResult(exitCode: 255, stdout: "", stderr: "Connection reset")
+                }
+                #expect(cmd.contains("'router_1'"))
+                #expect(!cmd.contains("'iphone_1'"))
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: "===DZ_BUNDLE_START===\n\(bundleBlock("router_1", confText: "[Interface]\nPrivateKey = B\nPresharedKey = P2\n"))\n",
+                    stderr: ""
+                )
+            }
+            if cmd.contains("DZ_CLIENT_STATUS:") {
+                let out = """
+                DZ_CLIENT_STATUS:iphone_1:CONF=1:PEER=1:PSK=1
+                DZ_CLIENT_STATUS:router_1:CONF=0:PEER=0:PSK=0
+                ===DZ_BUNDLE_START===
+                \(bundleBlock("iphone_1", confText: "[Interface]\nPrivateKey = A\nPresharedKey = P1\n"))
+                """
+                return SSHCommandResult(exitCode: 0, stdout: out, stderr: "")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        let res3 = try await DeploymentOrchestrator(ssh: mockPartial, timing: fastTiming).run(
+            config: cfg, currentLanguage: { .en }, startFromStage: .clientsAndExport, callbacks: makeNoopCallbacks()
+        )
+        #expect(res3.exportedClients.map(\.name) == ["iphone_1", "router_1"])
+    }
+
+    @Test("Kimi 3.6, 4.2, 4.5, 4.7: Termination guard, SSH CancellationError, corrupted history lock, and strict Stage 4/5 postconditions")
+    func terminationGuardSSHCancelHistoryLockAndStrictPostconditions() async throws {
+        // Kimi 3.6: TerminationGuardPolicy
+        #expect(TerminationGuardPolicy.shouldPromptBeforeExit(isDeploying: true, isCleaningServer: false) == true)
+        #expect(TerminationGuardPolicy.shouldPromptBeforeExit(isDeploying: false, isCleaningServer: true) == true)
+        #expect(TerminationGuardPolicy.shouldPromptBeforeExit(isDeploying: false, isCleaningServer: false) == false)
+        let ru = L10n(.ru)
+        #expect(!ru.quitDuringDeploymentTitle.isEmpty)
+        #expect(ru.quitDuringDeploymentMessage(stageTitle: "Установка").contains("Установка"))
+
+        // Kimi 4.5: Corrupted server_history.json blocks upsert/remove without destroying existing bytes
+        let histDir = FileManager.default.temporaryDirectory.appendingPathComponent("DeployZapHist-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: histDir) }
+        try FileManager.default.createDirectory(at: histDir, withIntermediateDirectories: true)
+        let histURL = histDir.appendingPathComponent("server_history.json")
+        let corruptPayload = Data("{broken-json".utf8)
+        try corruptPayload.write(to: histURL)
+
+        let store = ServerHistoryStore(fileURL: histURL)
+        let detailed = store.loadDetailed()
+        #expect(detailed.entries.isEmpty)
+        #expect(detailed.loadError == .corruptedJSON(path: histURL.path))
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.70"
+        let entry = ServerHistoryEntry(status: .completed, hardeningCompleted: true, config: cfg)
+        #expect(throws: ServerHistoryStoreError.corruptedJSON(path: histURL.path)) {
+            _ = try store.upsertPersisting(entry)
+        }
+        #expect(try Data(contentsOf: histURL) == corruptPayload)
+
+        // Kimi 4.2: Real SSHService cancellation throws CancellationError even when process terminates
+        let sshDir = FileManager.default.temporaryDirectory.appendingPathComponent("DeployZapSSHCancel-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: sshDir) }
+        let ssh = SSHService(knownHosts: KnownHostsStore(fileURL: sshDir.appendingPathComponent("known_hosts")))
+        let cancelTask = Task {
+            try await ssh.runProcess(
+                executableURL: URL(fileURLWithPath: "/bin/sleep"),
+                arguments: ["5"],
+                environment: ProcessInfo.processInfo.environment
+            )
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        cancelTask.cancel()
+        do {
+            _ = try await cancelTask.value
+            Issue.record("Expected CancellationError when SSH process Task is cancelled")
+        } catch is CancellationError {
+            // Expected
+        }
+
+        // Kimi 4.7: finalizeBaseArtifacts rejects non-zero exit with empty DNS, and Stage 5b rejects missing DZ_F2B_ACTIVE=1
+        cfg.currentPassword = "pw"
+        cfg.changeRootPassword = false
+        cfg.changeSSHPort = false
+        cfg.clientDNS = ""
+        let finalizeFailMock = MockSSHTransport(pinnedInitial: [("203.0.113.70", 22)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE_ABSENT=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_INSTALL_MANAGE=") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_INSTALL_MANAGE=1\nDZ_INSTALL_CONF=1\nDZ_INSTALL_SVC=1\nDZ_INSTALL_IFACE=1\n", stderr: "")
+            }
+            if cmd.contains("pending_reboot_1_boot_id") {
+                return SSHCommandResult(exitCode: 1, stdout: "", stderr: "rm failed")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        do {
+            _ = try await DeploymentOrchestrator(ssh: finalizeFailMock, timing: fastTiming).run(
+                config: cfg, currentLanguage: { .en }, startFromStage: .baseFinalize, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected failure when finalizeBaseArtifacts fails with empty DNS")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .remoteCommandFailed(exitCode: 1))
+        }
+
+        let f2bFailMock = MockSSHTransport(pinnedInitial: [("203.0.113.70", 22)]) { _, cmd, _, _ in
+            if cmd.contains("DZ_BUNDLED_REMOVED") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_BUNDLED_REMOVED=1\nDZ_AWG_ADDR=10.9.9.1/24\nDZ_AWG_PORT=39743\nDZ_AWG_PROTO=3.1\nDZ_UFW_ACTIVE=1\nDZ_UFW_PORT22_PRESENT=0\nDZ_F2B_ACTIVE=0\n", stderr: "")
+            }
+            if cmd.contains("DZ_UFW_CLEANED=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_UFW_CLEANED=1\n", stderr: "")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        do {
+            _ = try await DeploymentOrchestrator(ssh: f2bFailMock, timing: fastTiming).run(
+                config: cfg, currentLanguage: { .en }, startFromStage: .postHardening, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected fail2banVerificationFailed when DZ_F2B_ACTIVE=1 is absent")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .fail2banVerificationFailed)
+        }
+    }
+
+    // MARK: - Package B Regression Tests (Kimi 4.3, 4.6, UX & Local Improvements)
+
+    @Test("Kimi 4.3: SSHLineStreamCollector and SSHService enforce bounded stdout/stderr output caps")
+    func boundedSSHOutputCaps() async throws {
+        actor HitCounter {
+            var count = 0
+            func inc() { count += 1 }
+        }
+        let hits = HitCounter()
+
+        // 1. Total output byte limit
+        let outCapCollector = SSHLineStreamCollector(maxOutputBytes: 64, maxLineBufferBytes: 1024, onLine: nil) {
+            Task { await hits.inc() }
+        }
+        outCapCollector.appendStdout(Data(repeating: 0x41, count: 40))
+        #expect(outCapCollector.didExceedLimit == false)
+        outCapCollector.appendStdout(Data(repeating: 0x42, count: 40))
+        #expect(outCapCollector.didExceedLimit == true)
+        #expect(outCapCollector.finish().stdout.utf8.count == 64)
+
+        // 2. Single unbounded line buffer limit (without newlines)
+        let lineCapCollector = SSHLineStreamCollector(maxOutputBytes: 4096, maxLineBufferBytes: 32, onLine: { _ in }) {}
+        lineCapCollector.appendStderr(Data(repeating: 0x43, count: 40))
+        #expect(lineCapCollector.didExceedLimit == true)
+
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(await hits.count == 1)
+
+        // 3. Real process exceeding 16 MB default cap terminates cleanly with .sshOutputLimitExceeded
+        let sshDir = FileManager.default.temporaryDirectory.appendingPathComponent("DeployZapOutCap-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: sshDir) }
+        let ssh = SSHService(knownHosts: KnownHostsStore(fileURL: sshDir.appendingPathComponent("known_hosts")))
+        do {
+            _ = try await ssh.runProcess(
+                executableURL: URL(fileURLWithPath: "/usr/bin/yes"),
+                arguments: ["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"],
+                environment: ProcessInfo.processInfo.environment
+            )
+            Issue.record("Expected sshOutputLimitExceeded from unbounded output stream")
+        } catch let err as SSHError {
+            #expect(err.userFacingError == .sshOutputLimitExceeded)
+        }
+    }
+
+    @Test("Kimi 4.6 & UX: Transactional LocalExporter leaves zero partial files, validates writeability, and snapshots DeploymentResult")
+    func transactionalExportWriteabilityAndImmutableResult() throws {
+        let baseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapTxExport-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+        try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+
+        let exportDir = baseDir.appendingPathComponent("out", isDirectory: true)
+        #expect(LocalExporter.isExportFolderWritable(exportDir.path) == true)
+
+        // Existing regular file cannot serve as an export directory
+        let regularFile = baseDir.appendingPathComponent("not-a-dir")
+        try Data("x".utf8).write(to: regularFile)
+        #expect(LocalExporter.isExportFolderWritable(regularFile.path) == false)
+        #expect(LocalExporter.isExportFolderWritable("") == false)
+
+        // Case 1: 1st client valid, 2nd client missing PNG -> destination directory must remain non-existent/empty
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.80"
+        cfg.serverName = "Immutable Snapshot VPS"
+        cfg.fail2banBanTime = "6m"
+        cfg.fail2banFindTime = "1h"
+        cfg.fail2banMaxRetry = 3
+        cfg.fail2banExtraIgnoreIPs = "198.51.100.4"
+        cfg.exportFolderPath = exportDir.path
+        cfg.saveServerAccessFile = true
+        cfg.saveConfFiles = true
+        cfg.saveQRAndVpnURI = true
+
+        let d1 = ClientDevice(name: "iphone_1", type: .ios)
+        let d2 = ClientDevice(name: "android_2", type: .android)
+        let validConf = Data("[Interface]\nPrivateKey = MOCK\n".utf8)
+        let validURI = Data("vpn://TEST_URI\n".utf8)
+        let validPNG = makeValidTestPNG()
+
+        let partialBatch = [
+            DownloadedClientFiles(device: d1, confData: validConf, confQRData: validPNG, vpnURIData: validURI, vpnURIQRData: validPNG),
+            DownloadedClientFiles(device: d2, confData: validConf, confQRData: nil, vpnURIData: validURI, vpnURIQRData: Data("corrupt-png".utf8))
+        ]
+        #expect(throws: UserFacingError.exportFilesMissing(clientName: "android_2")) {
+            _ = try LocalExporter.exportAll(
+                config: cfg,
+                language: .en,
+                finalSSHPort: 48291,
+                awgProtocol: "3.1",
+                awgPort: 39743,
+                awgSubnetCIDR: "10.9.9.0/24",
+                clientIPv4Whitelisted: "198.51.100.1",
+                ufwCleanedPort22: true,
+                fail2banActive: true,
+                downloadedClients: partialBatch
+            )
+        }
+        #expect(!FileManager.default.fileExists(atPath: exportDir.path))
+
+        // Case 2: Valid batch populates immutable DeploymentResult snapshot fields
+        let validBatch = [
+            DownloadedClientFiles(device: d1, confData: validConf, confQRData: validPNG, vpnURIData: validURI, vpnURIQRData: validPNG)
+        ]
+        let res = try LocalExporter.exportAll(
+            config: cfg,
+            language: .ru,
+            finalSSHPort: 48291,
+            awgProtocol: "3.1",
+            awgPort: 39743,
+            awgSubnetCIDR: "10.9.9.0/24",
+            clientIPv4Whitelisted: "198.51.100.1",
+            ufwCleanedPort22: true,
+            fail2banActive: true,
+            downloadedClients: validBatch
+        )
+        #expect(res.serverName == "Immutable Snapshot VPS")
+        #expect(res.fail2banBanTime == "6m")
+        #expect(res.fail2banFindTime == "1h")
+        #expect(res.fail2banMaxRetry == 3)
+        #expect(res.fail2banExtraIgnoreIPs == "198.51.100.4")
+        #expect(res.savedConfFiles == true)
+        #expect(res.savedQRAndVpnURI == true)
+        #expect(FileManager.default.fileExists(atPath: exportDir.appendingPathComponent("server-access.txt").path))
+        // Ensure no staging directories leaked
+        let items = try FileManager.default.contentsOfDirectory(atPath: exportDir.path)
+        #expect(!items.contains { $0.hasPrefix(".deployzap-staging-") })
     }
 }

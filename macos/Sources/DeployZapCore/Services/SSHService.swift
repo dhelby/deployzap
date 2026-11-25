@@ -58,7 +58,7 @@ public protocol SSHTransport: Sendable {
 
     func migrateHostKey(host: String, fromPort: Int, toPort: Int) async throws
     func resetHostKey(host: String, port: Int) async throws
-    func hasPinnedHostKey(host: String, port: Int) async -> Bool
+    func hasPinnedHostKey(host: String, port: Int) async throws -> Bool
 }
 
 public extension SSHTransport {
@@ -98,16 +98,28 @@ public actor SSHService: SSHTransport {
         self.knownHosts = knownHosts
     }
 
-    public func hasPinnedHostKey(host: String, port: Int) async -> Bool {
-        knownHosts.hasEntry(host: host, port: port)
+    public func hasPinnedHostKey(host: String, port: Int) async throws -> Bool {
+        do {
+            return try knownHosts.hasEntry(host: host, port: port)
+        } catch {
+            throw SSHError.userFacing(.knownHostsReadFailed(path: knownHosts.fileURL.path), rawDetail: error.localizedDescription)
+        }
     }
 
     public func migrateHostKey(host: String, fromPort: Int, toPort: Int) async throws {
-        try knownHosts.migrateEntries(host: host, fromPort: fromPort, toPort: toPort)
+        do {
+            try knownHosts.migrateEntries(host: host, fromPort: fromPort, toPort: toPort)
+        } catch let err as KnownHostsError {
+            throw SSHError.userFacing(.knownHostsReadFailed(path: knownHosts.fileURL.path), rawDetail: err.localizedDescription)
+        }
     }
 
     public func resetHostKey(host: String, port: Int) async throws {
-        try knownHosts.removeEntries(host: host, port: port)
+        do {
+            try knownHosts.removeEntries(host: host, port: port)
+        } catch let err as KnownHostsError {
+            throw SSHError.userFacing(.knownHostsReadFailed(path: knownHosts.fileURL.path), rawDetail: err.localizedDescription)
+        }
     }
 
     /// Quotes `UserKnownHostsFile` with OpenSSH double-quotes so macOS paths containing spaces
@@ -170,9 +182,7 @@ public actor SSHService: SSHTransport {
         let askpassURL = try createEphemeralAskpassScript()
         defer { try? FileManager.default.removeItem(at: askpassURL) }
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        process.arguments = Self.buildSSHArguments(
+        let args = Self.buildSSHArguments(
             credentials: credentials,
             knownHostsPath: knownHosts.fileURL.path,
             connectTimeoutSeconds: connectTimeoutSeconds,
@@ -187,7 +197,29 @@ public actor SSHService: SSHTransport {
         env["DISPLAY"] = "deployzap:0"
         env["DZ_SSH_PASS"] = credentials.password
         env["LC_ALL"] = "C.UTF-8"
-        process.environment = env
+
+        return try await runProcess(
+            executableURL: URL(fileURLWithPath: "/usr/bin/ssh"),
+            arguments: args,
+            environment: env,
+            stdinData: stdinData,
+            onOutputLine: onOutputLine
+        )
+    }
+
+    internal func runProcess(
+        executableURL: URL,
+        arguments: [String],
+        environment: [String: String],
+        stdinData: Data? = nil,
+        onOutputLine: (@Sendable (String) -> Void)? = nil
+    ) async throws -> SSHCommandResult {
+        try Task.checkCancellation()
+
+        let process = Process()
+        process.executableURL = executableURL
+        process.arguments = arguments
+        process.environment = environment
 
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
@@ -204,8 +236,10 @@ public actor SSHService: SSHTransport {
             stdinPipe = nil
         }
 
-        let collector = SSHLineStreamCollector(onLine: onOutputLine)
         let cancelBox = SSHProcessCancellationBox(process: process)
+        let collector = SSHLineStreamCollector(onLine: onOutputLine) {
+            cancelBox.terminateForLimitExceeded()
+        }
 
         stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
@@ -233,6 +267,16 @@ public actor SSHService: SSHTransport {
                     try? stdoutPipe.fileHandleForReading.close()
                     try? stderrPipe.fileHandleForReading.close()
                     collector.flushPendingLines()
+
+                    if cancelBox.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+
+                    if collector.didExceedLimit {
+                        continuation.resume(throwing: SSHError.userFacing(.sshOutputLimitExceeded))
+                        return
+                    }
 
                     let snapshot = collector.finish()
                     let result = SSHCommandResult(
@@ -281,7 +325,13 @@ public actor SSHService: SSHTransport {
         if UserFacingError.isMalformedIPv4(credentials.host) {
             throw SSHError.userFacing(.invalidIPAddress)
         }
-        let policy: SSHHostKeyPolicy = (allowTrustOnFirstUse && !knownHosts.hasEntry(host: credentials.host, port: credentials.port))
+        let hasPinned: Bool
+        do {
+            hasPinned = try knownHosts.hasEntry(host: credentials.host, port: credentials.port)
+        } catch {
+            throw SSHError.userFacing(.knownHostsReadFailed(path: knownHosts.fileURL.path), rawDetail: error.localizedDescription)
+        }
+        let policy: SSHHostKeyPolicy = (allowTrustOnFirstUse && !hasPinned)
             ? .acceptNew
             : .strict
         let result = try await run(
@@ -321,6 +371,12 @@ private final class SSHProcessCancellationBox: @unchecked Sendable {
         self.process = process
     }
 
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
     func runIfNotCancelled() throws -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -336,37 +392,113 @@ private final class SSHProcessCancellationBox: @unchecked Sendable {
         lock.unlock()
         running?.terminate()
     }
+
+    func terminateForLimitExceeded() {
+        lock.lock()
+        let running = process.isRunning ? process : nil
+        lock.unlock()
+        running?.terminate()
+    }
 }
 
 /// Thread-safe byte-buffered UTF-8 line splitter with independent stdout/stderr buffers
-/// so multi-byte UTF-8 sequences split across Pipe chunks never drop lines.
+/// so multi-byte UTF-8 sequences split across Pipe chunks never drop lines, enforcing bounded memory caps.
 public final class SSHLineStreamCollector: @unchecked Sendable {
+    public static let defaultMaxOutputBytes = 16 * 1024 * 1024
+    public static let defaultMaxLineBufferBytes = 1 * 1024 * 1024
+
     private let lock = NSLock()
     private var stdoutData = Data()
     private var stderrData = Data()
     private var stdoutLineBuffer = Data()
     private var stderrLineBuffer = Data()
+    private var limitExceeded = false
+    private let maxOutputBytes: Int
+    private let maxLineBufferBytes: Int
     private let onLine: (@Sendable (String) -> Void)?
+    private let onLimitExceeded: (@Sendable () -> Void)?
 
-    public init(onLine: (@Sendable (String) -> Void)?) {
+    public init(
+        maxOutputBytes: Int = SSHLineStreamCollector.defaultMaxOutputBytes,
+        maxLineBufferBytes: Int = SSHLineStreamCollector.defaultMaxLineBufferBytes,
+        onLine: (@Sendable (String) -> Void)?,
+        onLimitExceeded: (@Sendable () -> Void)? = nil
+    ) {
+        self.maxOutputBytes = max(1, maxOutputBytes)
+        self.maxLineBufferBytes = max(1, maxLineBufferBytes)
         self.onLine = onLine
+        self.onLimitExceeded = onLimitExceeded
+    }
+
+    public var didExceedLimit: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return limitExceeded
     }
 
     public func appendStdout(_ data: Data) {
+        var triggerLimit = false
+        var lines: [String] = []
+
         lock.lock()
-        stdoutData.append(data)
-        let lines = extractLinesLocked(from: data, buffer: &stdoutLineBuffer)
+        if !limitExceeded {
+            if stdoutData.count + data.count > maxOutputBytes {
+                let remaining = max(0, maxOutputBytes - stdoutData.count)
+                if remaining > 0 {
+                    stdoutData.append(data.prefix(remaining))
+                }
+                limitExceeded = true
+                triggerLimit = true
+            } else {
+                stdoutData.append(data)
+                lines = extractLinesLocked(from: data, buffer: &stdoutLineBuffer)
+                if stdoutLineBuffer.count > maxLineBufferBytes {
+                    stdoutLineBuffer.removeAll(keepingCapacity: false)
+                    limitExceeded = true
+                    triggerLimit = true
+                }
+            }
+        }
         lock.unlock()
+
+        if triggerLimit {
+            onLimitExceeded?()
+            return
+        }
         if let onLine {
             for line in lines { onLine(line) }
         }
     }
 
     public func appendStderr(_ data: Data) {
+        var triggerLimit = false
+        var lines: [String] = []
+
         lock.lock()
-        stderrData.append(data)
-        let lines = extractLinesLocked(from: data, buffer: &stderrLineBuffer)
+        if !limitExceeded {
+            if stderrData.count + data.count > maxOutputBytes {
+                let remaining = max(0, maxOutputBytes - stderrData.count)
+                if remaining > 0 {
+                    stderrData.append(data.prefix(remaining))
+                }
+                limitExceeded = true
+                triggerLimit = true
+            } else {
+                stderrData.append(data)
+                lines = extractLinesLocked(from: data, buffer: &stderrLineBuffer)
+                if stderrLineBuffer.count > maxLineBufferBytes {
+                    stderrLineBuffer.removeAll(keepingCapacity: false)
+                    limitExceeded = true
+                    triggerLimit = true
+                }
+            }
+        }
         lock.unlock()
+
+        if triggerLimit {
+            onLimitExceeded?()
+            return
+        }
         if let onLine {
             for line in lines { onLine(line) }
         }

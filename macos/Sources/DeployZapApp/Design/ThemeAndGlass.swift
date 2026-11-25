@@ -52,9 +52,26 @@ public enum DZTheme {
             : Color(red: 0.345, green: 0.337, blue: 0.839) // #5856D6
     }
 
-    public static func accentGradient(for scheme: ColorScheme) -> LinearGradient {
-        LinearGradient(
-            colors: [accent(for: scheme), accentSecondary(for: scheme)],
+    public static func accentGradient(
+        for scheme: ColorScheme,
+        contrast: ColorSchemeContrast = .standard
+    ) -> LinearGradient {
+        let colors: [Color]
+        if contrast == .increased {
+            colors = [
+                Color(red: 0.000, green: 0.373, blue: 0.800), // #005FCC (>= 5.7:1 with white)
+                Color(red: 0.263, green: 0.220, blue: 0.792)  // #4338CA
+            ]
+        } else if scheme == .dark {
+            colors = [
+                Color(red: 0.169, green: 0.498, blue: 1.000), // #2B7FFF
+                accentSecondary(for: scheme)
+            ]
+        } else {
+            colors = [accent(for: scheme), accentSecondary(for: scheme)]
+        }
+        return LinearGradient(
+            colors: colors,
             startPoint: .topLeading,
             endPoint: .bottomTrailing
         )
@@ -479,6 +496,7 @@ public struct DZSectionLabel: View {
 /// Primary Liquid Glass capsule button (`minHeight: 30`, Apple macOS 27 prominent style).
 public struct DZPrimaryButtonStyle: ButtonStyle {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.isEnabled) private var isEnabled
 
     public init() {}
@@ -491,7 +509,7 @@ public struct DZPrimaryButtonStyle: ButtonStyle {
             .frame(minHeight: 30)
             .background {
                 Capsule(style: .continuous)
-                    .fill(DZTheme.accentGradient(for: scheme))
+                    .fill(DZTheme.accentGradient(for: scheme, contrast: contrast))
                     .overlay(
                         Capsule(style: .continuous)
                             .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.75)
@@ -835,7 +853,7 @@ public struct DZToggleCardHeader: View {
 
             Spacer(minLength: 12)
 
-            Toggle("", isOn: $isOn)
+            Toggle(title, isOn: $isOn)
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.small)
@@ -861,7 +879,7 @@ public struct DZToggleRow: View {
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 12)
-            Toggle("", isOn: $isOn)
+            Toggle(title, isOn: $isOn)
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.small)
@@ -978,6 +996,7 @@ public struct DZASCIIPasswordField: NSViewRepresentable {
     public var isRevealed: Bool
     public var isDisabled: Bool
     public var placeholder: String
+    public var accessibilityLabel: String
     public var onNonASCIIAttempt: (() -> Void)?
 
     public init(
@@ -985,12 +1004,14 @@ public struct DZASCIIPasswordField: NSViewRepresentable {
         isRevealed: Bool,
         isDisabled: Bool = false,
         placeholder: String = "",
+        accessibilityLabel: String = "",
         onNonASCIIAttempt: (() -> Void)? = nil
     ) {
         self._text = text
         self.isRevealed = isRevealed
         self.isDisabled = isDisabled
         self.placeholder = placeholder
+        self.accessibilityLabel = accessibilityLabel
         self.onNonASCIIAttempt = onNonASCIIAttempt
     }
 
@@ -1046,6 +1067,13 @@ public struct DZASCIIPasswordField: NSViewRepresentable {
         }
         if plain.placeholderString != targetPlaceholder {
             plain.placeholderString = targetPlaceholder
+        }
+        let targetA11y = accessibilityLabel.isEmpty ? nil : accessibilityLabel
+        if secure.accessibilityLabel() != targetA11y {
+            secure.setAccessibilityLabel(targetA11y)
+        }
+        if plain.accessibilityLabel() != targetA11y {
+            plain.setAccessibilityLabel(targetA11y)
         }
 
         let wasSecureFocused = secure.currentEditor() != nil

@@ -1,6 +1,20 @@
 import Foundation
 import CryptoKit
 
+public enum KnownHostsError: LocalizedError, Equatable, Sendable {
+    case readFailed(path: String, detail: String)
+    case invalidUTF8(path: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .readFailed(let path, let detail):
+            return "Failed to read known_hosts at \(path): \(detail)"
+        case .invalidUTF8(let path):
+            return "Corrupted UTF-8 data in known_hosts at \(path)"
+        }
+    }
+}
+
 /// Manages DeployZap's isolated `known_hosts` file (0600) for TOFU host key pinning,
 /// strict subsequent verification, seamless host-key migration across SSH port changes,
 /// and explicit reset when the user reinstalls an OS on the same IP.
@@ -71,8 +85,28 @@ public struct KnownHostsStore: Sendable {
         }
     }
 
-    public func hasEntry(host: String, port: Int) -> Bool {
-        guard let content = try? String(contentsOf: fileURL, encoding: .utf8) else { return false }
+    private func readExistingContent() throws -> String? {
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch let nsError as NSError {
+            if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError {
+                return nil
+            }
+            if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError,
+               underlying.domain == NSPOSIXErrorDomain && underlying.code == ENOENT {
+                return nil
+            }
+            throw KnownHostsError.readFailed(path: fileURL.path, detail: nsError.localizedDescription)
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw KnownHostsError.invalidUTF8(path: fileURL.path)
+        }
+        return text
+    }
+
+    public func hasEntry(host: String, port: Int) throws -> Bool {
+        guard let content = try readExistingContent() else { return false }
         let targets = Self.hostPatterns(host: host, port: port)
         return content.split(whereSeparator: \.isNewline).contains { rawLine in
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -88,8 +122,9 @@ public struct KnownHostsStore: Sendable {
     /// to a new port enforces the exact same host identity under `StrictHostKeyChecking=yes`.
     public func migrateEntries(host: String, fromPort: Int, toPort: Int) throws {
         guard fromPort != toPort else { return }
+        let existingContent = try readExistingContent()
         try ensureFileExists()
-        let content = (try? String(contentsOf: fileURL, encoding: .utf8)) ?? ""
+        let content = existingContent ?? ""
         let fromPatterns = Self.hostPatterns(host: host, port: fromPort)
         let toPatterns = Self.hostPatterns(host: host, port: toPort)
         let canonicalToPattern = Self.hostPattern(host: host, port: toPort)
@@ -138,8 +173,9 @@ public struct KnownHostsStore: Sendable {
 
     /// Removes pinned host key entries for `(host, port)` when the user explicitly confirms a host OS reinstall.
     public func removeEntries(host: String, port: Int) throws {
+        let existingContent = try readExistingContent()
         try ensureFileExists()
-        let content = (try? String(contentsOf: fileURL, encoding: .utf8)) ?? ""
+        let content = existingContent ?? ""
         let targets = Self.hostPatterns(host: host, port: port)
 
         var kept: [String] = []

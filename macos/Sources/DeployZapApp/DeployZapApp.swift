@@ -13,6 +13,7 @@ struct DeployZapApp: App {
                 .frame(minWidth: 1020, idealWidth: 1020, minHeight: 640, idealHeight: 700)
                 .onAppear {
                     viewModel.applyWindowAppearance()
+                    appDelegate.bind(viewModel: viewModel)
                 }
         }
         .windowStyle(.hiddenTitleBar)
@@ -24,7 +25,22 @@ struct DeployZapApp: App {
 }
 
 @MainActor
-final class DeployZapAppDelegate: NSObject, NSApplicationDelegate {
+final class DeployZapAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private weak var viewModel: AppViewModel?
+
+    func bind(viewModel: AppViewModel) {
+        self.viewModel = viewModel
+        attachWindowDelegates()
+    }
+
+    private func attachWindowDelegates() {
+        for window in NSApp.windows where window.isVisible || window.contentView != nil {
+            if window.delegate !== self {
+                window.delegate = self
+            }
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
            let iconImage = NSImage(contentsOf: iconURL) {
@@ -32,9 +48,44 @@ final class DeployZapAppDelegate: NSObject, NSApplicationDelegate {
         }
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        attachWindowDelegates()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        confirmTerminationIfBusy() ? .terminateNow : .terminateCancel
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        confirmTerminationIfBusy()
+    }
+
+    private func confirmTerminationIfBusy() -> Bool {
+        guard let vm = viewModel,
+              TerminationGuardPolicy.shouldPromptBeforeExit(
+                isDeploying: vm.isDeploying,
+                isCleaningServer: vm.isCleaningServer
+              ) else {
+            return true
+        }
+        let l10n = L10n(vm.language)
+        let stageTitle = vm.activeRunningStage.map { l10n.pipelineStageTitle($0) }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = l10n.quitDuringDeploymentTitle
+        alert.informativeText = l10n.quitDuringDeploymentMessage(stageTitle: stageTitle)
+        alert.addButton(withTitle: l10n.quitStayAction)
+        let quitBtn = alert.addButton(withTitle: l10n.quitStopAndExitAction)
+        quitBtn.hasDestructiveAction = true
+
+        let response = alert.runModal()
+        if response == .alertSecondButtonReturn {
+            vm.prepareForForcedTermination()
+            return true
+        }
+        return false
     }
 }

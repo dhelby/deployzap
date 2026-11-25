@@ -20,6 +20,7 @@ struct Step4ClientsExportView: View {
         VStack(alignment: .leading, spacing: 14) {
             devicesCard
             exportCard
+            launchSummaryCard
         }
     }
 
@@ -106,6 +107,7 @@ struct Step4ClientsExportView: View {
                         .font(DZFont.inputMono)
                         .frame(minWidth: 112, maxWidth: .infinity)
                         .frame(height: 30)
+                        .accessibilityLabel("\(l10n.p4DeviceNameAccessibility): \(current.name)")
 
                     Picker("", selection: typeBinding) {
                         ForEach(ClientDeviceType.allCases) { type in
@@ -117,6 +119,7 @@ struct Step4ClientsExportView: View {
                     .pickerStyle(.menu)
                     .controlSize(.regular)
                     .frame(width: 142)
+                    .accessibilityLabel("\(l10n.p4DeviceTypeAccessibility): \(current.name)")
 
                     DZBadge(effectiveFormats, tone: .neutral, monospaced: true, fixedWidth: 156)
 
@@ -128,6 +131,8 @@ struct Step4ClientsExportView: View {
                     }
                     .buttonStyle(DZIconButtonStyle(compact: true))
                     .disabled(vm.config.clients.count <= 1)
+                    .help(l10n.p4RemoveDeviceAccessibility)
+                    .accessibilityLabel("\(l10n.p4RemoveDeviceAccessibility): \(current.name)")
                 }
 
                 if hasNameError {
@@ -192,6 +197,7 @@ struct Step4ClientsExportView: View {
                             .controlSize(.large)
                             .font(DZFont.inputMono)
                             .frame(height: 30)
+                            .accessibilityLabel(l10n.p4FolderLabel)
                             .onChange(of: vm.config.exportFolderPath) { _, _ in
                                 vm.markExportFolderEdited()
                             }
@@ -206,6 +212,12 @@ struct Step4ClientsExportView: View {
                     if isFolderEmpty {
                         DZBadge(
                             l10n.p4ExportEmptyFolderWarn,
+                            icon: "exclamationmark.triangle.fill",
+                            tone: .error
+                        )
+                    } else if !vm.isExportFolderWritable {
+                        DZBadge(
+                            l10n.p4ExportFolderNotWritableWarn,
                             icon: "exclamationmark.triangle.fill",
                             tone: .error
                         )
@@ -263,6 +275,61 @@ struct Step4ClientsExportView: View {
                     )
                 }
             }
+        }
+    }
+
+    // MARK: - Card 3: Compact Pre-Launch Summary
+
+    private var launchSummaryCard: some View {
+        let initialPort = vm.effectiveStep1SSHPort ?? vm.config.initialSSHPortNumber ?? 22
+        let targetPort = vm.config.targetSSHPortNumber ?? initialPort
+        let sshPortText = (vm.config.changeSSHPort && targetPort != initialPort)
+            ? ":\(initialPort) → :\(targetPort)"
+            : ":\(initialPort)"
+        let passText = vm.config.changeRootPassword
+            ? l10n.p4LaunchSummaryPasswordRotated
+            : l10n.p4LaunchSummaryPasswordUnchanged
+
+        let udpText: String = {
+            switch vm.config.awgPortMode {
+            case .random: return l10n.p4LaunchSummaryPortRandom
+            case .port443: return "UDP :443"
+            case .custom: return "UDP :\(vm.config.customAWGPort)"
+            }
+        }()
+        let deviceNames = vm.config.clients.map(\.name).joined(separator: ", ")
+
+        return DZCard(padding: 16) {
+            VStack(alignment: .leading, spacing: 10) {
+                DZSectionLabel(l10n.p4LaunchSummaryTitle)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    summaryRow(label: l10n.p4LaunchSummaryServer, value: vm.config.trimmedHost.isEmpty ? "—" : vm.config.trimmedHost, mono: true)
+                    summaryRow(label: l10n.p4LaunchSummarySSH, value: "\(sshPortText) · \(passText)", mono: false)
+                    summaryRow(label: l10n.p4LaunchSummaryProtocol, value: "AmneziaWG \(vm.config.protocolVersion.rawValue) · \(udpText)", mono: false)
+                    summaryRow(label: l10n.p4LaunchSummaryDevices, value: "\(vm.config.clients.count) (\(deviceNames))", mono: false)
+                    summaryRow(label: l10n.p4LaunchSummaryExportFolder, value: vm.config.exportFolderPath, mono: true)
+                }
+
+                Text(l10n.p4LaunchSummaryCleanupNote)
+                    .font(DZFont.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 2)
+            }
+        }
+    }
+
+    private func summaryRow(label: String, value: String, mono: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(label)
+                .font(DZFont.fieldLabel)
+                .foregroundStyle(.secondary)
+                .frame(width: 96, alignment: .leading)
+            Text(verbatim: value)
+                .font(mono ? DZFont.metaMono : DZFont.captionMedium)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
         }
     }
 }

@@ -42,6 +42,7 @@ struct Step2HardeningView: View {
                                 isRevealed: vm.showNewPassword,
                                 isDisabled: vm.isDeploying,
                                 placeholder: "••••••••••••",
+                                accessibilityLabel: l10n.p2NewPassLabel,
                                 onNonASCIIAttempt: {
                                     vm.notifyPasswordNonASCII(step: 2)
                                 }

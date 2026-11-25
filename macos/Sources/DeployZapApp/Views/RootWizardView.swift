@@ -3,6 +3,7 @@ import DeployZapCore
 
 struct RootWizardView: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var vm: AppViewModel
 
     private var l10n: L10n { L10n(vm.language) }
@@ -39,8 +40,8 @@ struct RootWizardView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .animation(.spring(duration: 0.26), value: vm.toastKind)
-        .animation(.easeInOut(duration: 0.2), value: vm.currentStep)
+        .animation(reduceMotion ? nil : .spring(duration: 0.26), value: vm.toastKind)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: vm.currentStep)
     }
 
     // MARK: - Left Floating Liquid Glass Sidebar (macOS 27 Pure Tahoe Glass)

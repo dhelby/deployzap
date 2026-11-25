@@ -236,9 +236,12 @@ struct DeployZapCoreTests {
         #expect(parsed["keenetic"]?["png"] == pngBytes)
         #expect(parsed["keenetic"]?["vpnuri"] == Data("vpn://KEENETIC_URI\n".utf8))
 
-        let script = HardeningScripts.buildClientBundleFetchScript(clientNames: ["poco", "keenetic"])
-        #expect(script.contains("'poco' 'keenetic'"))
-        #expect(script.contains("base64 \"$f\""))
+        let addScript = HardeningScripts.buildAddAndFetchClientsScript(clientNames: ["poco", "keenetic"], disablePSK: false)
+        #expect(addScript.contains("'poco' 'keenetic'"))
+        #expect(addScript.contains("base64 \"$f\""))
+
+        let verifyScript = HardeningScripts.buildVerifyAndFetchClientsScript(clientNames: ["poco", "keenetic"])
+        #expect(verifyScript.contains("DZ_CLIENT_STATUS:"))
 
         let colored = "\u{001B}[0;32m[2026-11-22 13:12:11] INFO: OK\u{001B}[0m"
         #expect(HardeningScripts.stripANSICodes(colored) == "[2026-11-22 13:12:11] INFO: OK")
@@ -252,7 +255,7 @@ struct DeployZapCoreTests {
         #expect(ru.welcomeCard2DescPrefix.contains("Ставит AWG-сервер актуальной версии. Автор скрипта bivlked"))
         #expect(L10n.bivlkedURL.absoluteString == "https://bivlked.github.io/amneziawg-installer/")
         #expect(ru.welcomeCard4Desc == "Удаляет комплектные конфиги, создаёт выбранные устройства и сохраняет конфиги + доступы на Mac")
-        #expect(ru.p2PortAvailable == "Порт свободен")
+        #expect(ru.p2PortAvailable == "Формат порта корректен")
         #expect(ru.p3F2bChips(banTime: "1y", maxRetry: 2, findTime: "2h").contains("Исключения: подсеть AWG + ваш IPv4"))
         #expect(ru.p4BundledRemovalNote == "Комплектные профили будут автоматически удалены с сервера.")
         #expect(ru.p2AccessSaveNote.contains("server-access.txt"))

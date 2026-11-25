@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import ImageIO
 import zlib
 
@@ -253,7 +254,30 @@ public struct DownloadedClientFiles: Sendable {
 }
 
 public enum LocalExporter {
-    /// Writes downloaded client files and `server-access.txt` (chmod 600) into the user's selected folder.
+    public static func isExportFolderWritable(_ rawPath: String) -> Bool {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        let fm = FileManager.default
+
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: expanded, isDirectory: &isDir) {
+            return isDir.boolValue && fm.isWritableFile(atPath: expanded)
+        }
+
+        var probeURL = URL(fileURLWithPath: expanded).standardizedFileURL
+        while probeURL.path != "/" {
+            probeURL.deleteLastPathComponent()
+            var ancestorIsDir: ObjCBool = false
+            if fm.fileExists(atPath: probeURL.path, isDirectory: &ancestorIsDir) {
+                return ancestorIsDir.boolValue && fm.isWritableFile(atPath: probeURL.path)
+            }
+        }
+        return fm.isWritableFile(atPath: "/")
+    }
+
+    /// Writes downloaded client files and `server-access.txt` (chmod 600) transactionally into a private staging
+    /// directory before committing them into the user's selected folder, leaving no partial export on error.
     public static func exportAll(
         config: DeployConfig,
         language: AppLanguage,
@@ -266,25 +290,45 @@ public enum LocalExporter {
         fail2banActive: Bool,
         downloadedClients: [DownloadedClientFiles]
     ) throws -> DeploymentResult {
+        // Pre-validate every requested client artifact before creating or modifying anything on disk.
+        for item in downloadedClients {
+            try item.validate(saveConf: config.saveConfFiles, saveQRAndVpnURI: config.saveQRAndVpnURI)
+        }
+
         let fm = FileManager.default
         let baseURL = URL(fileURLWithPath: (config.exportFolderPath as NSString).expandingTildeInPath, isDirectory: true)
+        let baseExisted = fm.fileExists(atPath: baseURL.path)
         try fm.createDirectory(at: baseURL, withIntermediateDirectories: true)
 
-        var exportedArtifacts: [ExportedClientArtifact] = []
-        let clientsDir = baseURL.appendingPathComponent("clients", isDirectory: true)
-        if !downloadedClients.isEmpty && (config.saveConfFiles || config.saveQRAndVpnURI) {
-            try SecureFileWriter.ensurePrivateDirectory(at: clientsDir)
+        let stagingURL = baseURL.appendingPathComponent(".deployzap-staging-\(UUID().uuidString)", isDirectory: true)
+        try SecureFileWriter.ensurePrivateDirectory(at: stagingURL, strictIfExisting: true)
+        var commitSucceeded = false
+        defer {
+            try? fm.removeItem(at: stagingURL)
+            if !commitSucceeded && !baseExisted,
+               let remaining = try? fm.contentsOfDirectory(atPath: baseURL.path),
+               remaining.isEmpty {
+                try? fm.removeItem(at: baseURL)
+            }
         }
+
+        var exportedArtifacts: [ExportedClientArtifact] = []
+        let finalClientsDir = baseURL.appendingPathComponent("clients", isDirectory: true)
+        let stagingClientsDir = stagingURL.appendingPathComponent("clients", isDirectory: true)
+        let writeClientFiles = !downloadedClients.isEmpty && (config.saveConfFiles || config.saveQRAndVpnURI)
+        if writeClientFiles {
+            try SecureFileWriter.ensurePrivateDirectory(at: stagingClientsDir)
+        }
+
+        var stagedDeviceFolders: [(name: String, files: [String])] = []
 
         for item in downloadedClients {
             let safeName = ClientDevice.sanitizeName(item.device.name)
-
-            // Verify every required format for this device exists and has valid non-empty content before creating folders.
-            try item.validate(saveConf: config.saveConfFiles, saveQRAndVpnURI: config.saveQRAndVpnURI)
-
-            let deviceDir = clientsDir.appendingPathComponent(safeName, isDirectory: true)
+            let finalDeviceDir = finalClientsDir.appendingPathComponent(safeName, isDirectory: true)
+            let stagingDeviceDir = stagingClientsDir.appendingPathComponent(safeName, isDirectory: true)
+            var stagedFilenames: [String] = []
             if config.saveConfFiles || config.saveQRAndVpnURI {
-                try SecureFileWriter.ensurePrivateDirectory(at: deviceDir)
+                try SecureFileWriter.ensurePrivateDirectory(at: stagingDeviceDir)
             }
 
             var confPath: String?
@@ -294,27 +338,35 @@ public enum LocalExporter {
             let vpnURIContent = item.validVpnURIString
 
             if config.saveConfFiles, item.hasValidConf, let confData = item.confData {
-                let url = deviceDir.appendingPathComponent("\(safeName).conf")
-                try SecureFileWriter.writePrivate(data: confData, to: url)
-                confPath = url.path
+                let filename = "\(safeName).conf"
+                try SecureFileWriter.writePrivate(data: confData, to: stagingDeviceDir.appendingPathComponent(filename))
+                stagedFilenames.append(filename)
+                confPath = finalDeviceDir.appendingPathComponent(filename).path
             }
 
             if config.saveQRAndVpnURI {
                 if DownloadedClientFiles.isValidPNG(item.confQRData), let qrData = item.confQRData {
-                    let url = deviceDir.appendingPathComponent("\(safeName)_conf_qr.png")
-                    try SecureFileWriter.writePrivate(data: qrData, to: url)
-                    confQRPath = url.path
+                    let filename = "\(safeName)_conf_qr.png"
+                    try SecureFileWriter.writePrivate(data: qrData, to: stagingDeviceDir.appendingPathComponent(filename))
+                    stagedFilenames.append(filename)
+                    confQRPath = finalDeviceDir.appendingPathComponent(filename).path
                 }
                 if let validURI = vpnURIContent {
-                    let url = deviceDir.appendingPathComponent("\(safeName).vpnuri.txt")
-                    try SecureFileWriter.writePrivateText(validURI + "\n", to: url)
-                    vpnURIPath = url.path
+                    let filename = "\(safeName).vpnuri.txt"
+                    try SecureFileWriter.writePrivateText(validURI + "\n", to: stagingDeviceDir.appendingPathComponent(filename))
+                    stagedFilenames.append(filename)
+                    vpnURIPath = finalDeviceDir.appendingPathComponent(filename).path
                 }
                 if DownloadedClientFiles.isValidPNG(item.vpnURIQRData), let uriQRData = item.vpnURIQRData {
-                    let url = deviceDir.appendingPathComponent("\(safeName)_amnezia_qr.png")
-                    try SecureFileWriter.writePrivate(data: uriQRData, to: url)
-                    vpnURIQRPath = url.path
+                    let filename = "\(safeName)_amnezia_qr.png"
+                    try SecureFileWriter.writePrivate(data: uriQRData, to: stagingDeviceDir.appendingPathComponent(filename))
+                    stagedFilenames.append(filename)
+                    vpnURIQRPath = finalDeviceDir.appendingPathComponent(filename).path
                 }
+            }
+
+            if !stagedFilenames.isEmpty {
+                stagedDeviceFolders.append((name: safeName, files: stagedFilenames))
             }
 
             exportedArtifacts.append(
@@ -332,7 +384,8 @@ public enum LocalExporter {
 
         var accessFilePath: String?
         if config.saveServerAccessFile {
-            let accessURL = baseURL.appendingPathComponent("server-access.txt")
+            let finalAccessURL = baseURL.appendingPathComponent("server-access.txt")
+            let stagingAccessURL = stagingURL.appendingPathComponent("server-access.txt")
             let content = buildServerAccessSummary(
                 config: config,
                 language: language,
@@ -345,11 +398,45 @@ public enum LocalExporter {
                 fail2banActive: fail2banActive,
                 clients: exportedArtifacts
             )
-            try SecureFileWriter.writePrivateText(content, to: accessURL)
-            accessFilePath = accessURL.path
+            try SecureFileWriter.writePrivateText(content, to: stagingAccessURL)
+            accessFilePath = finalAccessURL.path
         }
 
+        // All files staged cleanly — commit atomically into destination folder.
+        if writeClientFiles {
+            try SecureFileWriter.ensurePrivateDirectory(at: finalClientsDir)
+            for folder in stagedDeviceFolders {
+                let srcDeviceDir = stagingClientsDir.appendingPathComponent(folder.name, isDirectory: true)
+                let dstDeviceDir = finalClientsDir.appendingPathComponent(folder.name, isDirectory: true)
+                try SecureFileWriter.ensurePrivateDirectory(at: dstDeviceDir)
+                for filename in folder.files {
+                    let src = srcDeviceDir.appendingPathComponent(filename)
+                    let dst = dstDeviceDir.appendingPathComponent(filename)
+                    let rc = src.path.withCString { s in
+                        dst.path.withCString { d in Darwin.rename(s, d) }
+                    }
+                    guard rc == 0 else {
+                        throw SecureFileError.renameFailed(path: dst.path, errnoValue: errno)
+                    }
+                }
+            }
+        }
+
+        if config.saveServerAccessFile {
+            let srcAccess = stagingURL.appendingPathComponent("server-access.txt")
+            let dstAccess = baseURL.appendingPathComponent("server-access.txt")
+            let rc = srcAccess.path.withCString { s in
+                dstAccess.path.withCString { d in Darwin.rename(s, d) }
+            }
+            guard rc == 0 else {
+                throw SecureFileError.renameFailed(path: dstAccess.path, errnoValue: errno)
+            }
+        }
+
+        commitSucceeded = true
+
         return DeploymentResult(
+            serverName: config.serverName,
             host: config.trimmedHost,
             finalSSHPort: finalSSHPort,
             rootUser: config.sshUser.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -360,6 +447,12 @@ public enum LocalExporter {
             clientIPv4Whitelisted: clientIPv4Whitelisted,
             ufwCleanedPort22: ufwCleanedPort22,
             fail2banActive: fail2banActive,
+            fail2banBanTime: config.fail2banBanTime,
+            fail2banFindTime: config.fail2banFindTime,
+            fail2banMaxRetry: config.fail2banMaxRetry,
+            fail2banExtraIgnoreIPs: config.fail2banExtraIgnoreIPs,
+            savedConfFiles: config.saveConfFiles,
+            savedQRAndVpnURI: config.saveQRAndVpnURI,
             exportDirectory: baseURL.path,
             serverAccessFilePath: accessFilePath,
             exportedClients: exportedArtifacts

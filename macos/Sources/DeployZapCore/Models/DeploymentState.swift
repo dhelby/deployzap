@@ -114,6 +114,22 @@ public struct PendingResumeTarget: Equatable, Sendable {
         }
         return activeSSHPortOverride ?? config.initialSSHPortNumber
     }
+
+    public static func resolvePortOverride(for entry: ServerHistoryEntry, resumeStage: PipelineStageID) -> Int? {
+        if entry.sshPortChanged {
+            return entry.config.targetSSHPortNumber
+        }
+        if entry.hardeningCompleted && resumeStage.rawValue > PipelineStageID.hardening.rawValue {
+            return entry.config.targetSSHPortNumber
+        }
+        return nil
+    }
+}
+
+public struct TerminationGuardPolicy: Equatable, Sendable {
+    public static func shouldPromptBeforeExit(isDeploying: Bool, isCleaningServer: Bool) -> Bool {
+        isDeploying || isCleaningServer
+    }
 }
 
 public struct ServerInspection: Equatable, Sendable {
@@ -232,6 +248,7 @@ public struct ExportedClientArtifact: Identifiable, Equatable, Sendable {
 }
 
 public struct DeploymentResult: Equatable, Sendable {
+    public let serverName: String
     public let host: String
     public let finalSSHPort: Int
     public let rootUser: String
@@ -242,11 +259,18 @@ public struct DeploymentResult: Equatable, Sendable {
     public let clientIPv4Whitelisted: String
     public let ufwCleanedPort22: Bool
     public let fail2banActive: Bool
+    public let fail2banBanTime: String
+    public let fail2banFindTime: String
+    public let fail2banMaxRetry: Int
+    public let fail2banExtraIgnoreIPs: String
+    public let savedConfFiles: Bool
+    public let savedQRAndVpnURI: Bool
     public let exportDirectory: String
     public let serverAccessFilePath: String?
     public let exportedClients: [ExportedClientArtifact]
 
     public init(
+        serverName: String = "AmneziaWG",
         host: String,
         finalSSHPort: Int,
         rootUser: String,
@@ -257,10 +281,17 @@ public struct DeploymentResult: Equatable, Sendable {
         clientIPv4Whitelisted: String,
         ufwCleanedPort22: Bool,
         fail2banActive: Bool,
+        fail2banBanTime: String = "1y",
+        fail2banFindTime: String = "2h",
+        fail2banMaxRetry: Int = 2,
+        fail2banExtraIgnoreIPs: String = "",
+        savedConfFiles: Bool = true,
+        savedQRAndVpnURI: Bool = true,
         exportDirectory: String,
         serverAccessFilePath: String?,
         exportedClients: [ExportedClientArtifact]
     ) {
+        self.serverName = serverName
         self.host = host
         self.finalSSHPort = finalSSHPort
         self.rootUser = rootUser
@@ -271,6 +302,12 @@ public struct DeploymentResult: Equatable, Sendable {
         self.clientIPv4Whitelisted = clientIPv4Whitelisted
         self.ufwCleanedPort22 = ufwCleanedPort22
         self.fail2banActive = fail2banActive
+        self.fail2banBanTime = fail2banBanTime
+        self.fail2banFindTime = fail2banFindTime
+        self.fail2banMaxRetry = fail2banMaxRetry
+        self.fail2banExtraIgnoreIPs = fail2banExtraIgnoreIPs
+        self.savedConfFiles = savedConfFiles
+        self.savedQRAndVpnURI = savedQRAndVpnURI
         self.exportDirectory = exportDirectory
         self.serverAccessFilePath = serverAccessFilePath
         self.exportedClients = exportedClients

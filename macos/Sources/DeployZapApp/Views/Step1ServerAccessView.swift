@@ -89,6 +89,7 @@ struct Step1ServerAccessView: View {
                                     isRevealed: vm.showCurrentPassword,
                                     isDisabled: vm.isStep1Busy,
                                     placeholder: "••••••••••••",
+                                    accessibilityLabel: l10n.p1PassLabel,
                                     onNonASCIIAttempt: {
                                         vm.notifyPasswordNonASCII(step: 1)
                                     }

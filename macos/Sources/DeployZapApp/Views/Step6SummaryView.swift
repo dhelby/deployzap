@@ -25,6 +25,38 @@ struct Step6SummaryView: View {
             }) { artifact in
                 qrModalSheet(for: artifact)
             }
+        } else {
+            missingResultFallbackCard
+        }
+    }
+
+    private var missingResultFallbackCard: some View {
+        DZCard(padding: 20) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    DZIconTile(
+                        size: 40,
+                        cornerRadius: 10,
+                        icon: "exclamationmark.triangle.fill",
+                        iconSize: 18,
+                        tint: DZTheme.warnColor(for: scheme),
+                        bordered: true
+                    )
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(l10n.p6NoResultTitle)
+                            .font(DZFont.heroTitle)
+                        Text(l10n.p6NoResultSubtitle)
+                            .font(DZFont.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                Button(l10n.p6NoResultAction) {
+                    vm.currentStep = .serverAccess
+                }
+                .buttonStyle(DZSecondaryButtonStyle())
+            }
         }
     }
 
@@ -44,7 +76,7 @@ struct Step6SummaryView: View {
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
-                        Text(vm.config.serverName)
+                        Text(verbatim: res.serverName)
                             .font(DZFont.heroTitle)
                             .lineLimit(1)
                         Text(verbatim: res.host)
@@ -184,14 +216,14 @@ struct Step6SummaryView: View {
 
     private func securityCard(_ res: DeploymentResult) -> some View {
         let f2bSummary = l10n.p6Fail2banSummary(
-            banTime: vm.config.fail2banBanTime,
-            maxRetry: vm.config.fail2banMaxRetry,
-            findTime: vm.config.fail2banFindTime
+            banTime: res.fail2banBanTime,
+            maxRetry: res.fail2banMaxRetry,
+            findTime: res.fail2banFindTime
         )
         let exclusions = HardeningScripts.formatFail2banExclusions(
             awgSubnetCIDR: res.awgSubnetCIDR,
             clientIPv4: res.clientIPv4Whitelisted,
-            extraIgnoreIPs: vm.config.fail2banExtraIgnoreIPs
+            extraIgnoreIPs: res.fail2banExtraIgnoreIPs
         )
 
         return DZCard(padding: 16) {
@@ -264,18 +296,18 @@ struct Step6SummaryView: View {
 
                 VStack(spacing: 8) {
                     ForEach(clients) { client in
-                        exportedClientRow(client)
+                        exportedClientRow(client, res: res)
                     }
                 }
             }
         }
     }
 
-    private func exportedClientRow(_ client: ExportedClientArtifact) -> some View {
+    private func exportedClientRow(_ client: ExportedClientArtifact, res: DeploymentResult) -> some View {
         let canShowQR = (client.vpnURIQRPath ?? client.confQRPath) != nil || client.vpnURIContent != nil
         let effectiveFormats = client.deviceType.effectiveFormatSummary(
-            saveConf: vm.config.saveConfFiles,
-            saveQRAndVpnURI: vm.config.saveQRAndVpnURI
+            saveConf: res.savedConfFiles,
+            saveQRAndVpnURI: res.savedQRAndVpnURI
         )
 
         return DZSubtleCard(padding: 12) {
@@ -384,10 +416,16 @@ struct Step6SummaryView: View {
                             .frame(width: 204, height: 204)
                             .padding(16)
                     } else {
-                        Image(systemName: "qrcode")
-                            .font(.system(size: 64))
-                            .foregroundStyle(.secondary)
-                            .padding(32)
+                        VStack(spacing: 10) {
+                            Image(systemName: "qrcode")
+                                .font(.system(size: 52))
+                                .foregroundStyle(.secondary)
+                            Text(l10n.p6QRUnavailable)
+                                .font(DZFont.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .padding(24)
                     }
                 }
                 .frame(width: 236, height: 236)

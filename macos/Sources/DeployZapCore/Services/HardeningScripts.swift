@@ -12,12 +12,15 @@ public enum HardeningScripts {
         input.replacingOccurrences(of: "\u{001B}\\[[0-9;?]*[ -/]*[@-~]", with: "", options: .regularExpression)
     }
 
-    /// Builds a single-SSH-connection script that exports all client artifacts (`.conf`, `.png`, `.vpnuri`, `.vpnuri.png`)
-    /// as delimited base64 blocks so downloading many clients never triggers `ufw limit` SSH rate limits.
-    public static func buildClientBundleFetchScript(clientNames: [String]) -> String {
+    /// Creates all requested client profiles and streams their exported artifacts (`conf`, `png`, `vpnuri`, `vpnuri.png`)
+    /// in a single SSH connection so post-UFW runs stay well below `ufw limit`'s 6-connections/30s threshold.
+    public static func buildAddAndFetchClientsScript(clientNames: [String], disablePSK: Bool) -> String {
         let quotedNames = clientNames.map(shellQuote).joined(separator: " ")
+        let pskFlag = disablePSK ? "--no-psk" : "--psk"
         return """
         set -euo pipefail
+        bash /root/awg/manage_amneziawg.sh add \(quotedNames) \(pskFlag) --no-color --json
+        echo '===DZ_BUNDLE_START==='
         for name in \(quotedNames); do
           for ext in conf png vpnuri vpnuri.png; do
             f="/root/awg/${name}.${ext}"
@@ -31,20 +34,55 @@ public enum HardeningScripts {
         """
     }
 
-    /// Creates all requested client profiles and streams their exported artifacts (`conf`, `png`, `vpnuri`, `vpnuri.png`)
-    /// in a single SSH connection so post-UFW runs stay well below `ufw limit`'s 6-connections/30s threshold.
-    public static func buildAddAndFetchClientsScript(clientNames: [String], disablePSK: Bool) -> String {
+    public struct RemoteClientStatus: Equatable, Sendable {
+        public let hasConf: Bool
+        public let isServerPeer: Bool
+        public let hasPSK: Bool
+
+        public init(hasConf: Bool, isServerPeer: Bool, hasPSK: Bool) {
+            self.hasConf = hasConf
+            self.isServerPeer = isServerPeer
+            self.hasPSK = hasPSK
+        }
+    }
+
+    /// Read-only verification script used after an ambiguous SSH drop (exit 255) during client creation.
+    /// Checks each client's `.conf`, matching peer presence in `awg0.conf`, and `PresharedKey` status before streaming existing files.
+    public static func buildVerifyAndFetchClientsScript(clientNames: [String]) -> String {
         let quotedNames = clientNames.map(shellQuote).joined(separator: " ")
-        let pskFlag = disablePSK ? "--no-psk" : "--psk"
         return """
         set -euo pipefail
-        ADD_RC=0
-        bash /root/awg/manage_amneziawg.sh add \(quotedNames) \(pskFlag) --no-color --json || ADD_RC=$?
-        if [ "$ADD_RC" -ne 0 ]; then
-          for name in \(quotedNames); do
-            [ -f "/root/awg/${name}.conf" ] || exit "$ADD_RC"
-          done
-        fi
+        SERVER_CONF="/etc/amnezia/amneziawg/awg0.conf"
+        for name in \(quotedNames); do
+          CONF_FILE="/root/awg/${name}.conf"
+          HAS_CONF=0
+          IS_PEER=0
+          HAS_PSK=0
+          if [ -s "$CONF_FILE" ]; then
+            HAS_CONF=1
+            if grep -Eq '^[[:space:]]*PresharedKey[[:space:]]*=[[:space:]]*[^[:space:]]+' "$CONF_FILE"; then
+              HAS_PSK=1
+            fi
+            if [ -f "$SERVER_CONF" ]; then
+              PRIV=$(awk -F'=' '/^[[:space:]]*PrivateKey[[:space:]]*=/{sub(/^[[:space:]]*/, "", $2); sub(/[[:space:]]*$/, "", $2); print $2; exit}' "$CONF_FILE" 2>/dev/null || true)
+              if [ -n "$PRIV" ] && command -v awg >/dev/null 2>&1; then
+                PUB=$(printf '%s\\n' "$PRIV" | awg pubkey 2>/dev/null || true)
+                if [ -n "$PUB" ] && grep -Fq "$PUB" "$SERVER_CONF"; then
+                  IS_PEER=1
+                fi
+              elif [ -n "$PRIV" ] && command -v wg >/dev/null 2>&1; then
+                PUB=$(printf '%s\\n' "$PRIV" | wg pubkey 2>/dev/null || true)
+                if [ -n "$PUB" ] && grep -Fq "$PUB" "$SERVER_CONF"; then
+                  IS_PEER=1
+                fi
+              fi
+              if [ "$IS_PEER" -eq 0 ] && grep -Eq "^[[:space:]]*(### begin ${name}|# Client: ${name})([[:space:]]|$)" "$SERVER_CONF"; then
+                IS_PEER=1
+              fi
+            fi
+          fi
+          printf 'DZ_CLIENT_STATUS:%s:CONF=%s:PEER=%s:PSK=%s\\n' "$name" "$HAS_CONF" "$IS_PEER" "$HAS_PSK"
+        done
         echo '===DZ_BUNDLE_START==='
         for name in \(quotedNames); do
           for ext in conf png vpnuri vpnuri.png; do
@@ -57,6 +95,27 @@ public enum HardeningScripts {
           done
         done
         """
+    }
+
+    public static func parseClientStatusOutput(_ output: String) -> [String: RemoteClientStatus] {
+        var statuses: [String: RemoteClientStatus] = [:]
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.hasPrefix("DZ_CLIENT_STATUS:") else { continue }
+            let parts = line.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count >= 5 else { continue }
+            let name = String(parts[1])
+            var hasConf = false
+            var isPeer = false
+            var hasPSK = false
+            for token in parts.dropFirst(2) {
+                if token == "CONF=1" { hasConf = true }
+                else if token == "PEER=1" { isPeer = true }
+                else if token == "PSK=1" { hasPSK = true }
+            }
+            statuses[name] = RemoteClientStatus(hasConf: hasConf, isServerPeer: isPeer, hasPSK: hasPSK)
+        }
+        return statuses
     }
 
     /// Parses output from `buildClientBundleFetchScript` into `[clientName: [extension: Data]]`.
@@ -1740,5 +1799,49 @@ public enum HardeningScripts {
         echo "DZ_F2B_FINDTIME=$(fail2ban-client get sshd findtime 2>/dev/null || echo unknown)"
         echo "DZ_F2B_ACTIVE=1"
         """
+    }
+
+    public enum CompletedInstallProbeResult: Equatable, Sendable {
+        case complete
+        case notInstalled
+        case inconsistent
+    }
+
+    public static func buildCompletedInstallProbeScript() -> String {
+        """
+        set -euo pipefail
+        printf 'DZ_INSTALL_MANAGE=%s\n' "$([ -f /root/awg/manage_amneziawg.sh ] && echo 1 || echo 0)"
+        printf 'DZ_INSTALL_CONF=%s\n' "$([ -s /etc/amnezia/amneziawg/awg0.conf ] && echo 1 || echo 0)"
+        printf 'DZ_INSTALL_SVC=%s\n' "$(systemctl is-active --quiet awg-quick@awg0 2>/dev/null && echo 1 || echo 0)"
+        printf 'DZ_INSTALL_IFACE=%s\n' "$(ip link show awg0 >/dev/null 2>&1 && echo 1 || echo 0)"
+        """
+    }
+
+    public static func parseCompletedInstallProbeOutput(_ stdout: String) -> CompletedInstallProbeResult? {
+        var manage: Bool?
+        var conf: Bool?
+        var svc: Bool?
+        var iface: Bool?
+        for rawLine in stdout.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            if line == "DZ_INSTALL_MANAGE=1" { manage = true }
+            else if line == "DZ_INSTALL_MANAGE=0" { manage = false }
+            else if line == "DZ_INSTALL_CONF=1" { conf = true }
+            else if line == "DZ_INSTALL_CONF=0" { conf = false }
+            else if line == "DZ_INSTALL_SVC=1" { svc = true }
+            else if line == "DZ_INSTALL_SVC=0" { svc = false }
+            else if line == "DZ_INSTALL_IFACE=1" { iface = true }
+            else if line == "DZ_INSTALL_IFACE=0" { iface = false }
+        }
+        guard let m = manage, let c = conf, let s = svc, let i = iface else {
+            return nil
+        }
+        if m && c && s && i {
+            return .complete
+        }
+        if !m {
+            return .notInstalled
+        }
+        return .inconsistent
     }
 }

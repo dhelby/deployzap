@@ -334,7 +334,7 @@ public struct L10n: Sendable {
         isRU ? "Подобрать порт" : "Pick Port"
     }
     public var p2PortAvailable: String {
-        isRU ? "Порт свободен" : "Port available"
+        isRU ? "Формат порта корректен" : "Valid port format"
     }
     public var p2PortInvalid: String {
         isRU ? "Укажите порт от 1 до 65535, кроме 22." : "Enter a port between 1 and 65535, except 22."
@@ -560,6 +560,34 @@ public struct L10n: Sendable {
     public var p4ExportNothingSelectedWarn: String {
         isRU ? "Включите хотя бы один тип файлов для экспорта." : "Enable at least one export option."
     }
+    public var p4ExportFolderNotWritableWarn: String {
+        isRU
+            ? "Нет прав на запись в выбранную папку — выберите другую папку на Mac."
+            : "Selected destination folder is not writable — choose another folder on your Mac."
+    }
+    public var p4DeviceNameAccessibility: String {
+        isRU ? "Имя устройства" : "Device name"
+    }
+    public var p4DeviceTypeAccessibility: String {
+        isRU ? "Тип устройства" : "Device type"
+    }
+    public var p4RemoveDeviceAccessibility: String {
+        isRU ? "Удалить устройство" : "Remove device"
+    }
+    public var p4LaunchSummaryTitle: String {
+        isRU ? "Сводка перед запуском" : "Pre-Launch Summary"
+    }
+    public var p4LaunchSummaryServer: String { isRU ? "Сервер" : "Server" }
+    public var p4LaunchSummarySSH: String { isRU ? "SSH" : "SSH" }
+    public var p4LaunchSummaryProtocol: String { isRU ? "VPN" : "VPN" }
+    public var p4LaunchSummaryDevices: String { isRU ? "Устройства" : "Devices" }
+    public var p4LaunchSummaryExportFolder: String { isRU ? "Экспорт" : "Export" }
+    public var p4LaunchSummaryPasswordRotated: String { isRU ? "новый пароль root" : "new root password" }
+    public var p4LaunchSummaryPasswordUnchanged: String { isRU ? "пароль без смены" : "password unchanged" }
+    public var p4LaunchSummaryPortRandom: String { isRU ? "случайный порт" : "random port" }
+    public var p4LaunchSummaryCleanupNote: String {
+        isRU ? "Комплектные профили (my_laptop, my_phone) будут удалены." : "Bundled profiles (my_laptop, my_phone) will be removed."
+    }
 
     // MARK: - Step 5: Deployment
 
@@ -587,6 +615,25 @@ public struct L10n: Sendable {
     }
     public var p5CancelConfirmAction: String {
         isRU ? "Остановить" : "Stop Deployment"
+    }
+    public var quitDuringDeploymentTitle: String {
+        isRU ? "Установка ещё выполняется" : "Deployment in Progress"
+    }
+    public func quitDuringDeploymentMessage(stageTitle: String?) -> String {
+        if let stageTitle, !stageTitle.isEmpty {
+            return isRU
+                ? "Сейчас выполняется этап «\(stageTitle)». Прерывание может оставить сервер в промежуточном состоянии. Точка восстановления будет сохранена, чтобы вы могли продолжить позже."
+                : "Stage “\(stageTitle)” is currently running. Quitting now may leave the server in an intermediate state. A resume checkpoint will be saved so you can continue later."
+        }
+        return isRU
+            ? "Сейчас выполняется операция на сервере. Прерывание может оставить его в промежуточном состоянии."
+            : "A remote server operation is currently running. Quitting now may leave the server in an intermediate state."
+    }
+    public var quitStayAction: String {
+        isRU ? "Вернуться к установке" : "Return to Deployment"
+    }
+    public var quitStopAndExitAction: String {
+        isRU ? "Прервать и выйти" : "Stop & Quit"
     }
 
     // MARK: - Step 6: Summary
@@ -631,6 +678,20 @@ public struct L10n: Sendable {
         isRU
             ? "Отсканируйте для импорта стандартного .conf профиля"
             : "Scan to import the standard .conf profile"
+    }
+    public var p6NoResultTitle: String {
+        isRU ? "Итоги установки недоступны" : "Deployment Summary Unavailable"
+    }
+    public var p6NoResultSubtitle: String {
+        isRU
+            ? "Завершённые данные текущей сессии отсутствуют. Вернитесь к настройке или выберите сервер из истории."
+            : "No completed deployment data is loaded in this session. Return to setup or pick a server from history."
+    }
+    public var p6NoResultAction: String {
+        isRU ? "К подключению" : "Back to Server Setup"
+    }
+    public var p6QRUnavailable: String {
+        isRU ? "QR-код недоступен для этого профиля." : "QR code is unavailable for this profile."
     }
     public var p6CopiedInline: String { isRU ? "Скопировано" : "Copied" }
     public var p6AccessFileSaved: String {
@@ -942,6 +1003,10 @@ public struct L10n: Sendable {
             return isRU
                 ? "Ключ подлинности сервера изменился — если вы переустанавливали ОС, подтвердите новый ключ"
                 : "Server identity key changed — if you reinstalled the OS, confirm the new key"
+        case .knownHostsReadFailed(let path):
+            return isRU
+                ? "Не удалось прочитать файл known_hosts (\(path)) — проверка ключа сервера остановлена"
+                : "Failed to read known_hosts (\(path)) — host key verification aborted"
         case .authenticationFailed:
             return isRU ? "Неверный логин или пароль" : "Invalid username or password"
         case .connectionRefused:
@@ -986,6 +1051,14 @@ public struct L10n: Sendable {
             return isRU
                 ? "Невозможно подтвердить обязательную перезагрузку #\(n) (отсутствует сохранённый boot_id) — перезагрузите VPS один раз и нажмите «Повторить»"
                 : "Cannot verify mandatory Reboot #\(n) (missing saved boot_id) — reboot the VPS once and click Retry"
+        case .rebootStateMismatch(let n, let expected, let actual):
+            return isRU
+                ? "Перезагрузка #\(n) произошла, но этап установщика не завершился (setup_state=\(actual), ожидался \(expected)) — повторите этап"
+                : "Reboot #\(n) occurred, but the installer pass did not complete (setup_state=\(actual), expected \(expected)) — retry this stage"
+        case .incompleteInstallStateDetected:
+            return isRU
+                ? "На сервере обнаружены следы незавершённой установки (manage_amneziawg.sh без активного сервиса или конфига awg0) — очистите сервер на Шаге 1 и запустите заново"
+                : "Incomplete server installation detected (manage_amneziawg.sh without an active awg0 service/config) — clean up the server on Step 1 and re-run"
         case .remoteStateReadFailed(let path):
             return isRU
                 ? "Не удалось прочитать или сохранить файл состояния на сервере (\(path)) — проверьте доступ по SSH и повторите этап"
@@ -1006,6 +1079,10 @@ public struct L10n: Sendable {
             return isRU
                 ? "Не удалось удалить комплектные профили на сервере"
                 : "Failed to remove bundled profiles on the server"
+        case .fail2banVerificationFailed:
+            return isRU
+                ? "Не удалось подтвердить активный статус Fail2ban на сервере"
+                : "Failed to verify active Fail2ban status on the server"
         case .liveAWGConfigReadFailed(let file, let field):
             return isRU
                 ? "Не удалось прочитать параметр \(field) из \(file) на сервере"
@@ -1026,6 +1103,10 @@ public struct L10n: Sendable {
             return isRU
                 ? "Не удалось скачать конфиг \(name)"
                 : "Failed to download config for \(name)"
+        case .clientStateMismatch(let name):
+            return isRU
+                ? "Профиль \(name) на сервере повреждён или не соответствует выбранным параметрам (PSK/файлы) — очистите сервер и повторите"
+                : "Client profile \(name) on the server is incomplete or mismatches requested settings (PSK/files) — clean up and retry"
         case .exportFilesMissing(let name):
             return isRU
                 ? "Не найдены выбранные файлы экспорта для \(name)"
@@ -1042,6 +1123,10 @@ public struct L10n: Sendable {
             return isRU ? "Проверьте параметры подключения" : "Check connection settings"
         case .cancelled:
             return isRU ? "Отменено пользователем" : "Cancelled by user"
+        case .sshOutputLimitExceeded:
+            return isRU
+                ? "Превышен безопасный лимит вывода SSH-команды (16 МБ) — процесс остановлен"
+                : "SSH command output exceeded the 16 MB safety limit — process terminated"
         case .remoteCommandFailed:
             return isRU ? "Ошибка выполнения на сервере" : "Server command failed"
         case .connectionOther(let detail):
