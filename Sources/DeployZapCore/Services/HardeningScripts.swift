@@ -31,6 +31,34 @@ public enum HardeningScripts {
         """
     }
 
+    /// Creates all requested client profiles and streams their exported artifacts (`conf`, `png`, `vpnuri`, `vpnuri.png`)
+    /// in a single SSH connection so post-UFW runs stay well below `ufw limit`'s 6-connections/30s threshold.
+    public static func buildAddAndFetchClientsScript(clientNames: [String], disablePSK: Bool) -> String {
+        let quotedNames = clientNames.map(shellQuote).joined(separator: " ")
+        let pskFlag = disablePSK ? "--no-psk" : "--psk"
+        return """
+        set -euo pipefail
+        ADD_RC=0
+        bash /root/awg/manage_amneziawg.sh add \(quotedNames) \(pskFlag) --no-color --json || ADD_RC=$?
+        if [ "$ADD_RC" -ne 0 ]; then
+          for name in \(quotedNames); do
+            [ -f "/root/awg/${name}.conf" ] || exit "$ADD_RC"
+          done
+        fi
+        echo '===DZ_BUNDLE_START==='
+        for name in \(quotedNames); do
+          for ext in conf png vpnuri vpnuri.png; do
+            f="/root/awg/${name}.${ext}"
+            if [ -f "$f" ]; then
+              printf '===DZ_BEGIN:%s:%s===\\n' "$name" "$ext"
+              base64 "$f"
+              printf '\\n===DZ_END:%s:%s===\\n' "$name" "$ext"
+            fi
+          done
+        done
+        """
+    }
+
     /// Parses output from `buildClientBundleFetchScript` into `[clientName: [extension: Data]]`.
     public static func parseClientBundleOutput(_ output: String) -> [String: [String: Data]] {
         var result: [String: [String: Data]] = [:]
@@ -747,11 +775,13 @@ public enum HardeningScripts {
     /// Configures resilient APT defaults (`/etc/apt/apt.conf.d/99-deployzap-resilience.conf`) so every
     /// subsequent `apt` / `apt-get` call (including inside `install_amneziawg.sh`) handles transient
     /// Ubuntu/Launchpad 503 bursts, HTTP/1.1 pipelining stalls, slow mirrors, and first-boot dpkg locks.
-    /// Optionally repairs interrupted dpkg state and refreshes APT package lists (`apt-get update`) with retries.
+    /// Optionally repairs interrupted dpkg state, refreshes APT package lists (`apt-get update`) with retries,
+    /// and cleans orphaned dependency packages (`apt-get autoremove -y -qq`).
     public static func buildAptPrepareScript(
         forceIPv4: Bool,
         refreshLists: Bool,
-        temporaryIPv4Fallback: Bool = false
+        temporaryIPv4Fallback: Bool = false,
+        autoremoveOrphans: Bool = false
     ) -> String {
         var lines: [String] = [
             "set -euo pipefail",
@@ -783,12 +813,17 @@ public enum HardeningScripts {
             ])
         }
 
-        if refreshLists {
+        if refreshLists || autoremoveOrphans {
             lines.append(contentsOf: [
                 "if ! apt-get check >/dev/null 2>&1; then",
                 "  echo \"[DeployZap] Repairing interrupted dpkg state...\"",
                 "  dpkg --configure -a --force-confdef --force-confold || true",
-                "fi",
+                "fi"
+            ])
+        }
+
+        if refreshLists {
+            lines.append(contentsOf: [
                 "APT_OK=0",
                 "for attempt in 1 2 3; do",
                 "  if [ \"$attempt\" -ge 2 ] && ip -4 route show default 2>/dev/null | grep -q .; then",
@@ -813,6 +848,10 @@ public enum HardeningScripts {
                 "  exit 1",
                 "fi"
             ])
+        }
+
+        if autoremoveOrphans {
+            lines.append("DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 autoremove -y -qq >/dev/null 2>&1 || true")
         }
 
         lines.append("echo 'DZ_APT_READY=1'")
@@ -914,84 +953,6 @@ public enum HardeningScripts {
             of: #"\[IP:\s*[0-9a-fA-F:]*:[0-9a-fA-F:]+\s+[0-9]+\]"#,
             options: [.regularExpression, .caseInsensitive]
         ) != nil
-    }
-
-    /// Safe non-interactive `apt update && apt upgrade` script for a clean Ubuntu 24.04 / 26.04 VPS.
-    /// Waits for first-boot dpkg locks (`DPkg::Lock::Timeout=300`), enables APT retries against transient
-    /// mirror 503s, avoids interactive conffile prompts, and uses `upgrade --with-new-pkgs` so boot-critical
-    /// packages are never removed.
-    public static func buildSystemUpdateScript() -> String {
-        """
-        #!/usr/bin/env bash
-        set -euo pipefail
-        export DEBIAN_FRONTEND=noninteractive
-
-        APT_OPTS=(
-          -o Acquire::Retries=5
-          -o Acquire::http::Timeout=60
-          -o Acquire::https::Timeout=60
-          -o Acquire::http::Pipeline-Depth=0
-          -o Acquire::https::Pipeline-Depth=0
-        )
-
-        echo "[DeployZap] Updating apt package lists..."
-        UPD_OK=0
-        for attempt in 1 2 3; do
-          if [ "$attempt" -ge 2 ] && ip -4 route show default 2>/dev/null | grep -q .; then
-            if apt-get "${APT_OPTS[@]}" -o Acquire::ForceIPv4=true -o DPkg::Lock::Timeout=300 update --error-on=any; then
-              UPD_OK=1
-              break
-            fi
-          else
-            if apt-get "${APT_OPTS[@]}" -o DPkg::Lock::Timeout=300 update --error-on=any; then
-              UPD_OK=1
-              break
-            fi
-          fi
-          if [ "$attempt" -lt 3 ]; then
-            WAIT=$((attempt * 10))
-            echo "[DeployZap] apt-get update failed (attempt ${attempt}/3), retrying in ${WAIT}s..."
-            sleep "$WAIT"
-          fi
-        done
-        if [ "$UPD_OK" -ne 1 ]; then
-          echo "ERROR: apt-get update failed after 3 attempts" >&2
-          exit 1
-        fi
-
-        if ! apt-get check >/dev/null 2>&1; then
-          echo "[DeployZap] Repairing interrupted dpkg state..."
-          dpkg --configure -a --force-confdef --force-confold || true
-        fi
-
-        echo "[DeployZap] Upgrading system packages (apt-get upgrade --with-new-pkgs)..."
-        UPG_OK=0
-        for attempt in 1 2 3; do
-          if [ "$attempt" -ge 2 ] && ip -4 route show default 2>/dev/null | grep -q .; then
-            if apt-get "${APT_OPTS[@]}" -o Acquire::ForceIPv4=true -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade -y --with-new-pkgs; then
-              UPG_OK=1
-              break
-            fi
-          else
-            if apt-get "${APT_OPTS[@]}" -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade -y --with-new-pkgs; then
-              UPG_OK=1
-              break
-            fi
-          fi
-          if [ "$attempt" -lt 3 ]; then
-            WAIT=$((attempt * 10))
-            echo "[DeployZap] apt-get upgrade failed (attempt ${attempt}/3), retrying in ${WAIT}s..."
-            sleep "$WAIT"
-          fi
-        done
-        if [ "$UPG_OK" -ne 1 ]; then
-          echo "ERROR: apt-get upgrade failed after 3 attempts" >&2
-          exit 1
-        fi
-
-        echo "[DeployZap] System packages are up to date."
-        echo "DZ_SYS_UPDATED=1"
-        """
     }
 
     /// Phase 1 of safe two-phase SSH port migration: opens BOTH `oldPort` and `newPort`
@@ -1400,16 +1361,19 @@ public enum HardeningScripts {
 
             # Remove stale rule for migrated non-standard previous SSH port (\(prev)/tcp)
             if ! ss -H -tln 2>/dev/null | grep -Eq ":\(prev)([[:space:]]|$)"; then
-              ufw --force delete limit "\(prev)/tcp" 2>/dev/null || true
-              ufw --force delete allow "\(prev)/tcp" 2>/dev/null || true
-              ufw --force delete limit "\(prev)" 2>/dev/null || true
-              ufw --force delete allow "\(prev)" 2>/dev/null || true
+              if printf '%s\\n' "$CURRENT_UFW" | grep -qE '^\\[[[:space:]]*[0-9]+\\][[:space:]]+\(prev)(\\/tcp)?([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)'; then
+                ufw --force delete limit "\(prev)/tcp" >/dev/null 2>&1 || true
+                ufw --force delete allow "\(prev)/tcp" >/dev/null 2>&1 || true
+                ufw --force delete limit "\(prev)" >/dev/null 2>&1 || true
+                ufw --force delete allow "\(prev)" >/dev/null 2>&1 || true
 
-              while true; do
-                NUM=$(ufw status numbered | awk '/^\\[[[:space:]]*[0-9]+\\][[:space:]]+\(prev)(\\/tcp)?([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)/ { sub(/^\\[[[:space:]]*/, ""); sub(/\\].*$/, ""); print }' | sort -rn | head -n1 || true)
-                [ -n "$NUM" ] || break
-                ufw --force delete "$NUM" >/dev/null 2>&1 || { echo "ERROR: failed to delete UFW rule #$NUM" >&2; exit 1; }
-              done
+                while true; do
+                  NUM=$(ufw status numbered | awk '/^\\[[[:space:]]*[0-9]+\\][[:space:]]+\(prev)(\\/tcp)?([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)/ { sub(/^\\[[[:space:]]*/, ""); sub(/\\].*$/, ""); print }' | sort -rn | head -n1 || true)
+                  [ -n "$NUM" ] || break
+                  ufw --force delete "$NUM" >/dev/null 2>&1 || { echo "ERROR: failed to delete UFW rule #$NUM" >&2; exit 1; }
+                done
+                UFW_CHANGED=1
+              fi
             fi
             """
 
@@ -1435,31 +1399,45 @@ public enum HardeningScripts {
           exit 1
         fi
 
+        CURRENT_UFW=$(ufw status numbered 2>/dev/null || true)
+        UFW_CHANGED=0
+
         # Ensure desired SSH and AWG ports are allowed before pruning
-        ufw limit "${SSH_PORT}/tcp" comment "SSH Rate Limit"
-        ufw allow "${AWG_PORT}/udp" comment "AmneziaWG VPN"
+        if ! printf '%s\\n' "$CURRENT_UFW" | grep -qE '^\\[[[:space:]]*[0-9]+\\][[:space:]]+'"${SSH_PORT}"'/tcp[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)'; then
+          ufw limit "${SSH_PORT}/tcp" comment "SSH Rate Limit"
+          UFW_CHANGED=1
+        fi
+        if ! printf '%s\\n' "$CURRENT_UFW" | grep -qE '^\\[[[:space:]]*[0-9]+\\][[:space:]]+'"${AWG_PORT}"'/udp[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)'; then
+          ufw allow "${AWG_PORT}/udp" comment "AmneziaWG VPN"
+          UFW_CHANGED=1
+        fi
 
         # Remove port 22 / OpenSSH rules when SSH moved to a custom port
         if [ "$SSH_PORT" -ne 22 ]; then
-          ufw --force delete allow 22/tcp 2>/dev/null || true
-          ufw --force delete limit 22/tcp 2>/dev/null || true
-          ufw --force delete allow 22 2>/dev/null || true
-          ufw --force delete limit 22 2>/dev/null || true
-          ufw --force delete allow OpenSSH 2>/dev/null || true
-          ufw --force delete limit OpenSSH 2>/dev/null || true
+          if printf '%s\\n' "$CURRENT_UFW" | grep -qE '^\\[[[:space:]]*[0-9]+\\][[:space:]]+(22(\\/tcp)?|OpenSSH)([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)'; then
+            ufw --force delete allow 22/tcp >/dev/null 2>&1 || true
+            ufw --force delete limit 22/tcp >/dev/null 2>&1 || true
+            ufw --force delete allow 22 >/dev/null 2>&1 || true
+            ufw --force delete limit 22 >/dev/null 2>&1 || true
+            ufw --force delete allow OpenSSH >/dev/null 2>&1 || true
+            ufw --force delete limit OpenSSH >/dev/null 2>&1 || true
 
-          # Sweep any remaining numbered rules targeting port 22 (reverse order keeps indices stable)
-          while true; do
-            NUM=$(ufw status numbered | awk '/^\\[[[:space:]]*[0-9]+\\][[:space:]]+(22(\\/tcp)?|OpenSSH)([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)/ { sub(/^\\[[[:space:]]*/, ""); sub(/\\].*$/, ""); print }' | sort -rn | head -n1 || true)
-            [ -n "$NUM" ] || break
-            ufw --force delete "$NUM" >/dev/null 2>&1 || { echo "ERROR: failed to delete UFW rule #$NUM" >&2; exit 1; }
-          done
+            # Sweep any remaining numbered rules targeting port 22 (reverse order keeps indices stable)
+            while true; do
+              NUM=$(ufw status numbered | awk '/^\\[[[:space:]]*[0-9]+\\][[:space:]]+(22(\\/tcp)?|OpenSSH)([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)/ { sub(/^\\[[[:space:]]*/, ""); sub(/\\].*$/, ""); print }' | sort -rn | head -n1 || true)
+              [ -n "$NUM" ] || break
+              ufw --force delete "$NUM" >/dev/null 2>&1 || { echo "ERROR: failed to delete UFW rule #$NUM" >&2; exit 1; }
+            done
+            UFW_CHANGED=1
+          fi
         fi
         \(prevCleanupBlock)
         if ! ufw status | grep -qi "Status: active"; then
           ufw --force enable
+          UFW_CHANGED=1
+        elif [ "$UFW_CHANGED" -eq 1 ]; then
+          ufw reload
         fi
-        ufw reload
 
         STATUS_OUT=$(ufw status numbered)
         printf '%s\\n' "$STATUS_OUT"

@@ -157,7 +157,7 @@ struct Step1ServerAccessView: View {
                         }
                     }
                     .buttonStyle(DZSecondaryButtonStyle())
-                    .disabled(vm.isTestingSSH || vm.isCleaningServer || vm.isUpdatingSystem || !vm.config.isStep1Valid)
+                    .disabled(vm.isTestingSSH || vm.isCleaningServer || !vm.config.isStep1Valid)
                     .fixedSize()
 
                     Spacer(minLength: 10)
@@ -256,77 +256,19 @@ struct Step1ServerAccessView: View {
         }
     }
 
-    private var systemUpdateStatusText: String {
-        if vm.isRebootingAfterUpdate {
-            if vm.updateRebootAttempt > 0 {
-                return l10n.waitingForServerAttempt(vm.updateRebootAttempt)
-            }
-            return l10n.p1RebootingAfterUpdate
-        }
-        return l10n.p1UpdatingSystemProgress
-    }
-
     @ViewBuilder
     private func existingInstallationBanner(_ report: ExistingInstallationReport) -> some View {
         if report.isClean {
             DZStatusBanner(tone: .ok) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .center, spacing: 8) {
-                        Image(systemName: "checkmark.shield.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(DZTheme.okColor(for: scheme))
-                        Text(l10n.p1CleanVPSBadge)
-                            .font(DZFont.bodySemibold)
-                            .foregroundStyle(DZTheme.okColor(for: scheme))
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: "checkmark.shield.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(DZTheme.okColor(for: scheme))
+                    Text(l10n.p1CleanVPSBadge)
+                        .font(DZFont.bodySemibold)
+                        .foregroundStyle(DZTheme.okColor(for: scheme))
 
-                        Spacer(minLength: 8)
-
-                        if vm.systemUpdated {
-                            DZBadge(l10n.p1SystemUpdatedBadge, icon: "checkmark.circle.fill", tone: .ok)
-                        } else if !vm.isUpdatingSystem {
-                            Button {
-                                vm.runSystemUpdate()
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "arrow.triangle.2.circlepath")
-                                        .font(.system(size: 11, weight: .semibold))
-                                    Text(l10n.p1UpdateSystemButton)
-                                        .lineLimit(1)
-                                }
-                            }
-                            .buttonStyle(DZSecondaryButtonStyle(compact: true))
-                            .fixedSize()
-                        }
-                    }
-
-                    if vm.isUpdatingSystem {
-                        Divider()
-                            .overlay(DZTheme.okColor(for: scheme).opacity(0.24))
-
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text(systemUpdateStatusText)
-                                .font(DZFont.captionMedium)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-
-                    if vm.systemUpdated {
-                        Text(l10n.p1SystemUpdatedRebootNote)
-                            .font(DZFont.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    if let updErr = vm.systemUpdateError {
-                        DZBadge(l10n.errorMessage(updErr), icon: "xmark.octagon.fill", tone: .error, lineLimit: 2)
-                    }
-
-                    if !vm.systemUpdated && !vm.systemUpdateLogs.isEmpty {
-                        DZMiniLogView(lines: vm.systemUpdateLogs)
-                    }
+                    Spacer(minLength: 0)
                 }
             }
         } else {

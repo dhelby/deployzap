@@ -39,7 +39,7 @@ public final class AppViewModel {
     // Core Configuration
     public var config: DeployConfig = DeployConfig()
 
-    // Step 1 SSH Check, Pre-Install Cleanup & System Update State
+    // Step 1 SSH Check & Pre-Install Cleanup State
     public var isTestingSSH: Bool = false
     public var serverInspection: ServerInspection?
     public var sshTestError: UserFacingError?
@@ -47,12 +47,6 @@ public final class AppViewModel {
     public var cleanupLogs: [DZMiniLogLine] = []
     public var cleanupError: UserFacingError?
     public var showCleanupConfirm: Bool = false
-    public var isUpdatingSystem: Bool = false
-    public var isRebootingAfterUpdate: Bool = false
-    public var updateRebootAttempt: Int = 0
-    public var systemUpdated: Bool = false
-    public var systemUpdateLogs: [DZMiniLogLine] = []
-    public var systemUpdateError: UserFacingError?
 
     // Server History (max 5 recent servers for resuming after network drops; passwords never stored on disk)
     public var historyEntries: [ServerHistoryEntry] = []
@@ -120,6 +114,7 @@ public final class AppViewModel {
     // Step 5 Deployment Pipeline State
     public var stages: [PipelineStageState] = PipelineStageID.allCases.map { PipelineStageState(id: $0) }
     public var logs: [LogEntry] = []
+    public var totalLogLineCount: Int = 0
     public var isDeploying: Bool = false
     public var isCancellingDeployment: Bool = false
     public var lastDeploymentHost: String?
@@ -173,7 +168,6 @@ public final class AppViewModel {
     private var sshPortChangedInRun = false
     private var activeDeploymentRunID: UUID = UUID()
     private var currentSessionLogPath: String?
-    private var fullSystemUpdateLogLines: [String] = []
     private var fullCleanupLogLines: [String] = []
 
     public init() {
@@ -187,7 +181,7 @@ public final class AppViewModel {
         switch currentStep {
         case .welcome: return true
         case .serverAccess:
-            guard config.isStep1Valid && sshTestError == nil && !isTestingSSH && !isCleaningServer && !isUpdatingSystem else {
+            guard config.isStep1Valid && sshTestError == nil && !isTestingSSH && !isCleaningServer else {
                 return false
             }
             if let info = serverInspection {
@@ -284,7 +278,7 @@ public final class AppViewModel {
     }
 
     public var isStep1Busy: Bool {
-        isTestingSSH || isCleaningServer || isUpdatingSystem || isDeploying
+        isTestingSSH || isCleaningServer || isDeploying
     }
 
     public func dismissTextFieldFocus() {
@@ -310,11 +304,6 @@ public final class AppViewModel {
         if !fullCleanupLogLines.isEmpty {
             lines.append("[STEP 1: SERVER CLEANUP]")
             lines.append(contentsOf: fullCleanupLogLines)
-            lines.append("")
-        }
-        if !fullSystemUpdateLogLines.isEmpty {
-            lines.append("[STEP 1: SYSTEM UPDATE]")
-            lines.append(contentsOf: fullSystemUpdateLogLines)
             lines.append("")
         }
         return lines
@@ -478,10 +467,6 @@ public final class AppViewModel {
         cleanupError = nil
         cleanupLogs = []
         fullCleanupLogLines = []
-        systemUpdated = false
-        systemUpdateLogs = []
-        fullSystemUpdateLogLines = []
-        systemUpdateError = nil
     }
 
     public func clearPendingResume(resetRunFlags: Bool = true) {
@@ -508,6 +493,7 @@ public final class AppViewModel {
             liveDetectedAWGProtocol = nil
             stages = PipelineStageID.allCases.map { PipelineStageState(id: $0) }
             logs = []
+            totalLogLineCount = 0
             elapsedSeconds = 0
             confirmedSteps = confirmedSteps.contains(.welcome) ? [.welcome] : []
             hardeningCompletedInRun = false
@@ -518,148 +504,6 @@ public final class AppViewModel {
             hasUserEditedExportFolder = false
         }
         syncDefaultExportFolderIfUnmodified()
-    }
-
-    public func runSystemUpdate() {
-        guard !isStep1Busy,
-              let port = effectiveStep1SSHPort,
-              let inspection = serverInspection,
-              inspection.existingInstallation.isClean else { return }
-
-        let script = HardeningScripts.buildSystemUpdateScript()
-        dismissTextFieldFocus()
-        isUpdatingSystem = true
-        isRebootingAfterUpdate = false
-        updateRebootAttempt = 0
-        systemUpdateError = nil
-        systemUpdateLogs = []
-        fullSystemUpdateLogLines = []
-
-        let creds = SSHCredentials(
-            host: config.trimmedHost,
-            port: port,
-            username: config.sshUser.trimmingCharacters(in: .whitespacesAndNewlines),
-            password: config.currentPassword
-        )
-
-        step1Task?.cancel()
-        step1Task = Task { [weak self] in
-            guard let self else { return }
-            do {
-                // Capture current boot_id before update so we can verify reboot cleanly
-                let bootBeforeRes = try await self.sshService.run(
-                    credentials: creds,
-                    command: "cat /proc/sys/kernel/random/boot_id",
-                    connectTimeoutSeconds: 10
-                )
-                let bootIDBefore = bootBeforeRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-
-                let res = try await self.sshService.run(credentials: creds, command: script, connectTimeoutSeconds: 20) { [weak self] line in
-                    Task { @MainActor in
-                        guard let self else { return }
-                        self.fullSystemUpdateLogLines.append(line)
-                        self.systemUpdateLogs.append(DZMiniLogLine(line))
-                        if self.systemUpdateLogs.count > 250 {
-                            self.systemUpdateLogs.removeFirst(self.systemUpdateLogs.count - 250)
-                        }
-                    }
-                }
-                guard res.exitCode == 0 else {
-                    self.systemUpdateError = UserFacingError.classifySSHStderr(
-                        res.stderr,
-                        exitCode: res.exitCode,
-                        host: creds.host,
-                        port: creds.port,
-                        stdout: res.stdout
-                    )
-                    self.isUpdatingSystem = false
-                    self.isRebootingAfterUpdate = false
-                    return
-                }
-
-                // Trigger clean server reboot before deployment begins
-                self.isRebootingAfterUpdate = true
-                let rebootLogText = self.language == .ru
-                    ? "[DeployZap] Перезагрузка сервера после обновления пакетов…"
-                    : "[DeployZap] Rebooting server after package updates…"
-                self.fullSystemUpdateLogLines.append(rebootLogText)
-                self.systemUpdateLogs.append(DZMiniLogLine(rebootLogText))
-                _ = try? await self.sshService.run(
-                    credentials: creds,
-                    command: "nohup sh -c 'sleep 2 && reboot' >/dev/null 2>&1 &",
-                    connectTimeoutSeconds: 10
-                )
-
-                try await Task.sleep(for: .seconds(10))
-
-                let deadline = Date().addingTimeInterval(300)
-                var attempt = 0
-                var rebootVerified = false
-
-                while Date() < deadline {
-                    try Task.checkCancellation()
-                    attempt += 1
-                    self.updateRebootAttempt = attempt
-                    if let probe = try? await self.sshService.run(
-                        credentials: creds,
-                        command: "cat /proc/sys/kernel/random/boot_id",
-                        connectTimeoutSeconds: 6
-                    ), probe.exitCode == 0 {
-                        let currentBoot = probe.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !currentBoot.isEmpty && currentBoot != bootIDBefore {
-                            rebootVerified = true
-                            break
-                        }
-                    }
-                    try await Task.sleep(for: .seconds(4))
-                }
-
-                guard rebootVerified else {
-                    self.systemUpdateError = .rebootTimeout(rebootNumber: 1)
-                    self.isUpdatingSystem = false
-                    self.isRebootingAfterUpdate = false
-                    self.updateRebootAttempt = 0
-                    return
-                }
-
-                // Brief systemd stabilization & fresh server inspection
-                try await Task.sleep(for: .seconds(3))
-                let onlineLogText = self.language == .ru
-                    ? "[DeployZap] Сервер вернулся после перезагрузки, проверка состояния…"
-                    : "[DeployZap] Server back online after reboot, verifying status…"
-                self.fullSystemUpdateLogLines.append(onlineLogText)
-                self.systemUpdateLogs.append(DZMiniLogLine(onlineLogText))
-                if let fresh = try? await self.sshService.inspectServer(credentials: creds) {
-                    self.serverInspection = fresh
-                }
-
-                self.systemUpdated = true
-                self.systemUpdateError = nil
-                self.isRebootingAfterUpdate = false
-                self.updateRebootAttempt = 0
-                self.isUpdatingSystem = false
-                self.showToast(.systemUpdated)
-            } catch is CancellationError {
-                self.isRebootingAfterUpdate = false
-                self.updateRebootAttempt = 0
-                self.isUpdatingSystem = false
-            } catch let err as SSHError {
-                self.systemUpdateError = err.userFacingError
-                self.isRebootingAfterUpdate = false
-                self.updateRebootAttempt = 0
-                self.isUpdatingSystem = false
-            } catch let uf as UserFacingError {
-                self.systemUpdateError = uf
-                self.isRebootingAfterUpdate = false
-                self.updateRebootAttempt = 0
-                self.isUpdatingSystem = false
-            } catch {
-                self.systemUpdateError = UserFacingError.classifySSHStderr(error.localizedDescription, host: creds.host, port: creds.port)
-                self.isRebootingAfterUpdate = false
-                self.updateRebootAttempt = 0
-                self.isUpdatingSystem = false
-            }
-        }
     }
 
     public func runServerCleanup() {
@@ -855,6 +699,7 @@ public final class AppViewModel {
         if stage == .preflight {
             stages = PipelineStageID.allCases.map { PipelineStageState(id: $0) }
             logs = []
+            totalLogLineCount = 0
             elapsedSeconds = 0
             currentSessionLogPath = nil
             startSessionLogFile()
@@ -933,9 +778,10 @@ public final class AppViewModel {
                         self.liveDetectedAWGProtocol = proto
                     }
                     self.logs.append(LogEntry(level: level, message: message))
+                    self.totalLogLineCount += 1
                     self.appendToSessionLogFile(level: level, message: message)
-                    if self.logs.count > 1200 {
-                        self.logs.removeFirst(self.logs.count - 1200)
+                    if self.logs.count > 5000 {
+                        self.logs.removeFirst(self.logs.count - 5000)
                     }
                 }
             },
@@ -1098,10 +944,6 @@ public final class AppViewModel {
         cleanupError = nil
         cleanupLogs = []
         fullCleanupLogLines = []
-        systemUpdateError = nil
-        systemUpdateLogs = []
-        fullSystemUpdateLogLines = []
-        systemUpdated = false
         currentSessionLogPath = historyLogURL(for: entry)?.path
         hardeningCompletedInRun = entry.hardeningCompleted
         passwordChangedInRun = entry.passwordChanged
@@ -1185,6 +1027,7 @@ public final class AppViewModel {
             return PipelineStageState(id: st, status: .pending)
         }
         logs = []
+        totalLogLineCount = 0
         elapsedSeconds = 0
         currentStep = .deployment
         startDeployment(from: resumeStage)
@@ -1353,7 +1196,15 @@ public final class AppViewModel {
     }
 
     public func copyFullLog() {
-        copyToClipboard(buildFullLogReportText(), toast: .copiedLog)
+        let text: String
+        if let path = currentSessionLogPath,
+           let fileText = try? String(contentsOfFile: path, encoding: .utf8),
+           !fileText.isEmpty {
+            text = fileText
+        } else {
+            text = buildFullLogReportText()
+        }
+        copyToClipboard(text, toast: .copiedLog)
     }
 
     public func saveFullLogToTxt() {
@@ -1415,19 +1266,13 @@ public final class AppViewModel {
         fullCleanupLogLines = []
         cleanupError = nil
         showCleanupConfirm = false
-        isUpdatingSystem = false
-        isRebootingAfterUpdate = false
-        updateRebootAttempt = 0
-        systemUpdated = false
-        systemUpdateLogs = []
-        fullSystemUpdateLogLines = []
-        systemUpdateError = nil
         showCancelDeploymentConfirm = false
         selectedQRArtifact = nil
         selectedQRImage = nil
         toastKind = nil
         stages = PipelineStageID.allCases.map { PipelineStageState(id: $0) }
         logs = []
+        totalLogLineCount = 0
         failedStage = nil
         deploymentError = nil
         deploymentResult = nil

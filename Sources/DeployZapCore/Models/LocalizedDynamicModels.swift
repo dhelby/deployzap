@@ -128,7 +128,6 @@ public enum ToastKind: Equatable, Sendable {
     case copiedVpn
     case copiedLog
     case serverCleaned
-    case systemUpdated
     case savedLogFile
     case hostKeyReset
 }
@@ -161,6 +160,7 @@ public enum LogMessage: Equatable, Sendable {
     case preparingAptSources
     case aptSourcesUpdated
     case retryingTransientAptError(attempt: Int, maxAttempts: Int, waitSeconds: Int)
+    case retryingSSHRateLimit(attempt: Int, maxAttempts: Int, waitSeconds: Int)
     case runningInstallerStep1(args: String)
     case step1FinishedWaitingReboot1(exitCode: Int32)
     case skippingReboot2(setupState: Int)

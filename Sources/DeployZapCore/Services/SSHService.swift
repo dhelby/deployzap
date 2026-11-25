@@ -417,7 +417,19 @@ public final class SSHLineStreamCollector: @unchecked Sendable {
             bytes.removeLast()
         }
         let decoded = String(decoding: bytes, as: UTF8.self)
-        let cleaned = HardeningScripts.stripANSICodes(decoded)
+        let ansiCleaned = HardeningScripts.stripANSICodes(decoded)
+        let cleaned: String
+        if ansiCleaned.contains("\r") {
+            let segments = ansiCleaned.split(separator: "\r", omittingEmptySubsequences: false)
+            guard let lastNonEmpty = segments.reversed().first(where: {
+                !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }) else {
+                return nil
+            }
+            cleaned = String(lastNonEmpty)
+        } else {
+            cleaned = ansiCleaned
+        }
         guard !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return nil
         }

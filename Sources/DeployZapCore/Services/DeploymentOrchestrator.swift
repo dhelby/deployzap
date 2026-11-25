@@ -75,6 +75,36 @@ public struct OrchestratorTiming: Sendable {
     }
 }
 
+private final class BundleLogFilter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var suppressed = false
+
+    func shouldEmit(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        lock.lock()
+        defer { lock.unlock() }
+        if suppressed { return false }
+        if trimmed == "===DZ_BUNDLE_START===" || trimmed.hasPrefix("===DZ_BEGIN:") {
+            suppressed = true
+            return false
+        }
+        return true
+    }
+}
+
+private final class OneShotFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var triggered = false
+
+    func markIfUnset() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !triggered else { return false }
+        triggered = true
+        return true
+    }
+}
+
 /// Orchestrates the complete 7-stage VPS setup pipeline with reboot tracking (`boot_id`),
 /// two-phase SSH port migration with automatic rollback, minisign verification of `releases/latest`,
 /// and resume-from-stage recovery.
@@ -542,11 +572,11 @@ public actor DeploymentOrchestrator {
             )
         }
 
-        // Configure resilient APT defaults and refresh package lists (`apt update`) before starting the base script.
+        // Configure resilient APT defaults before starting the base script (base Pass 1 runs apt update after cleanup).
         callbacks.onLog(.command, .preparingAptSources)
         let aptPrepareScript = HardeningScripts.buildAptPrepareScript(
             forceIPv4: config.ipv6Policy == .disable,
-            refreshLists: true
+            refreshLists: false
         )
         let aptPrepRes = try await ssh.run(credentials: creds, command: aptPrepareScript) { line in
             if line != "DZ_APT_READY=1" {
@@ -616,10 +646,11 @@ public actor DeploymentOrchestrator {
             break
         }
 
-        // Ensure APT resilience drop-in is present even if resumed directly at Stage 4.
+        // Ensure APT resilience drop-in is present even if resumed directly at Stage 4, and clean orphaned packages from Pass 1 cleanup.
         let aptConfigScript = HardeningScripts.buildAptPrepareScript(
             forceIPv4: config.ipv6Policy == .disable,
-            refreshLists: false
+            refreshLists: false,
+            autoremoveOrphans: true
         )
         _ = try? await ssh.run(credentials: creds, command: aptConfigScript)
 
@@ -671,9 +702,9 @@ public actor DeploymentOrchestrator {
                 return
             case .waitForReboot:
                 if rebootNumber == 1 {
-                    callbacks.onLog(.warning, .step1FinishedWaitingReboot1(exitCode: res.exitCode))
+                    callbacks.onLog(.info, .step1FinishedWaitingReboot1(exitCode: res.exitCode))
                 } else {
-                    callbacks.onLog(.warning, .step2FinishedWaitingReboot2(exitCode: res.exitCode))
+                    callbacks.onLog(.info, .step2FinishedWaitingReboot2(exitCode: res.exitCode))
                 }
                 try await waitForReboot(
                     creds: creds,
@@ -843,9 +874,7 @@ public actor DeploymentOrchestrator {
         switch setupState {
         case .absent:
             if try await remoteFileExists(creds: creds, path: "/root/awg/manage_amneziawg.sh") {
-                try await applyClientDNSIfNeeded(config: config, creds: creds)
-                await clearPendingRebootBootID(creds: creds, rebootNumber: 1)
-                await clearPendingRebootBootID(creds: creds, rebootNumber: 2)
+                try await finalizeBaseArtifacts(config: config, creds: creds, callbacks: callbacks)
                 callbacks.onLog(.success, .baseInstallerCompleted)
                 return
             }
@@ -933,10 +962,10 @@ public actor DeploymentOrchestrator {
             break
         }
 
-        // Remove temporary IPv4-only fallback drop-in (if any was created during retries on an IPv6-enabled host).
-        _ = try? await ssh.run(credentials: creds, command: HardeningScripts.buildAptCleanupTemporaryFallbackScript())
-
         guard let res = finalRes, res.exitCode == 0 else {
+            if createdTemporaryIPv4Fallback {
+                _ = try? await ssh.run(credentials: creds, command: HardeningScripts.buildAptCleanupTemporaryFallbackScript())
+            }
             let errRes = finalRes ?? SSHCommandResult(exitCode: 1, stdout: "", stderr: "")
             let errCombined = errRes.stdout + "\n" + errRes.stderr
             if errCombined.contains("DZ_INSTALLER_MISSING=1") {
@@ -954,22 +983,33 @@ public actor DeploymentOrchestrator {
             )
         }
 
-        try await applyClientDNSIfNeeded(config: config, creds: creds)
-        await clearPendingRebootBootID(creds: creds, rebootNumber: 1)
-        await clearPendingRebootBootID(creds: creds, rebootNumber: 2)
+        try await finalizeBaseArtifacts(config: config, creds: creds, callbacks: callbacks)
         callbacks.onLog(.success, .baseInstallerCompleted)
     }
 
-    private func applyClientDNSIfNeeded(config: DeployConfig, creds: SSHCredentials) async throws {
+    private func finalizeBaseArtifacts(
+        config: DeployConfig,
+        creds: SSHCredentials,
+        callbacks: DeploymentCallbacks
+    ) async throws {
         let trimmedDNS = config.clientDNS.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedDNS.isEmpty else { return }
-        guard let dnsCmd = HardeningScripts.buildUpdateClientDNSScript(dnsList: trimmedDNS),
-              !dnsCmd.isEmpty else {
-            throw UserFacingError.invalidConfiguration
+        var scriptParts: [String] = ["set -euo pipefail"]
+        if !trimmedDNS.isEmpty {
+            guard let dnsCmd = HardeningScripts.buildUpdateClientDNSScript(dnsList: trimmedDNS),
+                  !dnsCmd.isEmpty else {
+                throw UserFacingError.invalidConfiguration
+            }
+            scriptParts.append(dnsCmd)
         }
-        let dnsRes = try await ssh.run(credentials: creds, command: dnsCmd)
-        guard dnsRes.exitCode == 0, dnsRes.stdout.contains("DZ_DNS_UPDATED=1") else {
-            throw UserFacingError.dnsUpdateFailed
+        scriptParts.append(
+            "rm -f /etc/apt/apt.conf.d/99-deployzap-ipv4-fallback.conf /root/deployzap/pending_reboot_1_boot_id /root/deployzap/pending_reboot_2_boot_id 2>/dev/null || true"
+        )
+        let combinedScript = scriptParts.joined(separator: "\n")
+        let res = try await runWithRateLimitRetry(creds: creds, command: combinedScript, callbacks: callbacks)
+        if !trimmedDNS.isEmpty {
+            guard res.exitCode == 0, res.stdout.contains("DZ_DNS_UPDATED=1") else {
+                throw UserFacingError.dnsUpdateFailed
+            }
         }
     }
 
@@ -978,40 +1018,36 @@ public actor DeploymentOrchestrator {
     private func runPostHardening(config: DeployConfig, activePort: Int, previousSSHPort: Int? = nil, callbacks: DeploymentCallbacks) async throws {
         guard let creds = activeCredentials else { throw UserFacingError.invalidConfiguration }
 
+        // Stage 5a (1 SSH call): remove bundled profiles + probe live AWG / UFW / Fail2ban state.
+        let probePrefixes = [
+            "DZ_AWG_ADDR=",
+            "DZ_AWG_PORT=",
+            "DZ_AWG_PROTO=",
+            "DZ_CUR_SSH_CLIENT=",
+            "DZ_UFW_ACTIVE=",
+            "DZ_UFW_PORT22_PRESENT=",
+            "DZ_F2B_ACTIVE="
+        ]
         callbacks.onLog(.command, .removingBundledProfiles)
-        let rmScript = HardeningScripts.buildRemoveBundledProfilesScript()
-        let rmRes = try await ssh.run(credentials: creds, command: rmScript) { line in
-            callbacks.onLog(.info, .raw(line))
+        let stage5aScript = HardeningScripts.buildRemoveBundledProfilesScript()
+            + "\n"
+            + HardeningScripts.buildLiveServerProbeScript(activeSSHPort: activePort)
+        let stage5aRes = try await runWithRateLimitRetry(creds: creds, command: stage5aScript, callbacks: callbacks) { line in
+            if !probePrefixes.contains(where: { line.hasPrefix($0) }) {
+                callbacks.onLog(.info, .raw(line))
+            }
         }
-        guard rmRes.exitCode == 0, rmRes.stdout.contains("DZ_BUNDLED_REMOVED=1") else {
+        guard stage5aRes.exitCode == 0, stage5aRes.stdout.contains("DZ_BUNDLED_REMOVED=1") else {
             throw UserFacingError.bundledProfilesRemovalFailed
         }
-        callbacks.onLog(.success, .bundledProfilesCleaned(exitCode: rmRes.exitCode))
+        callbacks.onLog(.success, .bundledProfilesCleaned(exitCode: stage5aRes.exitCode))
 
-        try await probeLiveServerState(creds: creds, activePort: activePort)
+        try parseLiveServerProbeOutput(stage5aRes.stdout, activePort: activePort)
         callbacks.onLog(.info, .liveAWGConfig(protocolVersion: detectedAWGProtocol, port: detectedAWGPort, subnetCIDR: detectedAWGSubnetCIDR))
 
+        // Stage 5b (1 SSH call): audit UFW rules + configure Fail2ban while preserving exact UFW error taxonomy.
         callbacks.onLog(.command, .auditingUFWRules)
         let ufwScript = HardeningScripts.buildUFWCleanupScript(activeSSHPort: activePort, awgPort: detectedAWGPort, previousSSHPort: previousSSHPort)
-        let ufwRes = try await ssh.run(credentials: creds, command: ufwScript) { line in
-            callbacks.onLog(.info, .raw(line))
-        }
-        guard ufwRes.exitCode == 0, ufwRes.stdout.contains("DZ_UFW_CLEANED=1") else {
-            let combinedUFW = ufwRes.stderr + "\n" + ufwRes.stdout
-            for line in combinedUFW.split(whereSeparator: \.isNewline) where line.hasPrefix("DZ_UFW_CONFLICT_RULE=") {
-                let payload = String(line.dropFirst("DZ_UFW_CONFLICT_RULE=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                if let colon = payload.firstIndex(of: ":"),
-                   let ruleNum = Int(payload[..<colon]) {
-                    let portSpec = String(payload[payload.index(after: colon)...])
-                    throw UserFacingError.ufwRuleConflict(ruleNumber: ruleNum, portSpec: portSpec)
-                }
-            }
-            throw UserFacingError.ufwVerificationFailed
-        }
-        ufwCleanedPort22 = (activePort != 22) && ufwRes.stdout.contains("DZ_UFW_PORT22_REMOVED=1")
-        callbacks.onLog(.success, .ufwRulesVerified)
-
-        callbacks.onLog(.command, .configuringFail2ban(banTime: config.fail2banBanTime, maxRetry: config.fail2banMaxRetry, findTime: config.fail2banFindTime))
         let jailLocal = HardeningScripts.buildFail2banJailLocal(
             sshPort: activePort,
             awgSubnetCIDR: detectedAWGSubnetCIDR,
@@ -1022,16 +1058,40 @@ public actor DeploymentOrchestrator {
             extraIgnoreIPs: config.fail2banExtraIgnoreIPs
         )
         let f2bScript = HardeningScripts.buildFail2banApplyScript(jailLocalContent: jailLocal)
-        let f2bRes = try await ssh.run(credentials: creds, command: f2bScript) { line in
+        let stage5bScript = ufwScript + "\n" + f2bScript
+        let ufwDoneFlag = OneShotFlag()
+        let stage5bRes = try await runWithRateLimitRetry(creds: creds, command: stage5bScript, callbacks: callbacks) { line in
             callbacks.onLog(.info, .raw(line))
+            if line.trimmingCharacters(in: .whitespacesAndNewlines) == "DZ_UFW_CLEANED=1",
+               ufwDoneFlag.markIfUnset() {
+                callbacks.onLog(.success, .ufwRulesVerified)
+                callbacks.onLog(.command, .configuringFail2ban(banTime: config.fail2banBanTime, maxRetry: config.fail2banMaxRetry, findTime: config.fail2banFindTime))
+            }
         }
-        guard f2bRes.exitCode == 0 else {
+        guard stage5bRes.stdout.contains("DZ_UFW_CLEANED=1") else {
+            let combinedUFW = stage5bRes.stderr + "\n" + stage5bRes.stdout
+            for line in combinedUFW.split(whereSeparator: \.isNewline) where line.hasPrefix("DZ_UFW_CONFLICT_RULE=") {
+                let payload = String(line.dropFirst("DZ_UFW_CONFLICT_RULE=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if let colon = payload.firstIndex(of: ":"),
+                   let ruleNum = Int(payload[..<colon]) {
+                    let portSpec = String(payload[payload.index(after: colon)...])
+                    throw UserFacingError.ufwRuleConflict(ruleNumber: ruleNum, portSpec: portSpec)
+                }
+            }
+            throw UserFacingError.ufwVerificationFailed
+        }
+        if ufwDoneFlag.markIfUnset() {
+            callbacks.onLog(.success, .ufwRulesVerified)
+            callbacks.onLog(.command, .configuringFail2ban(banTime: config.fail2banBanTime, maxRetry: config.fail2banMaxRetry, findTime: config.fail2banFindTime))
+        }
+        ufwCleanedPort22 = (activePort != 22) && stage5bRes.stdout.contains("DZ_UFW_PORT22_REMOVED=1")
+        guard stage5bRes.exitCode == 0 else {
             throw SSHError.userFacing(
-                UserFacingError.classifySSHStderr(f2bRes.stderr, exitCode: f2bRes.exitCode, host: creds.host, port: creds.port),
-                rawDetail: f2bRes.stderr
+                UserFacingError.classifySSHStderr(stage5bRes.stderr, exitCode: stage5bRes.exitCode, host: creds.host, port: creds.port),
+                rawDetail: stage5bRes.stderr
             )
         }
-        fail2banActive = f2bRes.stdout.contains("DZ_F2B_ACTIVE=1")
+        fail2banActive = stage5bRes.stdout.contains("DZ_F2B_ACTIVE=1")
         hasProbedLiveState = true
         let exclusionsStr = HardeningScripts.formatFail2banExclusions(
             awgSubnetCIDR: detectedAWGSubnetCIDR,
@@ -1054,42 +1114,32 @@ public actor DeploymentOrchestrator {
         // If resumed directly at Stage 7 (e.g. after app restart), fetch live AWG / UFW / Fail2ban state from VPS
         // so server-access.txt and Summary never display stale defaults.
         if !hasProbedLiveState {
-            try await probeLiveServerState(creds: creds, activePort: activePort)
+            try await probeLiveServerState(creds: creds, activePort: activePort, callbacks: callbacks)
         }
 
         let sanitizedNames = config.clients.map { ClientDevice.sanitizeName($0.name) }
-        let quotedNames = sanitizedNames.map(HardeningScripts.shellQuote).joined(separator: " ")
 
+        // Stage 6 (1 SSH call): create all requested client profiles and fetch their artifacts together.
         callbacks.onLog(.command, .creatingClients(names: sanitizedNames))
-        let pskFlag = config.disablePSK ? "--no-psk" : "--psk"
-        let addCmd = "bash /root/awg/manage_amneziawg.sh add \(quotedNames) \(pskFlag) --no-color --json"
-        let addRes = try await runWithRateLimitRetry(creds: creds, command: addCmd) { line in
-            callbacks.onLog(.info, .raw(line))
-        }
-        if addRes.exitCode != 0 {
-            let verifyExist = try await runWithRateLimitRetry(
-                creds: creds,
-                command: sanitizedNames.map { "test -f /root/awg/\(HardeningScripts.shellQuote($0)).conf" }.joined(separator: " && ")
-            )
-            if verifyExist.exitCode != 0 {
-                throw SSHError.userFacing(
-                    UserFacingError.classifySSHStderr(addRes.stderr, exitCode: addRes.exitCode, host: creds.host, port: creds.port),
-                    rawDetail: addRes.stderr
-                )
+        let addAndFetchScript = HardeningScripts.buildAddAndFetchClientsScript(
+            clientNames: sanitizedNames,
+            disablePSK: config.disablePSK
+        )
+        let logFilter = BundleLogFilter()
+        let bundleRes = try await runWithRateLimitRetry(creds: creds, command: addAndFetchScript, callbacks: callbacks) { line in
+            if logFilter.shouldEmit(line) {
+                callbacks.onLog(.info, .raw(line))
             }
         }
-
-        // Download ALL client configs, QR codes, and vpn:// URIs in ONE single SSH connection.
-        for name in sanitizedNames {
-            callbacks.onLog(.info, .downloadingClientConfigs(name: name))
-        }
-        let bundleScript = HardeningScripts.buildClientBundleFetchScript(clientNames: sanitizedNames)
-        let bundleRes = try await runWithRateLimitRetry(creds: creds, command: bundleScript)
         guard bundleRes.exitCode == 0 else {
             throw SSHError.userFacing(
                 UserFacingError.classifySSHStderr(bundleRes.stderr, exitCode: bundleRes.exitCode, host: creds.host, port: creds.port),
                 rawDetail: bundleRes.stderr
             )
+        }
+
+        for name in sanitizedNames {
+            callbacks.onLog(.info, .downloadingClientConfigs(name: name))
         }
         let parsedFiles = HardeningScripts.parseClientBundleOutput(bundleRes.stdout)
 
@@ -1145,21 +1195,24 @@ public actor DeploymentOrchestrator {
 
     // MARK: - Live State Probe & Rate Limit Retry
 
-    private func probeLiveServerState(creds: SSHCredentials, activePort: Int) async throws {
+    private func probeLiveServerState(creds: SSHCredentials, activePort: Int, callbacks: DeploymentCallbacks? = nil) async throws {
         let probeScript = HardeningScripts.buildLiveServerProbeScript(activeSSHPort: activePort)
-        let probeRes = try await runWithRateLimitRetry(creds: creds, command: probeScript)
+        let probeRes = try await runWithRateLimitRetry(creds: creds, command: probeScript, callbacks: callbacks)
         guard probeRes.exitCode == 0 else {
             throw SSHError.userFacing(
                 UserFacingError.classifySSHStderr(probeRes.stderr, exitCode: probeRes.exitCode, host: creds.host, port: creds.port),
                 rawDetail: probeRes.stderr
             )
         }
+        try parseLiveServerProbeOutput(probeRes.stdout, activePort: activePort)
+    }
 
+    private func parseLiveServerProbeOutput(_ stdout: String, activePort: Int) throws {
         var ufwActive = false
         var ufwPort22Present = true
         var parsedSubnetCIDR: String?
         var parsedAWGPort: Int?
-        for line in probeRes.stdout.split(whereSeparator: \.isNewline) {
+        for line in stdout.split(whereSeparator: \.isNewline) {
             if line.hasPrefix("DZ_AWG_ADDR=") {
                 let raw = String(line.dropFirst("DZ_AWG_ADDR=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
                 let cidr = HardeningScripts.normalizeToNetworkCIDR(raw)
@@ -1200,17 +1253,49 @@ public actor DeploymentOrchestrator {
     private func runWithRateLimitRetry(
         creds: SSHCredentials,
         command: String,
+        connectTimeoutSeconds: Int = 10,
+        callbacks: DeploymentCallbacks? = nil,
         onOutputLine: (@Sendable (String) -> Void)? = nil
     ) async throws -> SSHCommandResult {
-        var lastResult = try await ssh.run(credentials: creds, command: command, onOutputLine: onOutputLine)
+        var lastResult = try await ssh.run(
+            credentials: creds,
+            command: command,
+            connectTimeoutSeconds: connectTimeoutSeconds,
+            onOutputLine: onOutputLine
+        )
         for attempt in 1...2 {
             guard lastResult.exitCode == 255 else { return lastResult }
+            let classified = UserFacingError.classifySSHStderr(
+                lastResult.stderr,
+                exitCode: 255,
+                host: creds.host,
+                port: creds.port
+            )
+            switch classified {
+            case .authenticationFailed, .hostKeyMismatch, .hostNotFound:
+                return lastResult
+            default:
+                break
+            }
             try Task.checkCancellation()
             let waitSeconds = Double(attempt) * timing.rateLimitRetryBaseSeconds
+            callbacks?.onLog(
+                .info,
+                .retryingSSHRateLimit(
+                    attempt: attempt,
+                    maxAttempts: 2,
+                    waitSeconds: max(0, Int(waitSeconds.rounded()))
+                )
+            )
             if waitSeconds > 0 {
                 try await Task.sleep(for: .seconds(waitSeconds))
             }
-            lastResult = try await ssh.run(credentials: creds, command: command, onOutputLine: onOutputLine)
+            lastResult = try await ssh.run(
+                credentials: creds,
+                command: command,
+                connectTimeoutSeconds: connectTimeoutSeconds,
+                onOutputLine: onOutputLine
+            )
         }
         return lastResult
     }
@@ -1297,11 +1382,6 @@ public actor DeploymentOrchestrator {
             return .present(val)
         }
         throw UserFacingError.remoteStateReadFailed(path: path)
-    }
-
-    private func clearPendingRebootBootID(creds: SSHCredentials, rebootNumber: Int) async {
-        let path = pendingRebootMarkerPath(rebootNumber: rebootNumber)
-        _ = try? await ssh.run(credentials: creds, command: "rm -f \(HardeningScripts.shellQuote(path))", connectTimeoutSeconds: 6)
     }
 
     private func readSetupState(creds: SSHCredentials) async throws -> SetupStateReadResult {

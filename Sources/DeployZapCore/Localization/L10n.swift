@@ -797,36 +797,10 @@ public struct L10n: Sendable {
         isRU ? "Сервер очищен" : "Server cleaned"
     }
 
-    public var p1UpdateSystemButton: String {
-        isRU ? "Обновить систему" : "Update System"
-    }
-
-    public var p1UpdatingSystemProgress: String {
-        isRU ? "Обновление пакетов Ubuntu…" : "Updating Ubuntu packages…"
-    }
-
-    public var p1RebootingAfterUpdate: String {
-        isRU ? "Перезагрузка сервера после обновления…" : "Rebooting server after update…"
-    }
-
     public func waitingForServerAttempt(_ attempt: Int) -> String {
         isRU
             ? "Ожидаем сервер, попытка подключения #\(attempt)"
             : "Waiting for server, attempt #\(attempt)"
-    }
-
-    public var p1SystemUpdatedBadge: String {
-        isRU ? "Обновлено и перезагружено" : "Updated & rebooted"
-    }
-
-    public var p1SystemUpdatedRebootNote: String {
-        isRU
-            ? "Сервер обновлён, перезагружен и полностью готов к развёртыванию."
-            : "Server updated, rebooted, and ready for deployment."
-    }
-
-    public var p1SystemUpdateDoneToast: String {
-        isRU ? "Система обновлена и перезагружена" : "System updated and rebooted"
     }
 
     // MARK: - Step 5 Log Export & Server History
@@ -890,7 +864,6 @@ public struct L10n: Sendable {
         case .copiedVpn: return p6CopiedVpn
         case .copiedLog: return p6CopiedLog
         case .serverCleaned: return p1CleanupDoneToast
-        case .systemUpdated: return p1SystemUpdateDoneToast
         case .savedLogFile: return p5SavedLogToast
         case .hostKeyReset: return p1HostKeyResetToast
         }
@@ -1176,16 +1149,20 @@ public struct L10n: Sendable {
                 : "Installer signature verified: \(comment)"
         case .preparingAptSources:
             return isRU
-                ? "Настройка APT и обновление списка пакетов (apt update)..."
-                : "Configuring APT retries and refreshing package sources (apt update)..."
+                ? "Настройка параметров отказоустойчивости APT..."
+                : "Configuring APT resilience defaults..."
         case .aptSourcesUpdated:
             return isRU
-                ? "Источники пакетов APT обновлены"
-                : "APT package sources refreshed"
+                ? "Параметры отказоустойчивости APT настроены"
+                : "APT resilience defaults configured"
         case .retryingTransientAptError(let attempt, let maxAttempts, let waitSeconds):
             return isRU
                 ? "Временная ошибка репозитория (503 / сбой загрузки пакетов) — автоповтор \(attempt)/\(maxAttempts) через \(waitSeconds) сек..."
                 : "Transient repository error (503 / package fetch failed) — automatic retry \(attempt)/\(maxAttempts) in \(waitSeconds)s..."
+        case .retryingSSHRateLimit(let attempt, let maxAttempts, let waitSeconds):
+            return isRU
+                ? "Ограничение частоты SSH (UFW limit) — повтор подключения \(attempt)/\(maxAttempts) через \(waitSeconds) сек..."
+                : "SSH rate limit reached (UFW limit) — retrying connection \(attempt)/\(maxAttempts) in \(waitSeconds)s..."
         case .runningInstallerStep1(let args):
             return isRU
                 ? "Запуск этапа 1 установщика (\(args))..."

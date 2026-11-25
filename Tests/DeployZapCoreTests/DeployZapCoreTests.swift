@@ -298,8 +298,6 @@ struct DeployZapCoreTests {
         #expect(en.errorMessage(.authenticationFailed) == "Invalid username or password")
         #expect(ru.stageDetail(.waitingForReboot(port: 48291, attempt: 3)) == "Ожидаем сервер, попытка подключения #3")
         #expect(en.stageDetail(.waitingForReboot(port: 48291, attempt: 3)) == "Waiting for server, attempt #3")
-        #expect(!ru.p1RebootingAfterUpdate.contains("("))
-        #expect(!en.p1RebootingAfterUpdate.contains("("))
     }
 
     @Test("Shortened Step 1 inspection badge omits kernel and architecture and localizes IP label")
@@ -462,19 +460,20 @@ struct DeployZapCoreTests {
         #expect(nativeScript.contains("DZ_CLEANUP_OK=1"))
     }
 
-    @Test("Clean VPS system update script uses non-interactive apt upgrade with lock timeout")
-    func systemUpdateScriptSafety() {
-        let script = HardeningScripts.buildSystemUpdateScript()
+    @Test("APT prepare script supports resilient defaults + safe orphan autoremove without redundant apt update")
+    func aptPrepareOrphanAutoremoveSafety() {
+        let script = HardeningScripts.buildAptPrepareScript(
+            forceIPv4: false,
+            refreshLists: false,
+            autoremoveOrphans: true
+        )
         #expect(script.contains("DEBIAN_FRONTEND=noninteractive"))
-        #expect(script.contains("DPkg::Lock::Timeout=300 update"))
-        #expect(script.contains("upgrade -y --with-new-pkgs"))
-        #expect(script.contains("--force-confdef"))
-        #expect(script.contains("--force-confold"))
+        #expect(script.contains("/etc/apt/apt.conf.d/99-deployzap-resilience.conf"))
+        #expect(script.contains("dpkg --configure -a"))
+        #expect(script.contains("DPkg::Lock::Timeout=300 autoremove -y -qq"))
+        #expect(!script.contains("update --error-on=any"))
         #expect(!script.contains("full-upgrade"))
-        #expect(!script.contains("autoremove"))
-        #expect(script.contains("DZ_SYS_UPDATED=1"))
-        #expect(L10n(.ru).p1UpdatingSystemProgress == "Обновление пакетов Ubuntu…")
-        #expect(L10n(.en).p1UpdatingSystemProgress == "Updating Ubuntu packages…")
+        #expect(script.contains("DZ_APT_READY=1"))
     }
 
     @Test("ServerHistoryStore caps at 5 servers, deduplicates hosts, and saves with chmod 600")

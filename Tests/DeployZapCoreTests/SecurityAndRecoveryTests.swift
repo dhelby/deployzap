@@ -537,11 +537,12 @@ struct SecurityAndRecoveryTests {
         cfg.newRootPassword = "NewPass123!"
 
         let failUfwMock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 48291)]) { _, cmd, _, _ in
-            if cmd.contains("DZ_BUNDLED_REMOVED") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_BUNDLED_REMOVED=1\n", stderr: "")
-            }
-            if cmd.contains("DZ_AWG_ADDR=") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_AWG_ADDR=10.9.9.1/24\nDZ_AWG_PORT=51234\nDZ_AWG_PROTO=3.1\nDZ_UFW_ACTIVE=1\nDZ_UFW_PORT22_PRESENT=1\nDZ_F2B_ACTIVE=0\n", stderr: "")
+            if cmd.contains("DZ_BUNDLED_REMOVED") && cmd.contains("DZ_UFW_PORT22_PRESENT") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: "DZ_BUNDLED_REMOVED=1\nDZ_AWG_ADDR=10.9.9.1/24\nDZ_AWG_PORT=51234\nDZ_AWG_PROTO=3.1\nDZ_UFW_ACTIVE=1\nDZ_UFW_PORT22_PRESENT=1\nDZ_F2B_ACTIVE=0\n",
+                    stderr: ""
+                )
             }
             if cmd.contains("DZ_UFW_CLEANED") {
                 return SSHCommandResult(exitCode: 1, stdout: "", stderr: "ERROR: stale port 22 rule remains in UFW")
@@ -595,13 +596,12 @@ struct SecurityAndRecoveryTests {
                     stderr: ""
                 )
             }
-            if cmd.contains("manage_amneziawg.sh add") {
-                return SSHCommandResult(exitCode: 0, stdout: "{\"ok\":true}\n", stderr: "")
-            }
-            if cmd.contains("===DZ_BEGIN:") {
+            if cmd.contains("manage_amneziawg.sh add") && cmd.contains("===DZ_BEGIN:") {
                 return SSHCommandResult(
                     exitCode: 0,
                     stdout: """
+                    {"ok":true}
+                    ===DZ_BUNDLE_START===
                     ===DZ_BEGIN:iphone_1:conf===
                     \(confB64)
                     ===DZ_END:iphone_1:conf===
@@ -885,16 +885,20 @@ struct SecurityAndRecoveryTests {
         #expect(!scriptDualStack.contains("99-deployzap-ipv4-fallback.conf"))
         #expect(!scriptDualStack.contains("Acquire::ForceIPv4"))
 
-        let sysUpdate = HardeningScripts.buildSystemUpdateScript()
-        #expect(sysUpdate.contains("Acquire::Retries=5"))
-        #expect(sysUpdate.contains("Acquire::http::Pipeline-Depth=0"))
+        let scriptAutoremove = HardeningScripts.buildAptPrepareScript(
+            forceIPv4: false,
+            refreshLists: false,
+            autoremoveOrphans: true
+        )
+        #expect(scriptAutoremove.contains("DPkg::Lock::Timeout=300 autoremove -y -qq"))
+        #expect(!scriptAutoremove.contains("update --error-on=any"))
 
         // Validate real bash syntax (`bash -n`) for all generated scripts
         for script in [
             scriptIPv4,
             scriptDualStack,
             HardeningScripts.buildAptPrepareScript(forceIPv4: false, refreshLists: true, temporaryIPv4Fallback: true),
-            sysUpdate
+            scriptAutoremove
         ] {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/bin/bash")
@@ -1012,12 +1016,25 @@ struct SecurityAndRecoveryTests {
         }
 
         let calls = await mock.calls
-        // 1. Pre-script apt update ran strictly BEFORE Step 1 of install_amneziawg.sh
-        let aptPrepIdx = try #require(calls.firstIndex { $0.command.contains("99-deployzap-resilience.conf") && $0.command.contains("apt-get -o DPkg::Lock::Timeout=300 update") })
+        // 1. Pre-script resilience config ran strictly BEFORE Step 1 (without redundant pre-Pass-1 apt update),
+        //    and Stage 3 ran orphan autoremove before Pass 2.
+        let aptPrepIdx = try #require(calls.firstIndex {
+            $0.command.contains("99-deployzap-resilience.conf") && !$0.command.contains("update --error-on=any")
+        })
         let step1Idx = try #require(calls.firstIndex { $0.command.contains("bash /root/deployzap/install_amneziawg.sh ") && $0.command.contains("--protocol=3.1") })
         #expect(aptPrepIdx < step1Idx)
 
-        // 2. Temporary IPv4 fallback drop-in was written after IPv6 503 and cleaned up after Stage 5 finalize
+        let autoremoveIdx = try #require(calls.firstIndex {
+            $0.command.contains("99-deployzap-resilience.conf")
+                && $0.command.contains("autoremove -y -qq")
+                && !$0.command.contains("update --error-on=any")
+        })
+        let pass2Idx = try #require(calls.firstIndex {
+            $0.command.contains("bash /root/deployzap/install_amneziawg.sh ") && !$0.command.contains("--protocol=3.1")
+        })
+        #expect(autoremoveIdx < pass2Idx)
+
+        // 2. Temporary IPv4 fallback drop-in was written after IPv6 503 and cleaned up in combined Stage 4 post-finalize
         #expect(calls.contains { $0.command.contains("99-deployzap-ipv4-fallback.conf") && $0.command.contains("Acquire::ForceIPv4") })
         #expect(calls.contains { $0.command.contains("rm -f /etc/apt/apt.conf.d/99-deployzap-ipv4-fallback.conf") })
     }
@@ -1454,17 +1471,18 @@ struct SecurityAndRecoveryTests {
         cfg.currentPassword = "Pass123!"
 
         let mock = MockSSHTransport(pinnedInitial: [("198.51.100.16", 222)]) { _, cmd, _, _ in
-            if cmd.contains("DZ_BUNDLED_REMOVED") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_BUNDLED_REMOVED=1\n", stderr: "")
+            if cmd.contains("DZ_BUNDLED_REMOVED") && cmd.contains("DZ_UFW_PORT22_PRESENT") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: "DZ_BUNDLED_REMOVED=1\nDZ_AWG_ADDR=10.9.9.1/24\nDZ_AWG_PORT=39743\nDZ_AWG_PROTO=3.1\nDZ_UFW_ACTIVE=1\nDZ_UFW_PORT22_PRESENT=0\nDZ_F2B_ACTIVE=1\n",
+                    stderr: ""
+                )
             }
-            if cmd.contains("DZ_UFW_PORT22_PRESENT") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_AWG_ADDR=10.9.9.1/24\nDZ_AWG_PORT=39743\nDZ_AWG_PROTO=3.1\nDZ_UFW_ACTIVE=1\nDZ_UFW_PORT22_PRESENT=0\nDZ_F2B_ACTIVE=1\n", stderr: "")
+            if cmd.contains("DZ_UFW_CLEANED=1") && cmd.contains("DZ_F2B_ACTIVE=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_UFW_PORT22_REMOVED=1\nDZ_UFW_PREV_PORT_REMOVED=1\nDZ_UFW_CLEANED=1\nDZ_F2B_ACTIVE=1\n", stderr: "")
             }
-            if cmd.contains("DZ_UFW_CLEANED=1") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_UFW_PORT22_REMOVED=1\nDZ_UFW_PREV_PORT_REMOVED=1\nDZ_UFW_CLEANED=1\n", stderr: "")
-            }
-            if cmd.contains("DZ_F2B_ACTIVE=1") {
-                return SSHCommandResult(exitCode: 1, stdout: "", stderr: "stop-after-ufw")
+            if cmd.contains("manage_amneziawg.sh add") {
+                return SSHCommandResult(exitCode: 1, stdout: "", stderr: "stop-after-post-hardening")
             }
             return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
         }
@@ -1572,13 +1590,11 @@ struct SecurityAndRecoveryTests {
     @Test("P2 #6: apt-get update uses --error-on=any and failed refresh stops blind installer retry")
     func aptUpdateUsesErrorOnAnyAndFailedRefreshSkipsBlindInstallerRetry() async throws {
         let prep = HardeningScripts.buildAptPrepareScript(forceIPv4: false, refreshLists: true)
-        let sysUpd = HardeningScripts.buildSystemUpdateScript()
         #expect(prep.contains("apt-get -o DPkg::Lock::Timeout=300 -o Acquire::ForceIPv4=true update --error-on=any"))
         #expect(prep.contains("apt-get -o DPkg::Lock::Timeout=300 update --error-on=any"))
         #expect(!prep.contains("APT::Update::Error-Mode"))
-        #expect(sysUpd.contains("update --error-on=any"))
 
-        for script in [prep, sysUpd] {
+        for script in [prep] {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/bin/bash")
             proc.arguments = ["-n"]
@@ -2564,13 +2580,10 @@ struct SecurityAndRecoveryTests {
         cfg.currentPassword = "Pass123!"
 
         let missingPortMock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 222)]) { _, cmd, _, _ in
-            if cmd.contains("DZ_BUNDLED_REMOVED") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_BUNDLED_REMOVED=1\n", stderr: "")
-            }
-            if cmd.contains("DZ_UFW_PORT22_PRESENT") {
+            if cmd.contains("DZ_BUNDLED_REMOVED") && cmd.contains("DZ_UFW_PORT22_PRESENT") {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout: "DZ_AWG_ADDR=10.9.9.1/24\nDZ_AWG_PORT=\nDZ_AWG_PROTO=3.1\nDZ_UFW_ACTIVE=1\nDZ_UFW_PORT22_PRESENT=0\nDZ_F2B_ACTIVE=1\n",
+                    stdout: "DZ_BUNDLED_REMOVED=1\nDZ_AWG_ADDR=10.9.9.1/24\nDZ_AWG_PORT=\nDZ_AWG_PROTO=3.1\nDZ_UFW_ACTIVE=1\nDZ_UFW_PORT22_PRESENT=0\nDZ_F2B_ACTIVE=1\n",
                     stderr: ""
                 )
             }
@@ -2749,11 +2762,12 @@ struct SecurityAndRecoveryTests {
         cfg.currentPassword = "Pass123!"
 
         let conflictMock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 222)]) { _, cmd, _, _ in
-            if cmd.contains("DZ_BUNDLED_REMOVED") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_BUNDLED_REMOVED=1\n", stderr: "")
-            }
-            if cmd.contains("DZ_UFW_PORT22_PRESENT") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_AWG_ADDR=10.9.9.1/24\nDZ_AWG_PORT=51234\nDZ_AWG_PROTO=3.1\nDZ_UFW_ACTIVE=1\nDZ_UFW_PORT22_PRESENT=0\nDZ_F2B_ACTIVE=1\n", stderr: "")
+            if cmd.contains("DZ_BUNDLED_REMOVED") && cmd.contains("DZ_UFW_PORT22_PRESENT") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: "DZ_BUNDLED_REMOVED=1\nDZ_AWG_ADDR=10.9.9.1/24\nDZ_AWG_PORT=51234\nDZ_AWG_PROTO=3.1\nDZ_UFW_ACTIVE=1\nDZ_UFW_PORT22_PRESENT=0\nDZ_F2B_ACTIVE=1\n",
+                    stderr: ""
+                )
             }
             if cmd.contains("DZ_UFW_CLEANED=1") {
                 return SSHCommandResult(exitCode: 1, stdout: "", stderr: "ERROR: UFW rule #1 blocks 51234/udp before allow rule\nDZ_UFW_CONFLICT_RULE=1:51234/udp\n")
@@ -2971,12 +2985,15 @@ struct SecurityAndRecoveryTests {
                 }
                 return SSHCommandResult(exitCode: 0, stdout: "INFO: Done.\n", stderr: "")
             }
+            if cmd.contains("DZ_DNS_UPDATED") {
+                if cmd.contains("rm -f") && cmd.contains("pending_reboot_") {
+                    await s4State.clearMarkers()
+                }
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_DNS_UPDATED=1\n", stderr: "")
+            }
             if cmd.contains("rm -f") && cmd.contains("pending_reboot_") {
                 await s4State.clearMarkers()
                 return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
-            }
-            if cmd.contains("DZ_DNS_UPDATED") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_DNS_UPDATED=1\n", stderr: "")
             }
             if cmd.contains("DZ_BUNDLED_REMOVED") {
                 return SSHCommandResult(exitCode: 1, stdout: "", stderr: "stop-at-post")
@@ -3236,5 +3253,395 @@ struct SecurityAndRecoveryTests {
             let perms = (try FileManager.default.attributesOfItem(atPath: p)[.posixPermissions] as? NSNumber)?.intValue
             #expect(perms == 0o600)
         }
+    }
+
+    // MARK: - Telemetry Fixes: Rate-Limit Retry, Batched Post-Finalize, Quiet UFW & CR Normalization
+
+    @Test("Post-UFW stages retry exit 255 rate limits, batch Stage 4-6 into <=4 SSH calls, redact bundle logs, and log reboots as info")
+    func rateLimitRetryBatchedPostFinalizeAndInfoRebootLogs() async throws {
+        let tempExportA = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapStage46A-\(UUID().uuidString)", isDirectory: true)
+        let tempExportB = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapStage46B-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: tempExportA)
+            try? FileManager.default.removeItem(at: tempExportB)
+        }
+
+        // Syntax-check buildAddAndFetchClientsScript
+        let addFetchScript = HardeningScripts.buildAddAndFetchClientsScript(clientNames: ["iphone_1", "router_1"], disablePSK: false)
+        let addFetchProc = Process()
+        addFetchProc.executableURL = URL(fileURLWithPath: "/bin/bash")
+        addFetchProc.arguments = ["-n"]
+        let addFetchPipe = Pipe()
+        addFetchProc.standardInput = addFetchPipe
+        try addFetchProc.run()
+        addFetchPipe.fileHandleForWriting.write(Data(addFetchScript.utf8))
+        addFetchPipe.fileHandleForWriting.closeFile()
+        addFetchProc.waitUntilExit()
+        #expect(addFetchProc.terminationStatus == 0)
+
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.10"
+        cfg.currentSSHPort = "24635"
+        cfg.changeSSHPort = false
+        cfg.changeRootPassword = false
+        cfg.currentPassword = "Pass123!"
+        cfg.clientDNS = "1.1.1.1, 1.0.0.1"
+        cfg.exportFolderPath = tempExportA.path
+        cfg.saveServerAccessFile = false
+        cfg.clients = [ClientDevice(name: "iphone_1", type: .ios)]
+
+        let secretConfText = "[Interface]\nPrivateKey = SUPER_SECRET_KEY_VALUE\nAddress = 10.9.9.2/32\n"
+        let confB64 = Data(secretConfText.utf8).base64EncodedString()
+        let uriB64 = Data("vpn://MOCK_URI\n".utf8).base64EncodedString()
+        let pngB64 = makeValidTestPNG().base64EncodedString()
+        let stage6BundleStdout = """
+        {"ok":true}
+        ===DZ_BUNDLE_START===
+        ===DZ_BEGIN:iphone_1:conf===
+        \(confB64)
+        ===DZ_END:iphone_1:conf===
+        ===DZ_BEGIN:iphone_1:vpnuri===
+        \(uriB64)
+        ===DZ_END:iphone_1:vpnuri===
+        ===DZ_BEGIN:iphone_1:png===
+        \(pngB64)
+        ===DZ_END:iphone_1:png===
+        """
+
+        actor Stage56RateLimitState {
+            var stage5aAttempts = 0
+            var stage5bAttempts = 0
+            var stage6Attempts = 0
+            func next5a() -> Int { stage5aAttempts += 1; return stage5aAttempts }
+            func next5b() -> Int { stage5bAttempts += 1; return stage5bAttempts }
+            func next6() -> Int { stage6Attempts += 1; return stage6Attempts }
+        }
+        let state = Stage56RateLimitState()
+
+        actor LogRecorder {
+            var entries: [(LogLevel, LogMessage)] = []
+            func append(_ level: LogLevel, _ msg: LogMessage) { entries.append((level, msg)) }
+            func all() -> [(LogLevel, LogMessage)] { entries }
+        }
+        let recorder = LogRecorder()
+        let callbacks = DeploymentCallbacks(
+            onStageChanged: { _, _ in },
+            onLog: { lvl, msg in Task { await recorder.append(lvl, msg) } },
+            onInspection: { _ in }
+        )
+
+        let mock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 24635)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=3\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-1\n", stderr: "")
+            }
+            if cmd == "cat /proc/sys/kernel/random/boot_id" {
+                return SSHCommandResult(exitCode: 0, stdout: "boot-2\n", stderr: "")
+            }
+            if cmd.contains("bash /root/deployzap/install_amneziawg.sh") {
+                return SSHCommandResult(exitCode: 0, stdout: "INFO: Done.\n", stderr: "")
+            }
+            if cmd.contains("DZ_BUNDLED_REMOVED") && cmd.contains("DZ_UFW_PORT22_PRESENT") {
+                if await state.next5a() == 1 {
+                    return SSHCommandResult(exitCode: 255, stdout: "", stderr: "ssh: connect to host 203.0.113.10 port 24635: Operation timed out")
+                }
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: "DZ_BUNDLED_REMOVED=1\nDZ_AWG_ADDR=10.9.9.1/24\nDZ_AWG_PORT=12163\nDZ_AWG_PROTO=3.1\nDZ_UFW_ACTIVE=1\nDZ_UFW_PORT22_PRESENT=0\nDZ_F2B_ACTIVE=0\n",
+                    stderr: ""
+                )
+            }
+            if cmd.contains("DZ_UFW_CLEANED=1") && cmd.contains("DZ_F2B_ACTIVE=1") {
+                if await state.next5b() == 1 {
+                    return SSHCommandResult(exitCode: 255, stdout: "", stderr: "kex_exchange_identification: Connection closed by remote host")
+                }
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_UFW_PORT22_REMOVED=1\nDZ_UFW_CLEANED=1\nDZ_F2B_ACTIVE=1\n", stderr: "")
+            }
+            if cmd.contains("manage_amneziawg.sh add") && cmd.contains("===DZ_BEGIN:") {
+                if await state.next6() == 1 {
+                    return SSHCommandResult(exitCode: 255, stdout: "", stderr: "ssh: connect to host 203.0.113.10 port 24635: Connection refused")
+                }
+                return SSHCommandResult(exitCode: 0, stdout: stage6BundleStdout, stderr: "")
+            }
+            if cmd.contains("DZ_DNS_UPDATED") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_DNS_UPDATED=1\n", stderr: "")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
+        }
+
+        let retryResult = try await DeploymentOrchestrator(ssh: mock, timing: fastTiming).run(
+            config: cfg,
+            currentLanguage: { .en },
+            startFromStage: .baseFinalize,
+            callbacks: callbacks
+        )
+        #expect(retryResult.exportedClients.count == 1)
+
+        // Wait briefly for fire-and-forget log Tasks
+        try await Task.sleep(for: .milliseconds(50))
+        let logged = await recorder.all()
+        let rateLimitLogs = logged.filter {
+            if case .retryingSSHRateLimit = $0.1 { return true }
+            return false
+        }
+        #expect(rateLimitLogs.count == 3)
+        #expect(rateLimitLogs.allSatisfy { $0.0 == .info })
+
+        // Verify base64 private key bundle was NEVER logged
+        let rawLogs = logged.compactMap { entry -> String? in
+            if case .raw(let s) = entry.1 { return s }
+            return nil
+        }
+        #expect(rawLogs.contains { $0.contains("{\"ok\":true}") })
+        #expect(!rawLogs.contains { $0.contains("===DZ_BUNDLE_START===") || $0.contains("===DZ_BEGIN:") || $0.contains(confB64) })
+
+        let calls = await mock.calls
+        // Stage 4 post-finalize performed DNS + fallback cleanup + pending_reboot_1 + pending_reboot_2 in ONE call
+        let postFinalizeCalls = calls.filter {
+            $0.command.contains("DZ_DNS_UPDATED")
+                && $0.command.contains("99-deployzap-ipv4-fallback.conf")
+                && $0.command.contains("pending_reboot_1_boot_id")
+                && $0.command.contains("pending_reboot_2_boot_id")
+        }
+        #expect(postFinalizeCalls.count == 1)
+        #expect(await state.stage5aAttempts == 2)
+        #expect(await state.stage5bAttempts == 2)
+        #expect(await state.stage6Attempts == 2)
+
+        // Clean run from baseFinalize -> clientsAndExport uses EXACTLY 4 post-UFW SSH connections (< 6/30s ufw limit)
+        var cleanCfg = cfg
+        cleanCfg.exportFolderPath = tempExportB.path
+        let cleanMock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 24635)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=3\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-1\n", stderr: "")
+            }
+            if cmd == "cat /proc/sys/kernel/random/boot_id" {
+                return SSHCommandResult(exitCode: 0, stdout: "boot-2\n", stderr: "")
+            }
+            if cmd.contains("bash /root/deployzap/install_amneziawg.sh") {
+                return SSHCommandResult(exitCode: 0, stdout: "INFO: Done.\n", stderr: "")
+            }
+            if cmd.contains("DZ_BUNDLED_REMOVED") && cmd.contains("DZ_UFW_PORT22_PRESENT") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: "DZ_BUNDLED_REMOVED=1\nDZ_AWG_ADDR=10.9.9.1/24\nDZ_AWG_PORT=12163\nDZ_AWG_PROTO=3.1\nDZ_UFW_ACTIVE=1\nDZ_UFW_PORT22_PRESENT=0\nDZ_F2B_ACTIVE=0\n",
+                    stderr: ""
+                )
+            }
+            if cmd.contains("DZ_UFW_CLEANED=1") && cmd.contains("DZ_F2B_ACTIVE=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_UFW_PORT22_REMOVED=1\nDZ_UFW_CLEANED=1\nDZ_F2B_ACTIVE=1\n", stderr: "")
+            }
+            if cmd.contains("manage_amneziawg.sh add") && cmd.contains("===DZ_BEGIN:") {
+                return SSHCommandResult(exitCode: 0, stdout: stage6BundleStdout, stderr: "")
+            }
+            if cmd.contains("DZ_DNS_UPDATED") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_DNS_UPDATED=1\n", stderr: "")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
+        }
+        _ = try await DeploymentOrchestrator(ssh: cleanMock, timing: fastTiming).run(
+            config: cleanCfg, currentLanguage: { .en }, startFromStage: .baseFinalize, callbacks: makeNoopCallbacks()
+        )
+        let cleanCalls = await cleanMock.calls
+        let pass3Idx = try #require(cleanCalls.firstIndex { $0.command.contains("bash /root/deployzap/install_amneziawg.sh") })
+        let postUFWCalls = cleanCalls.suffix(from: pass3Idx + 1)
+        #expect(postUFWCalls.count == 4)
+
+        // Auth failure (exit 255 + Permission denied) must NOT trigger rate-limit retries
+        actor AuthCalls { var count = 0; func inc() { count += 1 } }
+        let authCalls = AuthCalls()
+        let authMock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 24635)]) { _, cmd, _, _ in
+            if cmd.contains("DZ_BUNDLED_REMOVED") {
+                await authCalls.inc()
+                return SSHCommandResult(exitCode: 255, stdout: "", stderr: "Permission denied (publickey,password).")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        do {
+            _ = try await DeploymentOrchestrator(ssh: authMock, timing: fastTiming).run(
+                config: cfg, currentLanguage: { .en }, startFromStage: .postHardening, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected immediate failure on auth error")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .bundledProfilesRemovalFailed)
+        }
+        #expect(await authCalls.count == 1)
+
+        // Reboot #1 wait must be logged as .info (not .warning)
+        let rebootRecorder = LogRecorder()
+        let rebootCallbacks = DeploymentCallbacks(
+            onStageChanged: { _, _ in },
+            onLog: { lvl, msg in Task { await rebootRecorder.append(lvl, msg) } },
+            onInspection: { _ in }
+        )
+        actor BootCounter {
+            var reads = 0
+            func next() -> String { reads += 1; return reads == 1 ? "boot-before" : "boot-after" }
+        }
+        let bootCounter = BootCounter()
+        let rebootLogMock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 24635)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE_ABSENT=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_FILE_EXISTS=") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_FILE_EXISTS=0\n", stderr: "")
+            }
+            if cmd.contains("DZ_INSTALLER_B2SUM") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: "SCRIPT_VERSION=\"6.3.7\"\nDZ_INSTALLER_B2SUM=\(realBivlkedV637Blake2bHex)\n===DZ_MINISIG_BEGIN===\n\(realBivlkedV637Minisig)\n===DZ_MINISIG_END===\n",
+                    stderr: ""
+                )
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
+            }
+            if cmd == "cat /proc/sys/kernel/random/boot_id" {
+                let b = await bootCounter.next()
+                return SSHCommandResult(exitCode: 0, stdout: "\(b)\n", stderr: "")
+            }
+            if cmd.contains("bash /root/deployzap/install_amneziawg.sh ") {
+                if cmd.contains("--protocol=3.1") {
+                    return SSHCommandResult(exitCode: 1, stdout: "INFO: Инициирована перезагрузка...\n", stderr: "")
+                }
+                return SSHCommandResult(exitCode: 1, stdout: "", stderr: "stop-after-reboot1")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
+        }
+        _ = try? await DeploymentOrchestrator(ssh: rebootLogMock, timing: fastTiming).run(
+            config: cfg, currentLanguage: { .en }, startFromStage: .baseStep1Reboot1, callbacks: rebootCallbacks
+        )
+        try await Task.sleep(for: .milliseconds(50))
+        let rebootLogs = await rebootRecorder.all()
+        let pass1WaitLog = try #require(rebootLogs.first {
+            if case .step1FinishedWaitingReboot1 = $0.1 { return true }
+            return false
+        })
+        #expect(pass1WaitLog.0 == .info)
+    }
+
+    @Test("Surgical UFW audit skips redundant limit/allow/delete/reload on clean VPS and deletes stale 22/tcp")
+    func surgicalUFWCleanupSkipsNoOpCommands() throws {
+        func runUFWAudit(initialStatus: String) throws -> (exitCode: Int32, stdout: String, stderr: String, ufwCalls: [String]) {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapSurgicalUFW-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            let stateFile = tempDir.appendingPathComponent("ufw.state")
+            let logFile = tempDir.appendingPathComponent("ufw.log")
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+            try initialStatus.write(to: stateFile, atomically: true, encoding: .utf8)
+
+            let ufwMock = """
+            #!/usr/bin/env bash
+            printf '%s\\n' "$*" >> \(HardeningScripts.shellQuote(logFile.path))
+            STATE_FILE=\(HardeningScripts.shellQuote(stateFile.path))
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              cat "$STATE_FILE"
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then
+              echo "Status: active"
+              exit 0
+            fi
+            if [ "${1:-}" = "--force" ] && [ "${2:-}" = "delete" ]; then
+              grep -vE '^\\[[[:space:]]*3\\]' "$STATE_FILE" > "${STATE_FILE}.tmp" || true
+              mv "${STATE_FILE}.tmp" "$STATE_FILE"
+              echo "Rule deleted"
+              exit 0
+            fi
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("ss"))
+
+            let script = HardeningScripts.buildUFWCleanupScript(activeSSHPort: 24635, awgPort: 12163, previousSSHPort: 22)
+            let res = try runGeneratedBash(script, mockBin: mockBin)
+            let calls = ((try? String(contentsOf: logFile, encoding: .utf8)) ?? "")
+                .split(whereSeparator: \.isNewline)
+                .map(String.init)
+            return (res.exitCode, res.stdout, res.stderr, calls)
+        }
+
+        // Case A: Already clean UFW (matches bivlked output) -> zero write/delete/reload operations
+        let cleanStatus = """
+        Status: active
+             To                         Action      From
+             --                         ------      ----
+        [ 1] 24635/tcp                  LIMIT IN    Anywhere                   # SSH Rate Limit
+        [ 2] 12163/udp                  ALLOW IN    Anywhere                   # AmneziaWG VPN
+        [ 3] 24635/tcp (v6)             LIMIT IN    Anywhere (v6)              # SSH Rate Limit
+        [ 4] 12163/udp (v6)             ALLOW IN    Anywhere (v6)              # AmneziaWG VPN
+        """
+        let cleanRes = try runUFWAudit(initialStatus: cleanStatus)
+        #expect(cleanRes.exitCode == 0)
+        #expect(cleanRes.stdout.contains("DZ_UFW_PORT22_REMOVED=1"))
+        #expect(cleanRes.stdout.contains("DZ_UFW_CLEANED=1"))
+        #expect(!cleanRes.ufwCalls.contains { $0.contains("limit ") || $0.contains("allow ") || $0.contains("delete ") || $0 == "reload" })
+
+        // Case B: Stale 22/tcp rule present -> deletes it and calls ufw reload
+        let dirtyStatus = """
+        Status: active
+             To                         Action      From
+             --                         ------      ----
+        [ 1] 24635/tcp                  LIMIT IN    Anywhere
+        [ 2] 12163/udp                  ALLOW IN    Anywhere
+        [ 3] 22/tcp                     ALLOW IN    Anywhere
+        """
+        let dirtyRes = try runUFWAudit(initialStatus: dirtyStatus)
+        #expect(dirtyRes.exitCode == 0)
+        #expect(dirtyRes.stdout.contains("DZ_UFW_PORT22_REMOVED=1"))
+        #expect(dirtyRes.stdout.contains("DZ_UFW_CLEANED=1"))
+        #expect(dirtyRes.ufwCalls.contains { $0.contains("--force delete") })
+        #expect(dirtyRes.ufwCalls.contains("reload"))
+    }
+
+    @Test("SSHLineStreamCollector and SessionLogWriter collapse carriage-return progress lines cleanly")
+    func carriageReturnProgressNormalization() async throws {
+        actor CollectorLines {
+            var items: [String] = []
+            func add(_ s: String) { items.append(s) }
+            func all() -> [String] { items }
+        }
+        let collected = CollectorLines()
+        let collector = SSHLineStreamCollector { line in
+            Task { await collected.add(line) }
+        }
+
+        let crRaw = "(Reading database… \r(Reading database… 5%\r(Reading database… 100%\r(Reading database… 137646 files installed.)\n"
+        let bytes = Array(crRaw.utf8)
+        collector.appendStdout(Data(bytes[..<25]))
+        collector.appendStdout(Data(bytes[25...]))
+        collector.flushPendingLines()
+        try await Task.sleep(for: .milliseconds(30))
+
+        let lines = await collected.all()
+        #expect(lines == ["(Reading database… 137646 files installed.)"])
+        #expect(!lines[0].contains("\r"))
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapCRLogs-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let writer = SessionLogWriter(logsDirectory: tempDir)
+        let logURL = try #require(await writer.startSession(
+            host: "203.0.113.10",
+            preludeLines: [crRaw.trimmingCharacters(in: .newlines)]
+        ))
+        await writer.append(level: .info, text: "Downloading \rDownloading 50%\rDownloading done")
+        await writer.close()
+
+        let content = try String(contentsOf: logURL, encoding: .utf8)
+        #expect(!content.contains("\r"))
+        #expect(content.contains("(Reading database… 137646 files installed.)"))
+        #expect(content.contains("Downloading done"))
+        #expect(!content.contains("(Reading database… 5%"))
     }
 }

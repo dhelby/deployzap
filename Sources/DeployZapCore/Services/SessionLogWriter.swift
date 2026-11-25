@@ -34,6 +34,17 @@ public actor SessionLogWriter {
         self.maxFiles = max(1, maxFiles)
     }
 
+    public static func normalizeLine(_ text: String) -> String {
+        guard text.contains("\r") else { return text }
+        let segments = text.split(separator: "\r", omittingEmptySubsequences: false)
+        for segment in segments.reversed() {
+            if !segment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return String(segment)
+            }
+        }
+        return ""
+    }
+
     public static func sanitizedHostToken(_ host: String) -> String {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let safe = trimmed
@@ -103,7 +114,8 @@ public actor SessionLogWriter {
                 initialContent.append("\n")
             }
             if !preludeLines.isEmpty {
-                initialContent.append(preludeLines.joined(separator: "\n"))
+                let normalizedPrelude = preludeLines.map { Self.normalizeLine($0) }
+                initialContent.append(normalizedPrelude.joined(separator: "\n"))
                 initialContent.append("\n")
             }
             try SecureFileWriter.writePrivateText(initialContent, to: fileURL)
@@ -141,8 +153,9 @@ public actor SessionLogWriter {
 
     public func append(level: LogLevel, text: String) {
         guard let handle = currentFileHandle else { return }
+        let cleanText = Self.normalizeLine(text)
         let stamp = lineTimestampFormatter.string(from: Date())
-        let line = "[\(stamp)] [\(level.rawValue.uppercased())] \(text)\n"
+        let line = "[\(stamp)] [\(level.rawValue.uppercased())] \(cleanText)\n"
         try? handle.write(contentsOf: Data(line.utf8))
     }
 

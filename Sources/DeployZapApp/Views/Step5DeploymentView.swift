@@ -398,7 +398,7 @@ struct Step5DeploymentView: View {
                                 .font(DZFont.cardTitle)
                                 .foregroundStyle(.primary)
 
-                            Text(verbatim: "(\(vm.logs.count))")
+                            Text(verbatim: "(\(vm.totalLogLineCount))")
                                 .font(DZFont.microMono)
                                 .foregroundStyle(.secondary)
 
@@ -421,7 +421,7 @@ struct Step5DeploymentView: View {
                     }
                     .buttonStyle(DZSecondaryButtonStyle(compact: true))
                     .fixedSize()
-                    .disabled(vm.logs.isEmpty)
+                    .disabled(vm.totalLogLineCount == 0 && vm.logs.isEmpty)
 
                     Button {
                         vm.copyFullLog()
@@ -435,7 +435,7 @@ struct Step5DeploymentView: View {
                     }
                     .buttonStyle(DZSecondaryButtonStyle(compact: true))
                     .fixedSize()
-                    .disabled(vm.logs.isEmpty)
+                    .disabled(vm.totalLogLineCount == 0 && vm.logs.isEmpty)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
