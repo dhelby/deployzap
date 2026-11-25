@@ -290,6 +290,36 @@ public enum LocalExporter {
         fail2banActive: Bool,
         downloadedClients: [DownloadedClientFiles]
     ) throws -> DeploymentResult {
+        try exportAll(
+            config: config,
+            language: language,
+            finalSSHPort: finalSSHPort,
+            awgProtocol: awgProtocol,
+            awgPort: awgPort,
+            awgSubnetCIDR: awgSubnetCIDR,
+            clientIPv4Whitelisted: clientIPv4Whitelisted,
+            ufwCleanedPort22: ufwCleanedPort22,
+            fail2banActive: fail2banActive,
+            downloadedClients: downloadedClients,
+            renameFile: { src, dst in
+                src.withCString { s in dst.withCString { d in Darwin.rename(s, d) } }
+            }
+        )
+    }
+
+    internal static func exportAll(
+        config: DeployConfig,
+        language: AppLanguage,
+        finalSSHPort: Int,
+        awgProtocol: String,
+        awgPort: Int,
+        awgSubnetCIDR: String,
+        clientIPv4Whitelisted: String,
+        ufwCleanedPort22: Bool,
+        fail2banActive: Bool,
+        downloadedClients: [DownloadedClientFiles],
+        renameFile: (String, String) -> Int32
+    ) throws -> DeploymentResult {
         // Pre-validate every requested client artifact before creating or modifying anything on disk.
         for item in downloadedClients {
             try item.validate(saveConf: config.saveConfFiles, saveQRAndVpnURI: config.saveQRAndVpnURI)
@@ -402,35 +432,84 @@ public enum LocalExporter {
             accessFilePath = finalAccessURL.path
         }
 
-        // All files staged cleanly — commit atomically into destination folder.
-        if writeClientFiles {
-            try SecureFileWriter.ensurePrivateDirectory(at: finalClientsDir)
-            for folder in stagedDeviceFolders {
-                let srcDeviceDir = stagingClientsDir.appendingPathComponent(folder.name, isDirectory: true)
-                let dstDeviceDir = finalClientsDir.appendingPathComponent(folder.name, isDirectory: true)
-                try SecureFileWriter.ensurePrivateDirectory(at: dstDeviceDir)
-                for filename in folder.files {
-                    let src = srcDeviceDir.appendingPathComponent(filename)
-                    let dst = dstDeviceDir.appendingPathComponent(filename)
-                    let rc = src.path.withCString { s in
-                        dst.path.withCString { d in Darwin.rename(s, d) }
-                    }
-                    guard rc == 0 else {
-                        throw SecureFileError.renameFailed(path: dst.path, errnoValue: errno)
-                    }
-                }
+        // All files staged cleanly — commit atomically into destination folder with full rollback on error.
+        let rollbackURL = stagingURL.appendingPathComponent(".rollback", isDirectory: true)
+        try SecureFileWriter.ensurePrivateDirectory(at: rollbackURL)
+
+        var committed: [(dst: URL, backup: URL?)] = []
+        var createdDirs: [URL] = []
+        var backupCounter = 0
+
+        func ensureTrackedDir(_ dir: URL) throws {
+            let existed = fm.fileExists(atPath: dir.path)
+            try SecureFileWriter.ensurePrivateDirectory(at: dir)
+            if !existed {
+                createdDirs.append(dir)
             }
         }
 
-        if config.saveServerAccessFile {
-            let srcAccess = stagingURL.appendingPathComponent("server-access.txt")
-            let dstAccess = baseURL.appendingPathComponent("server-access.txt")
-            let rc = srcAccess.path.withCString { s in
-                dstAccess.path.withCString { d in Darwin.rename(s, d) }
+        func commitStagedFile(src: URL, dst: URL) throws {
+            var backupURL: URL?
+            if fm.fileExists(atPath: dst.path) {
+                backupCounter += 1
+                let bak = rollbackURL.appendingPathComponent("bak_\(backupCounter)_\(dst.lastPathComponent)")
+                let bakRC = bak.path.withCString { b in
+                    dst.path.withCString { d in Darwin.rename(d, b) }
+                }
+                guard bakRC == 0 else {
+                    throw SecureFileError.renameFailed(path: dst.path, errnoValue: errno)
+                }
+                backupURL = bak
             }
+
+            let rc = renameFile(src.path, dst.path)
             guard rc == 0 else {
-                throw SecureFileError.renameFailed(path: dstAccess.path, errnoValue: errno)
+                let errCode = errno
+                if let bak = backupURL {
+                    _ = bak.path.withCString { b in
+                        dst.path.withCString { d in Darwin.rename(b, d) }
+                    }
+                }
+                throw SecureFileError.renameFailed(path: dst.path, errnoValue: errCode)
             }
+            committed.append((dst: dst, backup: backupURL))
+        }
+
+        do {
+            if writeClientFiles {
+                try ensureTrackedDir(finalClientsDir)
+                for folder in stagedDeviceFolders {
+                    let srcDeviceDir = stagingClientsDir.appendingPathComponent(folder.name, isDirectory: true)
+                    let dstDeviceDir = finalClientsDir.appendingPathComponent(folder.name, isDirectory: true)
+                    try ensureTrackedDir(dstDeviceDir)
+                    for filename in folder.files {
+                        let src = srcDeviceDir.appendingPathComponent(filename)
+                        let dst = dstDeviceDir.appendingPathComponent(filename)
+                        try commitStagedFile(src: src, dst: dst)
+                    }
+                }
+            }
+
+            if config.saveServerAccessFile {
+                let srcAccess = stagingURL.appendingPathComponent("server-access.txt")
+                let dstAccess = baseURL.appendingPathComponent("server-access.txt")
+                try commitStagedFile(src: srcAccess, dst: dstAccess)
+            }
+        } catch {
+            for entry in committed.reversed() {
+                try? fm.removeItem(at: entry.dst)
+                if let bak = entry.backup {
+                    _ = bak.path.withCString { b in
+                        entry.dst.path.withCString { d in Darwin.rename(b, d) }
+                    }
+                }
+            }
+            for dir in createdDirs.reversed() {
+                if let contents = try? fm.contentsOfDirectory(atPath: dir.path), contents.isEmpty {
+                    try? fm.removeItem(at: dir)
+                }
+            }
+            throw error
         }
 
         commitSucceeded = true

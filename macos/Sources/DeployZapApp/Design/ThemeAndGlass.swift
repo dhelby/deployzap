@@ -497,6 +497,7 @@ public struct DZSectionLabel: View {
 public struct DZPrimaryButtonStyle: ButtonStyle {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var isEnabled
 
     public init() {}
@@ -522,12 +523,13 @@ public struct DZPrimaryButtonStyle: ButtonStyle {
                 y: 4
             )
             .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
 
 /// Secondary Liquid Glass capsule button (native `.glassEffect(.regular.interactive(), in: Capsule())`).
 public struct DZSecondaryButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var isEnabled
     public let compact: Bool
 
@@ -544,12 +546,13 @@ public struct DZSecondaryButtonStyle: ButtonStyle {
             .glassEffect(.regular.interactive(), in: Capsule(style: .continuous))
             .opacity(isEnabled ? (configuration.isPressed ? 0.76 : 1.0) : 0.50)
             .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
 
 /// Square Liquid Glass icon button (`30×30` regular or `26×26` compact) for eye, copy, and row delete actions.
 public struct DZIconButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var isEnabled
     public let compact: Bool
 
@@ -566,7 +569,7 @@ public struct DZIconButtonStyle: ButtonStyle {
             .glassEffect(.regular.interactive(), in: Circle())
             .opacity(isEnabled ? (configuration.isPressed ? 0.76 : 1.0) : 0.45)
             .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
 
@@ -574,6 +577,7 @@ public struct DZIconButtonStyle: ButtonStyle {
 /// so they never visually compete with the screen's single Primary CTA.
 public struct DZTintedButtonStyle: ButtonStyle {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var isEnabled
     public let compact: Bool
     public let tone: DZBadgeTone
@@ -606,13 +610,14 @@ public struct DZTintedButtonStyle: ButtonStyle {
             )
             .opacity(isEnabled ? (configuration.isPressed ? 0.78 : 1.0) : 0.50)
             .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
 
 /// Full-width equal-segment Pure Tahoe Glass segmented control (`height: 30`) replacing left-packed AppKit segments.
 public struct DZSegmentedControl<Option: Hashable & Identifiable>: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     public let options: [Option]
     @Binding public var selection: Option
     private let titleBuilder: (Option) -> String
@@ -632,7 +637,7 @@ public struct DZSegmentedControl<Option: Hashable & Identifiable>: View {
             ForEach(options) { option in
                 let isSelected = option == selection
                 Button {
-                    withAnimation(.spring(duration: 0.22)) {
+                    withAnimation(reduceMotion ? nil : .spring(duration: 0.22)) {
                         selection = option
                     }
                 } label: {
@@ -745,6 +750,7 @@ public struct DZStepperField: View {
 /// macOS 27 Liquid Glass capsule segmented pill control for sidebar Theme & Language switchers.
 public struct DZGlassPillSegmentedControl<Option: Hashable & Identifiable, LabelContent: View>: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     public let options: [Option]
     @Binding public var selection: Option
     private let labelBuilder: (Option, Bool) -> LabelContent
@@ -764,7 +770,7 @@ public struct DZGlassPillSegmentedControl<Option: Hashable & Identifiable, Label
             ForEach(options) { option in
                 let isSelected = option == selection
                 Button {
-                    withAnimation(.spring(duration: 0.22)) {
+                    withAnimation(reduceMotion ? nil : .spring(duration: 0.22)) {
                         selection = option
                     }
                 } label: {

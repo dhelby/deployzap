@@ -824,7 +824,8 @@ public actor DeploymentOrchestrator {
                     let refreshScript = HardeningScripts.buildAptPrepareScript(
                         forceIPv4: config.ipv6Policy == .disable,
                         refreshLists: true,
-                        temporaryIPv4Fallback: useTempIPv4
+                        temporaryIPv4Fallback: useTempIPv4,
+                        prewarmAmneziaPackages: rebootNumber == 2
                     )
                     let refreshRes = try await ssh.run(credentials: creds, command: refreshScript) { line in
                         if line != "DZ_APT_READY=1" {
@@ -1789,7 +1790,7 @@ public actor DeploymentOrchestrator {
                             case .present(let st) where st < expectedSetupState:
                                 throw UserFacingError.remoteCommandFailed(exitCode: 1)
                             case .absent:
-                                if (try? await remoteFileExists(creds: creds, path: "/root/awg/manage_amneziawg.sh")) != true {
+                                if (try? await probeCompletedInstallation(creds: creds)) != .complete {
                                     throw UserFacingError.remoteCommandFailed(exitCode: 1)
                                 }
                             case .present:

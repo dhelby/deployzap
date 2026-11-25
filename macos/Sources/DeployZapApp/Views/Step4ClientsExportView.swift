@@ -19,8 +19,15 @@ struct Step4ClientsExportView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             devicesCard
-            exportCard
-            launchSummaryCard
+
+            HStack(alignment: .top, spacing: 14) {
+                exportCard
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                launchSummaryCard
+                    .frame(width: 290)
+                    .frame(maxHeight: .infinity, alignment: .top)
+            }
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -276,6 +283,7 @@ struct Step4ClientsExportView: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     // MARK: - Card 3: Compact Pre-Launch Summary
@@ -297,37 +305,57 @@ struct Step4ClientsExportView: View {
             case .custom: return "UDP :\(vm.config.customAWGPort)"
             }
         }()
-        let deviceNames = vm.config.clients.map(\.name).joined(separator: ", ")
 
         return DZCard(padding: 16) {
             VStack(alignment: .leading, spacing: 10) {
                 DZSectionLabel(l10n.p4LaunchSummaryTitle)
 
-                VStack(alignment: .leading, spacing: 6) {
-                    summaryRow(label: l10n.p4LaunchSummaryServer, value: vm.config.trimmedHost.isEmpty ? "—" : vm.config.trimmedHost, mono: true)
-                    summaryRow(label: l10n.p4LaunchSummarySSH, value: "\(sshPortText) · \(passText)", mono: false)
-                    summaryRow(label: l10n.p4LaunchSummaryProtocol, value: "AmneziaWG \(vm.config.protocolVersion.rawValue) · \(udpText)", mono: false)
-                    summaryRow(label: l10n.p4LaunchSummaryDevices, value: "\(vm.config.clients.count) (\(deviceNames))", mono: false)
-                    summaryRow(label: l10n.p4LaunchSummaryExportFolder, value: vm.config.exportFolderPath, mono: true)
+                VStack(alignment: .leading, spacing: 7) {
+                    summaryRow(
+                        label: l10n.p4LaunchSummaryServer,
+                        value: vm.config.trimmedHost.isEmpty ? "—" : vm.config.trimmedHost,
+                        mono: true
+                    )
+                    Divider()
+                        .overlay(DZTheme.border(for: scheme))
+                    summaryRow(
+                        label: l10n.p4LaunchSummarySSH,
+                        value: "\(sshPortText) · \(passText)",
+                        mono: false
+                    )
+                    Divider()
+                        .overlay(DZTheme.border(for: scheme))
+                    summaryRow(
+                        label: l10n.p4LaunchSummaryProtocol,
+                        value: "AmneziaWG \(vm.config.protocolVersion.rawValue) · \(udpText)",
+                        mono: false
+                    )
                 }
 
-                Text(l10n.p4LaunchSummaryCleanupNote)
-                    .font(DZFont.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.top, 2)
+                Spacer(minLength: 6)
+
+                DZSubtleCard(padding: 10) {
+                    Text(l10n.p4LaunchSummaryCleanupNote)
+                        .font(DZFont.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
     }
 
     private func summaryRow(label: String, value: String, mono: Bool) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(label)
                 .font(DZFont.fieldLabel)
                 .foregroundStyle(.secondary)
-                .frame(width: 96, alignment: .leading)
+                .fixedSize()
+            Spacer(minLength: 6)
             Text(verbatim: value)
                 .font(mono ? DZFont.metaMono : DZFont.captionMedium)
                 .foregroundStyle(.primary)
+                .multilineTextAlignment(.trailing)
                 .lineLimit(1)
                 .truncationMode(.middle)
         }

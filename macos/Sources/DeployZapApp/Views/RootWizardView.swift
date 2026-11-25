@@ -42,6 +42,9 @@ struct RootWizardView: View {
         }
         .animation(reduceMotion ? nil : .spring(duration: 0.26), value: vm.toastKind)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: vm.currentStep)
+        .onChange(of: vm.shouldExpandWindowForTerminalLog) { _, expanded in
+            vm.onWindowLogExpansionChanged?(expanded, !reduceMotion)
+        }
     }
 
     // MARK: - Left Floating Liquid Glass Sidebar (macOS 27 Pure Tahoe Glass)

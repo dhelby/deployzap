@@ -580,8 +580,6 @@ public struct L10n: Sendable {
     public var p4LaunchSummaryServer: String { isRU ? "Сервер" : "Server" }
     public var p4LaunchSummarySSH: String { isRU ? "SSH" : "SSH" }
     public var p4LaunchSummaryProtocol: String { isRU ? "VPN" : "VPN" }
-    public var p4LaunchSummaryDevices: String { isRU ? "Устройства" : "Devices" }
-    public var p4LaunchSummaryExportFolder: String { isRU ? "Экспорт" : "Export" }
     public var p4LaunchSummaryPasswordRotated: String { isRU ? "новый пароль root" : "new root password" }
     public var p4LaunchSummaryPasswordUnchanged: String { isRU ? "пароль без смены" : "password unchanged" }
     public var p4LaunchSummaryPortRandom: String { isRU ? "случайный порт" : "random port" }

@@ -3,6 +3,7 @@ import DeployZapCore
 
 struct Step2HardeningView: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var vm: AppViewModel
 
     private var l10n: L10n { L10n(vm.language) }
@@ -118,7 +119,7 @@ struct Step2HardeningView: View {
                 }
             }
         }
-        .animation(.easeInOut(duration: 0.18), value: vm.config.changeRootPassword)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: vm.config.changeRootPassword)
     }
 
     private var passwordStrengthBar: some View {
@@ -151,7 +152,7 @@ struct Step2HardeningView: View {
                     .scaleEffect(x: max(0.04, fraction), y: 1, anchor: .leading)
                     .frame(height: 6)
             }
-            .animation(.easeOut(duration: 0.2), value: bits)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: bits)
 
             Text(strengthLabel)
                 .font(DZFont.microSemibold)
@@ -213,7 +214,7 @@ struct Step2HardeningView: View {
                 }
             }
         }
-        .animation(.easeInOut(duration: 0.18), value: vm.config.changeSSHPort)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: vm.config.changeSSHPort)
     }
 
     @ViewBuilder

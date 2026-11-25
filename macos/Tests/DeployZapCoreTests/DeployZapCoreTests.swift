@@ -569,4 +569,30 @@ struct DeployZapCoreTests {
         let perms = attrs[.posixPermissions] as? Int
         #expect(perms == 0o600)
     }
+
+    @Test("Pass 2 APT pre-warm guards apt-get update behind apt-cache check and downloads PPA packages to cache")
+    func aptPreparePrewarmScriptIncludesCacheDownloadAndSyntaxCheck() throws {
+        let script = HardeningScripts.buildAptPrepareScript(
+            forceIPv4: true,
+            refreshLists: true,
+            temporaryIPv4Fallback: false,
+            autoremoveOrphans: false,
+            prewarmAmneziaPackages: true
+        )
+        #expect(script.contains("if ! apt-cache show amneziawg-dkms >/dev/null 2>&1; then"))
+        #expect(script.contains("for pkg in amneziawg-dkms amneziawg-tools amneziawg; do"))
+        #expect(script.contains("apt-get -o DPkg::Lock::Timeout=300 install -y -d --fix-missing $PREWARM_PKGS"))
+        #expect(script.contains("DZ_APT_READY=1"))
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+        proc.arguments = ["-n"]
+        let pipe = Pipe()
+        proc.standardInput = pipe
+        try proc.run()
+        pipe.fileHandleForWriting.write(Data(script.utf8))
+        pipe.fileHandleForWriting.closeFile()
+        proc.waitUntilExit()
+        #expect(proc.terminationStatus == 0)
+    }
 }

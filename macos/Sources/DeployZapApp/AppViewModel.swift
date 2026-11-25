@@ -119,6 +119,10 @@ public final class AppViewModel {
     public var isCancellingDeployment: Bool = false
     public var lastDeploymentHost: String?
     public var showTerminalLog: Bool = false
+    public var shouldExpandWindowForTerminalLog: Bool {
+        currentStep == .deployment && showTerminalLog
+    }
+    public var onWindowLogExpansionChanged: ((Bool, Bool) -> Void)?
     public var showCancelDeploymentConfirm: Bool = false
     public var failedStage: PipelineStageID?
     public var deploymentError: UserFacingError?

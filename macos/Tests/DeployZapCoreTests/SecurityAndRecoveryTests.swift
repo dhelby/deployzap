@@ -4258,4 +4258,234 @@ struct SecurityAndRecoveryTests {
         let items = try FileManager.default.contentsOfDirectory(atPath: exportDir.path)
         #expect(!items.contains { $0.hasPrefix(".deployzap-staging-") })
     }
+
+    // MARK: - Beta 3 Regression Tests (Kimi 12.2 P1/P2/P3 & Export Rollback)
+
+    @Test("Kimi 12.2 P1: Client verify script rejects comment-name fallback and requires cryptographic PublicKey match")
+    func clientVerifyRejectsCommentFallbackOnPublicKeyMismatch() async throws {
+        let verifyScript = HardeningScripts.buildVerifyAndFetchClientsScript(clientNames: ["macbook_1"])
+        #expect(!verifyScript.contains("### begin"))
+        #expect(!verifyScript.contains("# Client:"))
+        #expect(verifyScript.contains("awk -F'=' -v pub=\"$PUB\""))
+
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.91"
+        cfg.currentPassword = "pw"
+        cfg.changeRootPassword = false
+        cfg.changeSSHPort = false
+        cfg.clients = [ClientDevice(name: "macbook_1", type: .macos)]
+
+        // First batched add call disconnects ambiguously (exit 255); verify call finds CONF=1, PSK=1, but PEER=0 (mismatched PublicKey).
+        let mock = MockSSHTransport(pinnedInitial: [("203.0.113.91", 22)]) { _, cmd, _, _ in
+            if cmd.contains("DZ_AWG_ADDR=") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: "DZ_AWG_ADDR=10.9.9.1/24\nDZ_AWG_PORT=39743\nDZ_AWG_PROTO=3.1\nDZ_UFW_ACTIVE=1\nDZ_UFW_PORT22_PRESENT=0\nDZ_F2B_ACTIVE=1\n",
+                    stderr: ""
+                )
+            }
+            if cmd.contains("manage_amneziawg.sh add") {
+                return SSHCommandResult(exitCode: 255, stdout: "", stderr: "Connection reset by peer")
+            }
+            if cmd.contains("DZ_CLIENT_STATUS:") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: "DZ_CLIENT_STATUS:macbook_1:CONF=1:PEER=0:PSK=1\n===DZ_BUNDLE_START===\n",
+                    stderr: ""
+                )
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        do {
+            _ = try await DeploymentOrchestrator(ssh: mock, timing: fastTiming).run(
+                config: cfg,
+                currentLanguage: { .en },
+                startFromStage: .clientsAndExport,
+                callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected clientStateMismatch when client key does not match awg0.conf peer")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .clientStateMismatch(clientName: "macbook_1"))
+        }
+    }
+
+    @Test("Kimi 12.2 P2: Completed install probe treats manage=0 with partial/active artifacts as inconsistent, not clean")
+    func completedInstallProbeRejectsManageZeroWithActiveArtifacts() async throws {
+        let partialActive = """
+        DZ_INSTALL_MANAGE=0
+        DZ_INSTALL_CONF=1
+        DZ_INSTALL_SVC=1
+        DZ_INSTALL_IFACE=1
+        """
+        #expect(HardeningScripts.parseCompletedInstallProbeOutput(partialActive) == .inconsistent)
+
+        let partialConfOnly = """
+        DZ_INSTALL_MANAGE=0
+        DZ_INSTALL_CONF=1
+        DZ_INSTALL_SVC=0
+        DZ_INSTALL_IFACE=0
+        """
+        #expect(HardeningScripts.parseCompletedInstallProbeOutput(partialConfOnly) == .inconsistent)
+
+        let trulyClean = """
+        DZ_INSTALL_MANAGE=0
+        DZ_INSTALL_CONF=0
+        DZ_INSTALL_SVC=0
+        DZ_INSTALL_IFACE=0
+        """
+        #expect(HardeningScripts.parseCompletedInstallProbeOutput(trulyClean) == .notInstalled)
+
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.92"
+        cfg.currentPassword = "pw"
+        cfg.changeRootPassword = false
+        cfg.changeSSHPort = false
+        let mock = MockSSHTransport(pinnedInitial: [("203.0.113.92", 22)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE_ABSENT=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_INSTALL_MANAGE=") {
+                return SSHCommandResult(exitCode: 0, stdout: partialActive, stderr: "")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        do {
+            _ = try await DeploymentOrchestrator(ssh: mock, timing: fastTiming).run(
+                config: cfg,
+                currentLanguage: { .en },
+                startFromStage: .baseStep1Reboot1,
+                callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected incompleteInstallStateDetected when manage=0 alongside active awg0")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .incompleteInstallStateDetected)
+        }
+    }
+
+    @Test("Kimi 12.2 P2: LocalExporter mid-commit failure rolls back new files and restores overwritten destination files")
+    func localExporterMidCommitRollbackRestoresOriginals() throws {
+        let baseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapCommitRollback-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        let existingClientDir = baseDir.appendingPathComponent("clients/macbook_1", isDirectory: true)
+        try FileManager.default.createDirectory(at: existingClientDir, withIntermediateDirectories: true)
+        let existingConfURL = existingClientDir.appendingPathComponent("macbook_1.conf")
+        let existingAccessURL = baseDir.appendingPathComponent("server-access.txt")
+        try Data("OLD_CONF".utf8).write(to: existingConfURL)
+        try Data("OLD_ACCESS".utf8).write(to: existingAccessURL)
+
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.93"
+        cfg.exportFolderPath = baseDir.path
+        cfg.saveServerAccessFile = true
+        cfg.saveConfFiles = true
+        cfg.saveQRAndVpnURI = false
+
+        let c1 = ClientDevice(name: "macbook_1", type: .macos)
+        let c2 = ClientDevice(name: "router_1", type: .router)
+        let batch = [
+            DownloadedClientFiles(device: c1, confData: Data("[Interface]\nPrivateKey = NEW_CONF_1\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil),
+            DownloadedClientFiles(device: c2, confData: Data("[Interface]\nPrivateKey = NEW_CONF_2\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil)
+        ]
+
+        var commitAttempt = 0
+        do {
+            _ = try LocalExporter.exportAll(
+                config: cfg,
+                language: .en,
+                finalSSHPort: 226,
+                awgProtocol: "3.1",
+                awgPort: 39743,
+                awgSubnetCIDR: "10.9.9.0/24",
+                clientIPv4Whitelisted: "198.51.100.1",
+                ufwCleanedPort22: true,
+                fail2banActive: true,
+                downloadedClients: batch
+            ) { src, dst in
+                commitAttempt += 1
+                if commitAttempt == 2 {
+                    errno = EIO
+                    return -1
+                }
+                return src.withCString { s in dst.withCString { d in Darwin.rename(s, d) } }
+            }
+            Issue.record("Expected SecureFileError.renameFailed on injected mid-commit failure")
+        } catch let err as SecureFileError {
+            if case .renameFailed(_, let code) = err {
+                #expect(code == EIO)
+            } else {
+                Issue.record("Unexpected SecureFileError: \(err)")
+            }
+        }
+
+        // Pre-existing files must be intact with original content; new router_1 folder and staging dirs must not exist
+        #expect(try String(contentsOf: existingConfURL, encoding: .utf8) == "OLD_CONF")
+        #expect(try String(contentsOf: existingAccessURL, encoding: .utf8) == "OLD_ACCESS")
+        #expect(!FileManager.default.fileExists(atPath: baseDir.appendingPathComponent("clients/router_1").path))
+        let topItems = try FileManager.default.contentsOfDirectory(atPath: baseDir.path)
+        #expect(!topItems.contains { $0.hasPrefix(".deployzap-staging-") })
+    }
+
+    @Test("Kimi 12.2 P3: waitForReboot .absent setup_state branch uses full completed install probe")
+    func waitForRebootAbsentBranchUsesFullCompletedInstallProbe() async throws {
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.94"
+        cfg.currentPassword = "pw"
+        cfg.changeRootPassword = false
+        cfg.changeSSHPort = false
+
+        actor PassState {
+            var installerStarted = false
+            func markStarted() { installerStarted = true }
+        }
+        let passState = PassState()
+
+        let mock = MockSSHTransport(pinnedInitial: [("203.0.113.94", 22)]) { _, cmd, _, _ in
+            if cmd == "cat /proc/sys/kernel/random/boot_id" {
+                return SSHCommandResult(exitCode: 0, stdout: "same-boot-id\n", stderr: "")
+            }
+            if cmd.contains("cat /root/awg/setup_state") {
+                if await passState.installerStarted {
+                    return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE_ABSENT=1\n", stderr: "")
+                }
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=2\n", stderr: "")
+            }
+            if cmd.contains("DZ_INSTALL_MANAGE=") {
+                // Only manage script exists; conf/svc/iface missing -> must NOT be accepted as completed!
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_INSTALL_MANAGE=1\nDZ_INSTALL_CONF=0\nDZ_INSTALL_SVC=0\nDZ_INSTALL_IFACE=0\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_ABSENT=1\n", stderr: "")
+            }
+            if cmd.contains("99-deployzap-resilience.conf") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
+            }
+            if cmd.contains("bash /root/deployzap/install_amneziawg.sh ") {
+                await passState.markStarted()
+                return SSHCommandResult(exitCode: 1, stdout: "INFO: Инициирована перезагрузка...\n", stderr: "Connection closed by remote host.\n")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        do {
+            _ = try await DeploymentOrchestrator(ssh: mock, timing: fastTiming).run(
+                config: cfg,
+                currentLanguage: { .en },
+                startFromStage: .baseStep2Reboot2,
+                callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected remoteCommandFailed when boot_id did not change and completed install probe is incomplete")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .remoteCommandFailed(exitCode: 1))
+        }
+
+        let calls = await mock.calls
+        #expect(calls.contains { $0.command.contains("DZ_INSTALL_MANAGE=") })
+    }
 }

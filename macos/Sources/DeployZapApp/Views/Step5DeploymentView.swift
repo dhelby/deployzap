@@ -114,7 +114,7 @@ struct Step5DeploymentView: View {
             }
         }
         .frame(height: 7)
-        .animation(.easeOut(duration: 0.25), value: clamped)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: clamped)
     }
 
     private var progressFillStyle: AnyShapeStyle {
@@ -188,7 +188,7 @@ struct Step5DeploymentView: View {
 
                 HStack(spacing: 8) {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
                             vm.showTerminalLog = true
                         }
                     } label: {
@@ -387,7 +387,7 @@ struct Step5DeploymentView: View {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
                             vm.showTerminalLog.toggle()
                         }
                     } label: {
@@ -467,7 +467,7 @@ struct Step5DeploymentView: View {
                         .background(DZTheme.terminalBackground(for: scheme))
                         .onChange(of: vm.logs.last?.id) { _, lastID in
                             if let lastID {
-                                withAnimation(.easeOut(duration: 0.15)) {
+                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
                                     proxy.scrollTo(lastID, anchor: .bottom)
                                 }
                             }

@@ -65,18 +65,13 @@ public enum HardeningScripts {
             fi
             if [ -f "$SERVER_CONF" ]; then
               PRIV=$(awk -F'=' '/^[[:space:]]*PrivateKey[[:space:]]*=/{sub(/^[[:space:]]*/, "", $2); sub(/[[:space:]]*$/, "", $2); print $2; exit}' "$CONF_FILE" 2>/dev/null || true)
+              PUB=""
               if [ -n "$PRIV" ] && command -v awg >/dev/null 2>&1; then
                 PUB=$(printf '%s\\n' "$PRIV" | awg pubkey 2>/dev/null || true)
-                if [ -n "$PUB" ] && grep -Fq "$PUB" "$SERVER_CONF"; then
-                  IS_PEER=1
-                fi
               elif [ -n "$PRIV" ] && command -v wg >/dev/null 2>&1; then
                 PUB=$(printf '%s\\n' "$PRIV" | wg pubkey 2>/dev/null || true)
-                if [ -n "$PUB" ] && grep -Fq "$PUB" "$SERVER_CONF"; then
-                  IS_PEER=1
-                fi
               fi
-              if [ "$IS_PEER" -eq 0 ] && grep -Eq "^[[:space:]]*(### begin ${name}|# Client: ${name})([[:space:]]|$)" "$SERVER_CONF"; then
+              if [ -n "$PUB" ] && awk -F'=' -v pub="$PUB" '/^[[:space:]]*PublicKey[[:space:]]*=/{v=$2; sub(/^[[:space:]]*/, "", v); sub(/[[:space:]]*$/, "", v); if (v == pub) { found=1; exit 0 }} END { exit(found ? 0 : 1) }' "$SERVER_CONF"; then
                 IS_PEER=1
               fi
             fi
@@ -840,7 +835,8 @@ public enum HardeningScripts {
         forceIPv4: Bool,
         refreshLists: Bool,
         temporaryIPv4Fallback: Bool = false,
-        autoremoveOrphans: Bool = false
+        autoremoveOrphans: Bool = false,
+        prewarmAmneziaPackages: Bool = false
     ) -> String {
         var lines: [String] = [
             "set -euo pipefail",
@@ -882,6 +878,9 @@ public enum HardeningScripts {
         }
 
         if refreshLists {
+            if prewarmAmneziaPackages {
+                lines.append("if ! apt-cache show amneziawg-dkms >/dev/null 2>&1; then")
+            }
             lines.append(contentsOf: [
                 "APT_OK=0",
                 "for attempt in 1 2 3; do",
@@ -905,6 +904,31 @@ public enum HardeningScripts {
                 "if [ \"$APT_OK\" -ne 1 ]; then",
                 "  echo \"ERROR: apt-get update failed after 3 attempts\" >&2",
                 "  exit 1",
+                "fi"
+            ])
+            if prewarmAmneziaPackages {
+                lines.append("fi")
+            }
+        }
+
+        if prewarmAmneziaPackages {
+            lines.append(contentsOf: [
+                "PREWARM_PKGS=\"\"",
+                "for pkg in amneziawg-dkms amneziawg-tools amneziawg; do",
+                "  if apt-cache show \"$pkg\" >/dev/null 2>&1; then",
+                "    PREWARM_PKGS=\"${PREWARM_PKGS} ${pkg}\"",
+                "  fi",
+                "done",
+                "if [ -n \"$PREWARM_PKGS\" ]; then",
+                "  for _dz_dl in 1 2 3 4 5 6; do",
+                "    if apt-get -o DPkg::Lock::Timeout=300 install -y -d --fix-missing $PREWARM_PKGS; then",
+                "      break",
+                "    fi",
+                "    if [ \"$_dz_dl\" -lt 6 ]; then",
+                "      echo \"[DeployZap] PPA cache pre-warm attempt ${_dz_dl}/6 incomplete, retrying in 6s...\"",
+                "      sleep 6",
+                "    fi",
+                "  done",
                 "fi"
             ])
         }
@@ -1839,7 +1863,7 @@ public enum HardeningScripts {
         if m && c && s && i {
             return .complete
         }
-        if !m {
+        if !m && !c && !s && !i {
             return .notInstalled
         }
         return .inconsistent

@@ -3,6 +3,7 @@ import DeployZapCore
 
 struct Step3VPNConfigView: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var vm: AppViewModel
 
     private var l10n: L10n { L10n(vm.language) }
@@ -159,8 +160,8 @@ struct Step3VPNConfigView: View {
                 )
             }
         }
-        .animation(.easeInOut(duration: 0.16), value: vm.config.awgPortMode)
-        .animation(.easeInOut(duration: 0.16), value: vm.config.routingMode)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: vm.config.awgPortMode)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: vm.config.routingMode)
     }
 
     // MARK: - Card 2: Fail2ban Overview Chips
@@ -195,7 +196,7 @@ struct Step3VPNConfigView: View {
         DZCard(padding: 16) {
             VStack(alignment: .leading, spacing: 14) {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
                         vm.showAdvancedSettings.toggle()
                     }
                 } label: {
