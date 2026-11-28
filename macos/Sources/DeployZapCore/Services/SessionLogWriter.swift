@@ -9,6 +9,7 @@ public actor SessionLogWriter {
     private let ownsDirectory: Bool
     private let maxFiles: Int
     private var currentFileHandle: FileHandle?
+    public private(set) var lastWriteError: String? = nil
 
     private let fileTimestampFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -96,6 +97,7 @@ public actor SessionLogWriter {
         preludeLines: [String] = []
     ) -> URL? {
         close()
+        lastWriteError = nil
         do {
             try SecureFileWriter.ensurePrivateDirectory(
                 at: logsDirectory,
@@ -121,12 +123,14 @@ public actor SessionLogWriter {
             try SecureFileWriter.writePrivateText(initialContent, to: fileURL)
 
             let handle = try FileHandle(forWritingTo: fileURL)
-            _ = try? handle.seekToEnd()
+            try handle.seekToEnd()
             currentFileHandle = handle
 
             pruneOldLogsLocked(preserving: fileURL)
             return fileURL
         } catch {
+            lastWriteError = error.localizedDescription
+            currentFileHandle = nil
             return nil
         }
     }
@@ -139,33 +143,69 @@ public actor SessionLogWriter {
         headerText: String? = nil
     ) -> URL? {
         close()
-        if let existingFileURL, FileManager.default.fileExists(atPath: existingFileURL.path),
-           let handle = try? FileHandle(forWritingTo: existingFileURL) {
-            _ = try? handle.seekToEnd()
-            let stamp = fileTimestampFormatter.string(from: Date())
-            let marker = "\n=== Resuming Deployment from Stage \(stageNumber) (\(stamp)) ===\n"
-            try? handle.write(contentsOf: Data(marker.utf8))
-            currentFileHandle = handle
-            return existingFileURL
+        lastWriteError = nil
+        var resumeFailureDetail: String? = nil
+        if let existingFileURL {
+            do {
+                let handle = try FileHandle(forWritingTo: existingFileURL)
+                try handle.seekToEnd()
+                let stamp = fileTimestampFormatter.string(from: Date())
+                let marker = "\n=== Resuming Deployment from Stage \(stageNumber) (\(stamp)) ===\n"
+                try handle.write(contentsOf: Data(marker.utf8))
+                currentFileHandle = handle
+                return existingFileURL
+            } catch {
+                resumeFailureDetail = error.localizedDescription
+            }
         }
-        return startSession(host: host, headerText: headerText)
+        let newURL = startSession(host: host, headerText: headerText)
+        if let resumeFailureDetail {
+            if let newURL {
+                lastWriteError = "\(resumeFailureDetail) (new log: \(newURL.path))"
+            } else if lastWriteError == nil {
+                lastWriteError = resumeFailureDetail
+            }
+        }
+        return newURL
     }
 
-    public func append(level: LogLevel, text: String) {
-        guard let handle = currentFileHandle else { return }
+    @discardableResult
+    public func append(level: LogLevel, text: String) -> String? {
+        guard let handle = currentFileHandle else { return nil }
         let cleanText = Self.normalizeLine(text)
         let stamp = lineTimestampFormatter.string(from: Date())
         let line = "[\(stamp)] [\(level.rawValue.uppercased())] \(cleanText)\n"
-        try? handle.write(contentsOf: Data(line.utf8))
+        do {
+            try handle.write(contentsOf: Data(line.utf8))
+            return nil
+        } catch {
+            let detail = error.localizedDescription
+            lastWriteError = detail
+            return detail
+        }
     }
 
-    public func appendFooter(_ text: String) {
-        guard let handle = currentFileHandle else { return }
-        try? handle.write(contentsOf: Data("\n\(text)\n".utf8))
+    @discardableResult
+    public func appendFooter(_ text: String) -> String? {
+        guard let handle = currentFileHandle else { return nil }
+        do {
+            try handle.write(contentsOf: Data("\n\(text)\n".utf8))
+            return nil
+        } catch {
+            let detail = error.localizedDescription
+            lastWriteError = detail
+            return detail
+        }
     }
 
     public func close() {
-        try? currentFileHandle?.close()
+        if let handle = currentFileHandle {
+            do {
+                try handle.close()
+            } catch {
+                lastWriteError = error.localizedDescription
+            }
+        }
         currentFileHandle = nil
     }
 

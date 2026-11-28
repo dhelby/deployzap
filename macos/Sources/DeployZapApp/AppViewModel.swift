@@ -137,12 +137,9 @@ public final class AppViewModel {
     public var qrModalCopied: Bool = false
     public var toastKind: ToastKind?
 
-    public var qrModalShowsVpnURI: Bool {
-        guard let artifact = selectedQRArtifact else { return false }
-        return artifact.vpnURIQRPath != nil || (artifact.confQRPath == nil && artifact.vpnURIContent != nil)
-    }
+    public var qrModalShowsVpnURI: Bool = false
 
-    /// Dynamic major AWG protocol version shown under DeployZap brand header
+    /// Dynamic major AWG protocol version shown on Step 0
     /// (reflects user's Step 3 choice, and live/final protocol from the base installer script).
     public var displayedAWGProtocolVersion: String {
         if let res = deploymentResult, !res.awgProtocol.isEmpty {
@@ -173,6 +170,7 @@ public final class AppViewModel {
     private var activeDeploymentRunID: UUID = UUID()
     private var currentSessionLogPath: String?
     private var fullCleanupLogLines: [String] = []
+    private var hasReportedLogWriteWarning = false
 
     public init() {
         self.orchestrator = DeploymentOrchestrator(ssh: sshService)
@@ -317,7 +315,18 @@ public final class AppViewModel {
         return lines
     }
 
+    private func reportLogWriteErrorOnce(_ detail: String) {
+        guard !hasReportedLogWriteWarning else { return }
+        hasReportedLogWriteWarning = true
+        logs.append(LogEntry(level: .warning, message: .sessionLogWriteWarning(detail)))
+        totalLogLineCount += 1
+        if logs.count > 5000 {
+            logs.removeFirst(logs.count - 5000)
+        }
+    }
+
     private func startSessionLogFile() {
+        hasReportedLogWriteWarning = false
         let host = config.trimmedHost
         let header = buildSessionLogHeader()
         let prelude = buildStep1PreludeLines()
@@ -335,11 +344,16 @@ public final class AppViewModel {
                     self.currentSessionLogPath = path
                     self.attachLogFilePathToHistory(path, host: host)
                 }
+            } else if let errDetail = await sessionLogWriter.lastWriteError {
+                await MainActor.run {
+                    self?.reportLogWriteErrorOnce(errDetail)
+                }
             }
         }
     }
 
     private func resumeSessionLogFile(stage: PipelineStageID) {
+        hasReportedLogWriteWarning = false
         let host = config.trimmedHost
         let header = buildSessionLogHeader()
         let existingURL = currentSessionLogPath.map { URL(fileURLWithPath: $0) }
@@ -353,11 +367,15 @@ public final class AppViewModel {
                 stageNumber: stageNumber,
                 headerText: header
             )
-            if let path = url?.path {
-                await MainActor.run {
-                    guard let self else { return }
+            let writeWarning = await sessionLogWriter.lastWriteError
+            await MainActor.run {
+                guard let self else { return }
+                if let path = url?.path {
                     self.currentSessionLogPath = path
                     self.attachLogFilePathToHistory(path, host: host)
+                }
+                if let writeWarning {
+                    self.reportLogWriteErrorOnce(writeWarning)
                 }
             }
         }
@@ -366,18 +384,26 @@ public final class AppViewModel {
     private func appendToSessionLogFile(level: LogLevel, message: LogMessage) {
         let formatted = L10n(language).logText(message)
         let previous = sessionLogQueueTask
-        sessionLogQueueTask = Task { [sessionLogWriter] in
+        sessionLogQueueTask = Task { [sessionLogWriter, weak self] in
             _ = await previous?.value
-            await sessionLogWriter.append(level: level, text: formatted)
+            if let errDetail = await sessionLogWriter.append(level: level, text: formatted) {
+                await MainActor.run {
+                    self?.reportLogWriteErrorOnce(errDetail)
+                }
+            }
         }
     }
 
     private func finishSessionLogFile(footer: String? = nil) {
         let previous = sessionLogQueueTask
-        sessionLogQueueTask = Task { [sessionLogWriter] in
+        sessionLogQueueTask = Task { [sessionLogWriter, weak self] in
             _ = await previous?.value
             if let footer, !footer.isEmpty {
-                await sessionLogWriter.appendFooter(footer)
+                if let errDetail = await sessionLogWriter.appendFooter(footer) {
+                    await MainActor.run {
+                        self?.reportLogWriteErrorOnce(errDetail)
+                    }
+                }
             }
             await sessionLogWriter.close()
         }
@@ -1164,16 +1190,31 @@ public final class AppViewModel {
     public func openQRModal(for artifact: ExportedClientArtifact) {
         qrModalCopiedTask?.cancel()
         qrModalCopied = false
-        selectedQRImage = QRCodeGenerator.loadOrGenerate(
-            imagePath: artifact.vpnURIQRPath ?? artifact.confQRPath,
-            fallbackContent: artifact.vpnURIContent
-        )
+        if let confQR = QRCodeGenerator.loadOrGenerate(imagePath: artifact.confQRPath, fallbackContent: nil) {
+            selectedQRImage = confQR
+            qrModalShowsVpnURI = false
+        } else if let confPath = artifact.confPath,
+                  let confText = try? String(contentsOfFile: confPath, encoding: .utf8)
+                      .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !confText.isEmpty,
+                  let generatedConfQR = QRCodeGenerator.loadOrGenerate(imagePath: nil, fallbackContent: confText) {
+            selectedQRImage = generatedConfQR
+            qrModalShowsVpnURI = false
+        } else {
+            let fallbackQR = QRCodeGenerator.loadOrGenerate(
+                imagePath: artifact.vpnURIQRPath,
+                fallbackContent: artifact.vpnURIContent
+            )
+            selectedQRImage = fallbackQR
+            qrModalShowsVpnURI = (fallbackQR != nil)
+        }
         selectedQRArtifact = artifact
     }
 
     public func closeQRModal() {
         qrModalCopiedTask?.cancel()
         qrModalCopied = false
+        qrModalShowsVpnURI = false
         selectedQRArtifact = nil
         selectedQRImage = nil
     }

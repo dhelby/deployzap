@@ -226,19 +226,28 @@ struct Step6SummaryView: View {
             extraIgnoreIPs: res.fail2banExtraIgnoreIPs
         )
 
+        let ufwUnconfirmed = res.finalSSHPort != 22 && !res.ufwCleanedPort22
+        let ufwStatusText = res.ufwCleanedPort22
+            ? l10n.p6UFWPort22Removed
+            : (ufwUnconfirmed ? l10n.p6UFWPort22Unconfirmed : l10n.p6UFWPort22Kept)
+        let ufwStatusIcon = ufwUnconfirmed ? "exclamationmark.triangle.fill" : "checkmark"
+        let ufwStatusColor = res.ufwCleanedPort22
+            ? DZTheme.okColor(for: scheme)
+            : (ufwUnconfirmed ? DZTheme.warnColor(for: scheme) : DZTheme.accent(for: scheme))
+
         return DZCard(padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .center, spacing: 8) {
                     DZSectionLabel(l10n.p6SecurityCardTitle)
                     Spacer(minLength: 4)
                     HStack(spacing: 4) {
-                        Image(systemName: "checkmark")
+                        Image(systemName: ufwStatusIcon)
                             .font(.system(size: 11, weight: .bold))
-                        Text(res.ufwCleanedPort22 ? l10n.p6UFWPort22Removed : l10n.p6UFWPort22Kept)
+                        Text(ufwStatusText)
                             .lineLimit(1)
                     }
                     .font(DZFont.micro)
-                    .foregroundStyle(res.ufwCleanedPort22 ? DZTheme.okColor(for: scheme) : DZTheme.accent(for: scheme))
+                    .foregroundStyle(ufwStatusColor)
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -304,7 +313,7 @@ struct Step6SummaryView: View {
     }
 
     private func exportedClientRow(_ client: ExportedClientArtifact, res: DeploymentResult) -> some View {
-        let canShowQR = (client.vpnURIQRPath ?? client.confQRPath) != nil || client.vpnURIContent != nil
+        let canShowQR = (client.confQRPath ?? client.confPath ?? client.vpnURIQRPath) != nil || client.vpnURIContent != nil
         let effectiveFormats = client.deviceType.effectiveFormatSummary(
             saveConf: res.savedConfFiles,
             saveQRAndVpnURI: res.savedQRAndVpnURI
@@ -389,8 +398,6 @@ struct Step6SummaryView: View {
                             .font(DZFont.heroMono)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        DZBadge(isVpnURI ? "vpn:// URI" : ".conf QR", tone: .accent, monospaced: true)
-                            .fixedSize()
                     }
 
                     Text(isVpnURI ? l10n.p6QRModalSubtitle : l10n.p6QRModalConfSubtitle)

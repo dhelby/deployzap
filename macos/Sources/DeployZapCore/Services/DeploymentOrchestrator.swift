@@ -117,14 +117,16 @@ public actor DeploymentOrchestrator {
     private let installerMinisigURL: String
     private let timing: OrchestratorTiming
 
-    private var activeCredentials: SSHCredentials?
-    private var capturedClientIPv4: String = ""
-    private var detectedAWGPort: Int = 39743
-    private var detectedAWGProtocol: String = "3.1"
-    private var detectedAWGSubnetCIDR: String = "10.9.9.0/24"
-    private var ufwCleanedPort22: Bool = false
-    private var fail2banActive: Bool = false
-    private var hasProbedLiveState: Bool = false
+    private struct RunState {
+        var activeCredentials: SSHCredentials?
+        var capturedClientIPv4: String = ""
+        var detectedAWGPort: Int = 39743
+        var detectedAWGProtocol: String = "3.1"
+        var detectedAWGSubnetCIDR: String = "10.9.9.0/24"
+        var ufwCleanedPort22: Bool = false
+        var fail2banActive: Bool = false
+        var hasProbedLiveState: Bool = false
+    }
 
     public init(
         ssh: any SSHTransport = SSHService(),
@@ -150,39 +152,37 @@ public actor DeploymentOrchestrator {
             throw DeploymentError.remoteStepFailed(stage: startFromStage, error: .invalidConfiguration)
         }
 
-        // Reset per-run state so stale values from a previous server never leak.
-        capturedClientIPv4 = ""
-        detectedAWGPort = 39743
-        detectedAWGProtocol = config.protocolVersion.rawValue
-        detectedAWGSubnetCIDR = HardeningScripts.normalizeToNetworkCIDR(config.tunnelSubnet)
-        ufwCleanedPort22 = false
-        fail2banActive = false
-        hasProbedLiveState = false
+        // Isolate per-run mutable state locally so concurrent or sequential runs never cross-contaminate.
+        var state = RunState(
+            detectedAWGProtocol: config.protocolVersion.rawValue,
+            detectedAWGSubnetCIDR: HardeningScripts.normalizeToNetworkCIDR(config.tunnelSubnet)
+        )
 
         if let existingInspection, !existingInspection.clientPublicIPv4.isEmpty {
-            capturedClientIPv4 = existingInspection.clientPublicIPv4
+            state.capturedClientIPv4 = existingInspection.clientPublicIPv4
         }
 
         let host = config.trimmedHost
         let user = config.sshUser.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if startFromStage.rawValue > PipelineStageID.hardening.rawValue {
-            activeCredentials = SSHCredentials(
+            let resumedCreds = SSHCredentials(
                 host: host,
                 port: targetPort,
                 username: user,
                 password: config.activePasswordAfterHardening
             )
+            state.activeCredentials = resumedCreds
             // Ensure host key is pinned on resumed connections (if e.g. resumed after restart on new port).
             if try await !ssh.hasPinnedHostKey(host: host, port: targetPort) {
                 if try await ssh.hasPinnedHostKey(host: host, port: initialPort) {
                     try await ssh.migrateHostKey(host: host, fromPort: initialPort, toPort: targetPort)
                 } else {
-                    _ = try await ssh.inspectServer(credentials: activeCredentials!, allowTrustOnFirstUse: true)
+                    _ = try await ssh.inspectServer(credentials: resumedCreds, allowTrustOnFirstUse: true)
                 }
             }
         } else {
-            activeCredentials = SSHCredentials(
+            state.activeCredentials = SSHCredentials(
                 host: host,
                 port: initialPort,
                 username: user,
@@ -198,24 +198,25 @@ public actor DeploymentOrchestrator {
             do {
                 switch stage {
                 case .preflight:
-                    try await runPreflight(callbacks: callbacks)
+                    try await runPreflight(state: &state, callbacks: callbacks)
                 case .hardening:
-                    try await runHardening(config: config, initialPort: initialPort, targetPort: targetPort, callbacks: callbacks)
+                    try await runHardening(config: config, initialPort: initialPort, targetPort: targetPort, state: &state, callbacks: callbacks)
                 case .baseStep1Reboot1:
-                    try await runBaseStep1AndReboot(config: config, activePort: targetPort, callbacks: callbacks)
+                    try await runBaseStep1AndReboot(config: config, activePort: targetPort, state: state, callbacks: callbacks)
                 case .baseStep2Reboot2:
-                    try await runBaseStep2AndReboot(config: config, activePort: targetPort, callbacks: callbacks)
+                    try await runBaseStep2AndReboot(config: config, activePort: targetPort, state: state, callbacks: callbacks)
                 case .baseFinalize:
-                    try await runBaseFinalize(config: config, activePort: targetPort, callbacks: callbacks)
+                    try await runBaseFinalize(config: config, activePort: targetPort, state: state, callbacks: callbacks)
                 case .postHardening:
                     let previousPort = (config.changeSSHPort && initialPort != targetPort) ? initialPort : nil
-                    try await runPostHardening(config: config, activePort: targetPort, previousSSHPort: previousPort, callbacks: callbacks)
+                    try await runPostHardening(config: config, activePort: targetPort, previousSSHPort: previousPort, state: &state, callbacks: callbacks)
                 case .clientsAndExport:
                     let langNow = await currentLanguage()
                     let result = try await runClientsAndExport(
                         config: config,
                         language: langNow,
                         activePort: targetPort,
+                        state: &state,
                         callbacks: callbacks
                     )
                     let elapsed = max(1, Int(Date().timeIntervalSince(startedAt)))
@@ -254,17 +255,17 @@ public actor DeploymentOrchestrator {
 
     // MARK: - Stage 0: Preflight
 
-    private func runPreflight(callbacks: DeploymentCallbacks) async throws {
-        guard let creds = activeCredentials else { throw UserFacingError.invalidConfiguration }
+    private func runPreflight(state: inout RunState, callbacks: DeploymentCallbacks) async throws {
+        guard let creds = state.activeCredentials else { throw UserFacingError.invalidConfiguration }
         callbacks.onLog(.info, .connecting(user: creds.username, host: creds.host, port: creds.port))
         let info = try await ssh.inspectServer(credentials: creds, allowTrustOnFirstUse: true)
         callbacks.onInspection(info)
         if !info.clientPublicIPv4.isEmpty {
-            capturedClientIPv4 = info.clientPublicIPv4
+            state.capturedClientIPv4 = info.clientPublicIPv4
         }
         callbacks.onLog(.success, .connected(osPrettyName: info.osPrettyName, arch: info.arch))
-        if !capturedClientIPv4.isEmpty {
-            callbacks.onLog(.info, .detectedLocalIPv4(capturedClientIPv4))
+        if !state.capturedClientIPv4.isEmpty {
+            callbacks.onLog(.info, .detectedLocalIPv4(state.capturedClientIPv4))
         }
 
         // Gate 1: Require root privileges before modifying password, SSH port, or system files.
@@ -305,9 +306,10 @@ public actor DeploymentOrchestrator {
         config: DeployConfig,
         initialPort: Int,
         targetPort: Int,
+        state: inout RunState,
         callbacks: DeploymentCallbacks
     ) async throws {
-        guard var creds = activeCredentials else { throw UserFacingError.invalidConfiguration }
+        guard var creds = state.activeCredentials else { throw UserFacingError.invalidConfiguration }
 
         let initialPinned = try await ssh.hasPinnedHostKey(host: creds.host, port: creds.port)
         let targetPinned = (targetPort != creds.port)
@@ -382,13 +384,13 @@ public actor DeploymentOrchestrator {
                                     rawDetail: finRes.stderr
                                 )
                             }
-                            activeCredentials = finalCandidate
+                            state.activeCredentials = finalCandidate
                             callbacks.onHardeningProgress?(config.changeRootPassword, true)
                             callbacks.onLog(.success, .reconnectedSSHPort(port: targetPort))
                             return
                         }
                     }
-                    activeCredentials = finalCandidate
+                    state.activeCredentials = finalCandidate
                     callbacks.onHardeningProgress?(config.changeRootPassword, config.changeSSHPort)
                     callbacks.onLog(.success, .targetSSHAlreadyActive(port: targetPort))
                     return
@@ -421,7 +423,7 @@ public actor DeploymentOrchestrator {
                             }
                         }
                         creds = altTargetCandidate
-                        activeCredentials = altTargetCandidate
+                        state.activeCredentials = altTargetCandidate
                         portAlreadyMoved = true
                         callbacks.onHardeningProgress?(false, true)
                         callbacks.onLog(.success, .targetSSHAlreadyActive(port: targetPort))
@@ -442,7 +444,7 @@ public actor DeploymentOrchestrator {
                probe.exitCode == 0,
                probe.stdout.contains("DZ_OK") {
                 creds = midCandidate
-                activeCredentials = midCandidate
+                state.activeCredentials = midCandidate
                 passwordAlreadyDone = true
                 callbacks.onHardeningProgress?(true, false)
                 callbacks.onLog(.success, .passwordAlreadyUpdatedResumingPort(port: initialPort))
@@ -465,7 +467,7 @@ public actor DeploymentOrchestrator {
                 )
             }
             creds = SSHCredentials(host: creds.host, port: creds.port, username: creds.username, password: config.newRootPassword)
-            activeCredentials = creds
+            state.activeCredentials = creds
             passwordAlreadyDone = true
             callbacks.onHardeningProgress?(true, portAlreadyMoved)
             callbacks.onLog(.success, .rootPasswordUpdated)
@@ -485,7 +487,15 @@ public actor DeploymentOrchestrator {
                 if dualRes.stderr.contains("DZ_SSH_PORT_IN_USE=") {
                     throw UserFacingError.sshPortInUse(port: targetPort)
                 }
-                if !dualRes.stderr.contains("DZ_SSH_DUAL_ROLLED_BACK=") {
+                if let (ruleNum, portSpec) = extractUFWConflictRule(stderr: dualRes.stderr, stdout: dualRes.stdout) {
+                    throw UserFacingError.ufwRuleConflict(ruleNumber: ruleNum, portSpec: portSpec)
+                }
+                if dualRes.stderr.contains("DZ_UFW_PROFILE_READ_FAILED=")
+                    || dualRes.stderr.contains("DZ_UFW_STATUS_READ_FAILED=") {
+                    throw UserFacingError.ufwVerificationFailed
+                }
+                if !dualRes.stderr.contains("DZ_SSH_DUAL_ROLLED_BACK=")
+                    && !dualRes.stderr.contains("DZ_SSH_PRECHECK_ABORTED=") {
                     callbacks.onLog(.warning, .rollingBackSSHPort(oldPort: oldPort, newPort: targetPort))
                     let rollbackScript = HardeningScripts.buildSSHPortRollbackScript(oldPort: oldPort, newPort: targetPort)
                     _ = try? await ssh.run(credentials: oldCreds, command: rollbackScript) { line in
@@ -547,7 +557,7 @@ public actor DeploymentOrchestrator {
                 )
             }
 
-            activeCredentials = newCreds
+            state.activeCredentials = newCreds
             callbacks.onHardeningProgress?(passwordAlreadyDone, true)
             callbacks.onLog(.success, .reconnectedSSHPort(port: targetPort))
         } else {
@@ -558,8 +568,8 @@ public actor DeploymentOrchestrator {
 
     // MARK: - Stage 2: Download & Verify Latest Installer + Run Step 1 + Reboot #1
 
-    private func runBaseStep1AndReboot(config: DeployConfig, activePort: Int, callbacks: DeploymentCallbacks) async throws {
-        guard let creds = activeCredentials else { throw UserFacingError.invalidConfiguration }
+    private func runBaseStep1AndReboot(config: DeployConfig, activePort: Int, state: RunState, callbacks: DeploymentCallbacks) async throws {
+        guard let creds = state.activeCredentials else { throw UserFacingError.invalidConfiguration }
 
         let setupState = try await readSetupState(creds: creds)
         switch setupState {
@@ -690,8 +700,8 @@ public actor DeploymentOrchestrator {
 
     // MARK: - Stage 3: Resume Step 2 (DKMS / AWG) + Reboot #2
 
-    private func runBaseStep2AndReboot(config: DeployConfig, activePort: Int, callbacks: DeploymentCallbacks) async throws {
-        guard let creds = activeCredentials else { throw UserFacingError.invalidConfiguration }
+    private func runBaseStep2AndReboot(config: DeployConfig, activePort: Int, state: RunState, callbacks: DeploymentCallbacks) async throws {
+        guard let creds = state.activeCredentials else { throw UserFacingError.invalidConfiguration }
 
         let setupState = try await readSetupState(creds: creds)
         switch setupState {
@@ -950,8 +960,8 @@ public actor DeploymentOrchestrator {
 
     // MARK: - Stage 4: Finalize Base Installer (Steps 3-99)
 
-    private func runBaseFinalize(config: DeployConfig, activePort: Int, callbacks: DeploymentCallbacks) async throws {
-        guard let creds = activeCredentials else { throw UserFacingError.invalidConfiguration }
+    private func runBaseFinalize(config: DeployConfig, activePort: Int, state: RunState, callbacks: DeploymentCallbacks) async throws {
+        guard let creds = state.activeCredentials else { throw UserFacingError.invalidConfiguration }
 
         let setupState = try await readSetupState(creds: creds)
         switch setupState {
@@ -1116,8 +1126,8 @@ public actor DeploymentOrchestrator {
 
     // MARK: - Stage 5: Post-Install Hardening
 
-    private func runPostHardening(config: DeployConfig, activePort: Int, previousSSHPort: Int? = nil, callbacks: DeploymentCallbacks) async throws {
-        guard let creds = activeCredentials else { throw UserFacingError.invalidConfiguration }
+    private func runPostHardening(config: DeployConfig, activePort: Int, previousSSHPort: Int? = nil, state: inout RunState, callbacks: DeploymentCallbacks) async throws {
+        guard let creds = state.activeCredentials else { throw UserFacingError.invalidConfiguration }
 
         // Stage 5a (1 SSH call): remove bundled profiles + probe live AWG / UFW / Fail2ban state.
         let probePrefixes = [
@@ -1149,16 +1159,16 @@ public actor DeploymentOrchestrator {
         }
         callbacks.onLog(.success, .bundledProfilesCleaned(exitCode: stage5aRes.exitCode))
 
-        try parseLiveServerProbeOutput(stage5aRes.stdout, activePort: activePort)
-        callbacks.onLog(.info, .liveAWGConfig(protocolVersion: detectedAWGProtocol, port: detectedAWGPort, subnetCIDR: detectedAWGSubnetCIDR))
+        try parseLiveServerProbeOutput(stage5aRes.stdout, activePort: activePort, state: &state)
+        callbacks.onLog(.info, .liveAWGConfig(protocolVersion: state.detectedAWGProtocol, port: state.detectedAWGPort, subnetCIDR: state.detectedAWGSubnetCIDR))
 
         // Stage 5b (1 SSH call): audit UFW rules + configure Fail2ban while preserving exact UFW error taxonomy.
         callbacks.onLog(.command, .auditingUFWRules)
-        let ufwScript = HardeningScripts.buildUFWCleanupScript(activeSSHPort: activePort, awgPort: detectedAWGPort, previousSSHPort: previousSSHPort)
+        let ufwScript = HardeningScripts.buildUFWCleanupScript(activeSSHPort: activePort, awgPort: state.detectedAWGPort, previousSSHPort: previousSSHPort)
         let jailLocal = HardeningScripts.buildFail2banJailLocal(
             sshPort: activePort,
-            awgSubnetCIDR: detectedAWGSubnetCIDR,
-            clientIPv4: capturedClientIPv4,
+            awgSubnetCIDR: state.detectedAWGSubnetCIDR,
+            clientIPv4: state.capturedClientIPv4,
             banTime: config.fail2banBanTime,
             findTime: config.fail2banFindTime,
             maxRetry: config.fail2banMaxRetry,
@@ -1176,14 +1186,8 @@ public actor DeploymentOrchestrator {
             }
         }
         guard stage5bRes.stdout.contains("DZ_UFW_CLEANED=1") else {
-            let combinedUFW = stage5bRes.stderr + "\n" + stage5bRes.stdout
-            for line in combinedUFW.split(whereSeparator: \.isNewline) where line.hasPrefix("DZ_UFW_CONFLICT_RULE=") {
-                let payload = String(line.dropFirst("DZ_UFW_CONFLICT_RULE=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                if let colon = payload.firstIndex(of: ":"),
-                   let ruleNum = Int(payload[..<colon]) {
-                    let portSpec = String(payload[payload.index(after: colon)...])
-                    throw UserFacingError.ufwRuleConflict(ruleNumber: ruleNum, portSpec: portSpec)
-                }
+            if let (ruleNum, portSpec) = extractUFWConflictRule(stderr: stage5bRes.stderr, stdout: stage5bRes.stdout) {
+                throw UserFacingError.ufwRuleConflict(ruleNumber: ruleNum, portSpec: portSpec)
             }
             throw UserFacingError.ufwVerificationFailed
         }
@@ -1191,7 +1195,7 @@ public actor DeploymentOrchestrator {
             callbacks.onLog(.success, .ufwRulesVerified)
             callbacks.onLog(.command, .configuringFail2ban(banTime: config.fail2banBanTime, maxRetry: config.fail2banMaxRetry, findTime: config.fail2banFindTime))
         }
-        ufwCleanedPort22 = (activePort != 22) && stage5bRes.stdout.contains("DZ_UFW_PORT22_REMOVED=1")
+        state.ufwCleanedPort22 = (activePort != 22) && stage5bRes.stdout.contains("DZ_UFW_PORT22_REMOVED=1")
         guard stage5bRes.exitCode == 0 else {
             throw SSHError.userFacing(
                 UserFacingError.classifySSHStderr(stage5bRes.stderr, exitCode: stage5bRes.exitCode, host: creds.host, port: creds.port),
@@ -1201,11 +1205,11 @@ public actor DeploymentOrchestrator {
         guard stage5bRes.stdout.contains("DZ_F2B_ACTIVE=1") else {
             throw UserFacingError.fail2banVerificationFailed
         }
-        fail2banActive = true
-        hasProbedLiveState = true
+        state.fail2banActive = true
+        state.hasProbedLiveState = true
         let exclusionsStr = HardeningScripts.formatFail2banExclusions(
-            awgSubnetCIDR: detectedAWGSubnetCIDR,
-            clientIPv4: capturedClientIPv4,
+            awgSubnetCIDR: state.detectedAWGSubnetCIDR,
+            clientIPv4: state.capturedClientIPv4,
             extraIgnoreIPs: config.fail2banExtraIgnoreIPs
         )
         callbacks.onLog(.success, .fail2banActive(exclusions: exclusionsStr))
@@ -1217,14 +1221,15 @@ public actor DeploymentOrchestrator {
         config: DeployConfig,
         language: AppLanguage,
         activePort: Int,
+        state: inout RunState,
         callbacks: DeploymentCallbacks
     ) async throws -> DeploymentResult {
-        guard let creds = activeCredentials else { throw UserFacingError.invalidConfiguration }
+        guard let creds = state.activeCredentials else { throw UserFacingError.invalidConfiguration }
 
         // If resumed directly at Stage 7 (e.g. after app restart), fetch live AWG / UFW / Fail2ban state from VPS
         // so server-access.txt and Summary never display stale defaults.
-        if !hasProbedLiveState {
-            try await probeLiveServerState(creds: creds, activePort: activePort, callbacks: callbacks)
+        if !state.hasProbedLiveState {
+            try await probeLiveServerState(creds: creds, activePort: activePort, state: &state, callbacks: callbacks)
         }
 
         let sanitizedNames = config.clients.map { ClientDevice.sanitizeName($0.name) }
@@ -1429,16 +1434,24 @@ public actor DeploymentOrchestrator {
                 config: config,
                 language: language,
                 finalSSHPort: activePort,
-                awgProtocol: detectedAWGProtocol,
-                awgPort: detectedAWGPort,
-                awgSubnetCIDR: detectedAWGSubnetCIDR,
-                clientIPv4Whitelisted: capturedClientIPv4,
-                ufwCleanedPort22: ufwCleanedPort22,
-                fail2banActive: fail2banActive,
+                awgProtocol: state.detectedAWGProtocol,
+                awgPort: state.detectedAWGPort,
+                awgSubnetCIDR: state.detectedAWGSubnetCIDR,
+                clientIPv4Whitelisted: state.capturedClientIPv4,
+                ufwCleanedPort22: state.ufwCleanedPort22,
+                fail2banActive: state.fail2banActive,
                 downloadedClients: downloaded
             )
         } catch let uf as UserFacingError {
             throw uf
+        } catch SecureFileError.destinationNotRegularFile(let conflictPath) {
+            throw UserFacingError.localExportDestinationConflict(path: conflictPath)
+        } catch SecureFileError.rollbackIncomplete(let backupPath, let leftoverPaths, _) {
+            throw UserFacingError.localExportRollbackFailed(
+                path: config.exportFolderPath,
+                backupPath: backupPath,
+                leftoverPaths: leftoverPaths
+            )
         } catch {
             throw UserFacingError.localExportFailed(path: config.exportFolderPath)
         }
@@ -1448,7 +1461,20 @@ public actor DeploymentOrchestrator {
 
     // MARK: - Live State Probe & Rate Limit Retry
 
-    private func probeLiveServerState(creds: SSHCredentials, activePort: Int, callbacks: DeploymentCallbacks? = nil) async throws {
+    private func extractUFWConflictRule(stderr: String, stdout: String) -> (Int, String)? {
+        let combined = stderr + "\n" + stdout
+        for line in combined.split(whereSeparator: \.isNewline) where line.hasPrefix("DZ_UFW_CONFLICT_RULE=") {
+            let payload = String(line.dropFirst("DZ_UFW_CONFLICT_RULE=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let colon = payload.firstIndex(of: ":"),
+               let ruleNum = Int(payload[..<colon]) {
+                let portSpec = String(payload[payload.index(after: colon)...])
+                return (ruleNum, portSpec)
+            }
+        }
+        return nil
+    }
+
+    private func probeLiveServerState(creds: SSHCredentials, activePort: Int, state: inout RunState, callbacks: DeploymentCallbacks? = nil) async throws {
         let probeScript = HardeningScripts.buildLiveServerProbeScript(activeSSHPort: activePort)
         let probeRes = try await runWithRateLimitRetry(creds: creds, command: probeScript, callbacks: callbacks)
         guard probeRes.exitCode == 0 else {
@@ -1457,10 +1483,10 @@ public actor DeploymentOrchestrator {
                 rawDetail: probeRes.stderr
             )
         }
-        try parseLiveServerProbeOutput(probeRes.stdout, activePort: activePort)
+        try parseLiveServerProbeOutput(probeRes.stdout, activePort: activePort, state: &state)
     }
 
-    private func parseLiveServerProbeOutput(_ stdout: String, activePort: Int) throws {
+    private func parseLiveServerProbeOutput(_ stdout: String, activePort: Int, state: inout RunState) throws {
         var ufwActive = false
         var ufwPort22Present = true
         var parsedSubnetCIDR: String?
@@ -1478,16 +1504,16 @@ public actor DeploymentOrchestrator {
                 parsedAWGPort = p
             } else if line.hasPrefix("DZ_AWG_PROTO=") {
                 let pr = String(line.dropFirst("DZ_AWG_PROTO=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !pr.isEmpty { detectedAWGProtocol = pr }
-            } else if line.hasPrefix("DZ_CUR_SSH_CLIENT="), capturedClientIPv4.isEmpty {
+                if !pr.isEmpty { state.detectedAWGProtocol = pr }
+            } else if line.hasPrefix("DZ_CUR_SSH_CLIENT="), state.capturedClientIPv4.isEmpty {
                 let rawClient = String(line.dropFirst("DZ_CUR_SSH_CLIENT=".count))
-                capturedClientIPv4 = HardeningScripts.extractIPv4FromSSHClient(rawClient)
+                state.capturedClientIPv4 = HardeningScripts.extractIPv4FromSSHClient(rawClient)
             } else if line.hasPrefix("DZ_UFW_ACTIVE=") {
                 ufwActive = line.dropFirst("DZ_UFW_ACTIVE=".count).trimmingCharacters(in: .whitespacesAndNewlines) == "1"
             } else if line.hasPrefix("DZ_UFW_PORT22_PRESENT=") {
                 ufwPort22Present = line.dropFirst("DZ_UFW_PORT22_PRESENT=".count).trimmingCharacters(in: .whitespacesAndNewlines) == "1"
             } else if line.hasPrefix("DZ_F2B_ACTIVE=") {
-                fail2banActive = line.dropFirst("DZ_F2B_ACTIVE=".count).trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+                state.fail2banActive = line.dropFirst("DZ_F2B_ACTIVE=".count).trimmingCharacters(in: .whitespacesAndNewlines) == "1"
             }
         }
         guard let validPort = parsedAWGPort else {
@@ -1496,10 +1522,10 @@ public actor DeploymentOrchestrator {
         guard let validSubnet = parsedSubnetCIDR else {
             throw UserFacingError.liveAWGConfigReadFailed(file: "/etc/amnezia/amneziawg/awg0.conf", field: "Address")
         }
-        detectedAWGPort = validPort
-        detectedAWGSubnetCIDR = validSubnet
-        ufwCleanedPort22 = (activePort != 22) && ufwActive && !ufwPort22Present
-        hasProbedLiveState = true
+        state.detectedAWGPort = validPort
+        state.detectedAWGSubnetCIDR = validSubnet
+        state.ufwCleanedPort22 = (activePort != 22) && ufwActive && !ufwPort22Present
+        state.hasProbedLiveState = true
     }
 
     /// Retries transient SSH transport drops (exit 255) caused by `ufw limit` rate limiting right after firewall setup.

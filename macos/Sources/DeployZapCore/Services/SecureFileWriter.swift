@@ -4,8 +4,12 @@ import Darwin
 public enum SecureFileError: LocalizedError, Sendable {
     case createTempFailed(path: String, errnoValue: Int32)
     case writeFailed(path: String, errnoValue: Int32)
+    case syncFailed(path: String, errnoValue: Int32)
+    case closeFailed(path: String, errnoValue: Int32)
     case renameFailed(path: String, errnoValue: Int32)
     case chmodFailed(path: String, errnoValue: Int32)
+    case destinationNotRegularFile(path: String)
+    case rollbackIncomplete(backupPath: String?, leftoverPaths: [String], errnoValue: Int32)
 
     public var errorDescription: String? {
         switch self {
@@ -13,10 +17,25 @@ public enum SecureFileError: LocalizedError, Sendable {
             return "Failed to create private file at \(path) (errno \(err))"
         case .writeFailed(let path, let err):
             return "Failed to write private file at \(path) (errno \(err))"
+        case .syncFailed(let path, let err):
+            return "Failed to flush private file to disk at \(path) (errno \(err))"
+        case .closeFailed(let path, let err):
+            return "Failed to close private file at \(path) (errno \(err))"
         case .renameFailed(let path, let err):
             return "Failed to commit private file at \(path) (errno \(err))"
         case .chmodFailed(let path, let err):
             return "Failed to set private permissions on \(path) (errno \(err))"
+        case .destinationNotRegularFile(let path):
+            return "Export destination conflicts with existing non-regular entry at \(path)"
+        case .rollbackIncomplete(let backupPath, let leftoverPaths, let err):
+            var parts: [String] = ["Export failed and rollback was incomplete (errno \(err))"]
+            if let backupPath {
+                parts.append("backups preserved at \(backupPath)")
+            }
+            if !leftoverPaths.isEmpty {
+                parts.append("leftover files: \(leftoverPaths.joined(separator: ", "))")
+            }
+            return parts.joined(separator: "; ")
         }
     }
 }
@@ -38,6 +57,20 @@ public enum SecureFileWriter {
     }
 
     public static func writePrivate(data: Data, to destination: URL) throws {
+        try writePrivate(
+            data: data,
+            to: destination,
+            syncFD: { Darwin.fsync($0) },
+            closeFD: { Darwin.close($0) }
+        )
+    }
+
+    internal static func writePrivate(
+        data: Data,
+        to destination: URL,
+        syncFD: (Int32) -> Int32,
+        closeFD: (Int32) -> Int32
+    ) throws {
         let parent = destination.deletingLastPathComponent()
         let fm = FileManager.default
         if !fm.fileExists(atPath: parent.path) {
@@ -58,6 +91,7 @@ public enum SecureFileWriter {
             }
         }
 
+        var fdOpen = true
         do {
             try data.withUnsafeBytes { rawBuffer in
                 guard let base = rawBuffer.baseAddress else { return }
@@ -74,10 +108,21 @@ public enum SecureFileWriter {
             if Darwin.fchmod(fd, 0o600) != 0 {
                 throw SecureFileError.chmodFailed(path: tempURL.path, errnoValue: errno)
             }
-            _ = Darwin.fsync(fd)
-            _ = Darwin.close(fd)
+            while syncFD(fd) != 0 {
+                if errno == EINTR { continue }
+                throw SecureFileError.syncFailed(path: tempURL.path, errnoValue: errno)
+            }
+            fdOpen = false
+            if closeFD(fd) != 0 {
+                let err = errno
+                if err != EINTR {
+                    throw SecureFileError.closeFailed(path: tempURL.path, errnoValue: err)
+                }
+            }
         } catch {
-            _ = Darwin.close(fd)
+            if fdOpen {
+                _ = closeFD(fd)
+            }
             throw error
         }
 

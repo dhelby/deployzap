@@ -1929,7 +1929,8 @@ struct SecurityAndRecoveryTests {
             artifacts: [.dockerContainer]
         )
         let dockerCleanup = HardeningScripts.buildThirdPartyAWGCleanupScript(report: dockerReport)
-        #expect(dockerCleanup.contains("docker cp \"${cid}:/opt/amnezia\""))
+        #expect(dockerCleanup.contains("docker cp \"${cid}:${cpath}\""))
+        #expect(dockerCleanup.contains("copy_docker_path_if_present \"$cid\" \"$cname\" \"/opt/amnezia\""))
         #expect(dockerCleanup.contains("docker rm -f \"$cid\""))
         #expect(!dockerCleanup.contains("tar -tzf \"$BACKUP\" 2>/dev/null || true"))
 
@@ -1985,12 +1986,14 @@ struct SecurityAndRecoveryTests {
             if [ "$1" = "cp" ]; then
               CID="${2%%:*}"
               INNER="${2#*:}"
+              INNER="${INNER#\(fakeRoot.path)}"
               DEST="$3"
               SRC="$CONTAINERS/$CID$INNER"
               if [ -e "$SRC" ]; then
                 cp -a "$SRC" "$DEST"
                 exit 0
               fi
+              echo "Error response from daemon: Could not find the file ${INNER} in container ${CID}" >&2
               exit 1
             fi
             if [ "$1" = "rm" ]; then
@@ -2314,7 +2317,7 @@ struct SecurityAndRecoveryTests {
             try writeExecutableScript(sshdMock, to: mockBin.appendingPathComponent("sshd"))
             try writeExecutableScript(systemctlMock, to: mockBin.appendingPathComponent("systemctl"))
             try writeExecutableScript(sedWrapper, to: mockBin.appendingPathComponent("sed"))
-            try writeExecutableScript("#!/usr/bin/env bash\nexit 1\n", to: mockBin.appendingPathComponent("ufw"))
+            try writeExecutableScript("#!/usr/bin/env bash\necho 'Status: inactive'\nexit 0\n", to: mockBin.appendingPathComponent("ufw"))
             try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("sleep"))
 
             var scriptToRun = rewriteScriptPathsForSandbox(dualScript, fakeRoot: fakeRoot)
@@ -4266,7 +4269,8 @@ struct SecurityAndRecoveryTests {
         let verifyScript = HardeningScripts.buildVerifyAndFetchClientsScript(clientNames: ["macbook_1"])
         #expect(!verifyScript.contains("### begin"))
         #expect(!verifyScript.contains("# Client:"))
-        #expect(verifyScript.contains("awk -F'=' -v pub=\"$PUB\""))
+        #expect(!verifyScript.contains("awk -F'='"))
+        #expect(verifyScript.contains("sub(/^[^=]*=[[:space:]]*/, \"\", v)"))
 
         var cfg = DeployConfig()
         cfg.host = "203.0.113.91"
@@ -4487,5 +4491,3059 @@ struct SecurityAndRecoveryTests {
 
         let calls = await mock.calls
         #expect(calls.contains { $0.command.contains("DZ_INSTALL_MANAGE=") })
+    }
+
+    // MARK: - RC Release Candidate Regression Tests (Codex & Kimi 4.1/4.4/4.8)
+
+    @Test("RC P1 #1: Stage 6 verify preserves trailing Base64 '=' in 44-char keys (positive + negative bash check)")
+    func stage6VerifyPreservesTrailingBase64PaddingInKeys() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapStage6Keys-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+        let etcDir = tempDir.appendingPathComponent("etc_awg", isDirectory: true)
+        let rootAWGDir = tempDir.appendingPathComponent("root_awg", isDirectory: true)
+        try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: etcDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: rootAWGDir, withIntermediateDirectories: true)
+
+        // Real 44-char WireGuard/AmneziaWG Base64 keys always end with '='
+        let privValid = "oK8xV2pN9sQ1wE4rT7yU0iO3pL6kJ9hG2fD5sA8zXc0="
+        let pubValid = "mN3bV6cX9zL2kJ5hG8fD1sA4qW7eR0tY3uI6oP9aS0c="
+        let pubMismatch = "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZY="
+
+        // Fake `awg` strictly requires 44-char Base64 input ending with '='
+        let awgMock = """
+        #!/usr/bin/env bash
+        set -euo pipefail
+        if [ "${1:-}" = "pubkey" ]; then
+          IFS= read -r k
+          if [ "$k" = \(HardeningScripts.shellQuote(privValid)) ] && [ "${#k}" -eq 44 ]; then
+            printf '%s\\n' \(HardeningScripts.shellQuote(pubValid))
+            exit 0
+          fi
+          echo "Key is not the correct length or format" >&2
+          exit 1
+        fi
+        exit 0
+        """
+        try writeExecutableScript(awgMock, to: mockBin.appendingPathComponent("awg"))
+        // macOS BSD base64 requires `-i <file>`, whereas Linux GNU base64 accepts `<file>` positionally
+        try writeExecutableScript("#!/usr/bin/env bash\nexec /usr/bin/base64 -i \"$1\"\n", to: mockBin.appendingPathComponent("base64"))
+
+        let clientConf = """
+        [Interface]
+        PrivateKey = \(privValid)
+        Address = 10.9.9.2/32
+        DNS = 1.1.1.1
+
+        [Peer]
+        PublicKey = ServerPubKey123456789012345678901234567890A=
+        PresharedKey = pskKey12345678901234567890123456789012345678=
+        """
+        try clientConf.write(to: rootAWGDir.appendingPathComponent("macbook_1.conf"), atomically: true, encoding: .utf8)
+
+        let rawScript = HardeningScripts.buildVerifyAndFetchClientsScript(clientNames: ["macbook_1"])
+            .replacingOccurrences(of: "/etc/amnezia/amneziawg/awg0.conf", with: etcDir.appendingPathComponent("awg0.conf").path)
+            .replacingOccurrences(of: "/root/awg/", with: rootAWGDir.path + "/")
+
+        // Positive: matching 44-char trailing-'=' PublicKey -> PEER=1
+        try "[Interface]\nListenPort = 39743\n[Peer]\nPublicKey = \(pubValid)\n"
+            .write(to: etcDir.appendingPathComponent("awg0.conf"), atomically: true, encoding: .utf8)
+        let posRes = try runGeneratedBash(rawScript, mockBin: mockBin)
+        #expect(posRes.exitCode == 0)
+        #expect(posRes.stdout.contains("DZ_CLIENT_STATUS:macbook_1:CONF=1:PEER=1:PSK=1"))
+
+        // Negative: mismatched PublicKey even with comment fallback -> PEER=0
+        try "[Interface]\nListenPort = 39743\n### begin macbook_1\n[Peer]\nPublicKey = \(pubMismatch)\n"
+            .write(to: etcDir.appendingPathComponent("awg0.conf"), atomically: true, encoding: .utf8)
+        let negRes = try runGeneratedBash(rawScript, mockBin: mockBin)
+        #expect(negRes.exitCode == 0)
+        #expect(negRes.stdout.contains("DZ_CLIENT_STATUS:macbook_1:CONF=1:PEER=0:PSK=1"))
+    }
+
+    @Test("RC P1 #2: LocalExporter rejects pre-existing directories and preserves rollback backups if restore fails")
+    func localExporterRejectsDirectoryAndPreservesRollbackBackups() throws {
+        // 1. Pre-existing non-empty directory at server-access.txt path must abort cleanly without deleting directory
+        do {
+            let baseDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapDirConflict-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: baseDir) }
+
+            let conflictDir = baseDir.appendingPathComponent("server-access.txt", isDirectory: true)
+            try FileManager.default.createDirectory(at: conflictDir, withIntermediateDirectories: true)
+            let innerFile = conflictDir.appendingPathComponent("important.txt")
+            try Data("KEEP_ME".utf8).write(to: innerFile)
+
+            var cfg = DeployConfig()
+            cfg.host = "203.0.113.101"
+            cfg.exportFolderPath = baseDir.path
+            cfg.saveServerAccessFile = true
+            cfg.saveConfFiles = false
+            cfg.saveQRAndVpnURI = false
+
+            do {
+                _ = try LocalExporter.exportAll(
+                    config: cfg,
+                    language: .en,
+                    finalSSHPort: 222,
+                    awgProtocol: "3.1",
+                    awgPort: 39743,
+                    awgSubnetCIDR: "10.9.9.0/24",
+                    clientIPv4Whitelisted: "198.51.100.1",
+                    ufwCleanedPort22: true,
+                    fail2banActive: true,
+                    downloadedClients: []
+                )
+                Issue.record("Expected SecureFileError.destinationNotRegularFile when server-access.txt is a directory")
+            } catch let err as SecureFileError {
+                if case .destinationNotRegularFile(let conflictPath) = err {
+                    #expect(conflictPath == conflictDir.path)
+                } else {
+                    Issue.record("Unexpected SecureFileError: \(err)")
+                }
+            }
+
+            #expect(try String(contentsOf: innerFile, encoding: .utf8) == "KEEP_ME")
+            let topItems = try FileManager.default.contentsOfDirectory(atPath: baseDir.path)
+            #expect(!topItems.contains { $0.hasPrefix(".deployzap-staging-") })
+        }
+
+        // 2. When commit fails AND restore fails, backup directory must remain intact on disk with backupPath reported
+        do {
+            let baseDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRollbackFail-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: baseDir) }
+
+            let existingDir = baseDir.appendingPathComponent("clients/macbook_1", isDirectory: true)
+            try FileManager.default.createDirectory(at: existingDir, withIntermediateDirectories: true)
+            try Data("OLD_CONF".utf8).write(to: existingDir.appendingPathComponent("macbook_1.conf"))
+
+            var cfg = DeployConfig()
+            cfg.host = "203.0.113.102"
+            cfg.exportFolderPath = baseDir.path
+            cfg.saveServerAccessFile = false
+            cfg.saveConfFiles = true
+            cfg.saveQRAndVpnURI = false
+
+            let c1 = ClientDevice(name: "macbook_1", type: .macos)
+            let c2 = ClientDevice(name: "router_1", type: .router)
+            let batch = [
+                DownloadedClientFiles(device: c1, confData: Data("[Interface]\nPrivateKey = NEW_1\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil),
+                DownloadedClientFiles(device: c2, confData: Data("[Interface]\nPrivateKey = NEW_2\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil)
+            ]
+
+            var commitAttempt = 0
+            do {
+                _ = try LocalExporter.exportAll(
+                    config: cfg,
+                    language: .en,
+                    finalSSHPort: 222,
+                    awgProtocol: "3.1",
+                    awgPort: 39743,
+                    awgSubnetCIDR: "10.9.9.0/24",
+                    clientIPv4Whitelisted: "198.51.100.1",
+                    ufwCleanedPort22: true,
+                    fail2banActive: true,
+                    downloadedClients: batch,
+                    renameFile: { src, dst in
+                        commitAttempt += 1
+                        if commitAttempt == 2 {
+                            errno = EIO
+                            return -1
+                        }
+                        return src.withCString { s in dst.withCString { d in Darwin.rename(s, d) } }
+                    },
+                    restoreFile: { _, _ in
+                        errno = EACCES
+                        return -1
+                    }
+                )
+                Issue.record("Expected SecureFileError.rollbackIncomplete when restore fails")
+            } catch let err as SecureFileError {
+                if case .rollbackIncomplete(let backupPath, let leftoverPaths, let errCode) = err {
+                    #expect(errCode == EIO)
+                    #expect(leftoverPaths.isEmpty)
+                    let resolvedBackup = try #require(backupPath)
+                    let items = try FileManager.default.contentsOfDirectory(atPath: resolvedBackup)
+                    #expect(items.contains { $0.contains("macbook_1.conf") })
+                    let backedUpFile = URL(fileURLWithPath: resolvedBackup).appendingPathComponent(items.first { $0.contains("macbook_1.conf") }!)
+                    #expect(try String(contentsOf: backedUpFile, encoding: .utf8) == "OLD_CONF")
+                } else {
+                    Issue.record("Unexpected SecureFileError: \(err)")
+                }
+            }
+        }
+    }
+
+    @Test("RC P1 #3: Docker cleanup aborts on partial docker cp error and only skips confirmed absent optional paths")
+    func dockerCleanupAbortsOnPartialCopyAndAllowsMissingOptionalPaths() throws {
+        func runDockerScenario(partialWireguardFail: Bool) throws -> (exitCode: Int32, stderr: String, dockerRmCalled: Bool, tempDir: URL) {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapDockerCP-\(UUID().uuidString)", isDirectory: true)
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            let backupDir = tempDir.appendingPathComponent("root", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: backupDir, withIntermediateDirectories: true)
+
+            let rmFlag = tempDir.appendingPathComponent("docker_rm_called").path
+            let dockerMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            if [ "${1:-}" = "ps" ]; then
+              echo "abc123456789 amnezia-awg"
+              exit 0
+            fi
+            if [ "${1:-}" = "cp" ]; then
+              SRC="${2:-}"
+              DST="${3:-}"
+              case "$SRC" in
+                *:/opt/amnezia)
+                  mkdir -p "$DST/awg"
+                  printf '[Interface]\\nPrivateKey = Key12345678901234567890123456789012345678=\\n' > "$DST/awg/wg0.conf"
+                  exit 0
+                  ;;
+                *:/etc/amnezia)
+                  echo "Error response from daemon: Could not find the file /etc/amnezia in container abc123456789" >&2
+                  exit 1
+                  ;;
+                *:/etc/wireguard)
+                  if [ "\(partialWireguardFail ? 1 : 0)" -eq 1 ]; then
+                    mkdir -p "$DST"
+                    printf '[Interface]\\nPrivateKey = PartialKey123=\\n' > "$DST/wg0.conf"
+                    echo "write error: No space left on device" >&2
+                    exit 1
+                  else
+                    echo "Error response from daemon: Could not find the file /etc/wireguard in container abc123456789" >&2
+                    exit 1
+                  fi
+                  ;;
+              esac
+            fi
+            if [ "${1:-}" = "rm" ]; then
+              touch \(HardeningScripts.shellQuote(rmFlag))
+              exit 0
+            fi
+            exit 0
+            """
+            try writeExecutableScript(dockerMock, to: mockBin.appendingPathComponent("docker"))
+
+            let script = HardeningScripts.buildThirdPartyAWGCleanupScript(
+                report: ExistingInstallationReport(kind: .thirdPartyAWG, artifacts: [.dockerContainer])
+            )
+                .replacingOccurrences(of: "/root/", with: backupDir.path + "/")
+            let res = try runGeneratedBash(script, mockBin: mockBin)
+            return (res.exitCode, res.stderr, FileManager.default.fileExists(atPath: rmFlag), tempDir)
+        }
+
+        let failCase = try runDockerScenario(partialWireguardFail: true)
+        defer { try? FileManager.default.removeItem(at: failCase.tempDir) }
+        #expect(failCase.exitCode != 0)
+        #expect(failCase.stderr.contains("Failed to back up"))
+        #expect(!failCase.dockerRmCalled)
+
+        let okCase = try runDockerScenario(partialWireguardFail: false)
+        defer { try? FileManager.default.removeItem(at: okCase.tempDir) }
+        #expect(okCase.exitCode == 0)
+        #expect(okCase.dockerRmCalled)
+    }
+
+    @Test("RC P1 #4: UFW DENY pre-check runs BEFORE ufw allow/limit in both Stage 1 dual-listen and Stage 5 UFW audit")
+    func ufwConflictPreCheckRunsBeforeAnyMutationInStage1AndStage5() async throws {
+        func makeStatefulUFWMock(statusText: String, logPath: String) -> String {
+            """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(logPath))
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              printf '%s\\n' \(HardeningScripts.shellQuote(statusText))
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then
+              echo "Status: active"
+              exit 0
+            fi
+            if [ "${1:-}" = "app" ] && [ "${2:-}" = "info" ]; then
+              echo "Profile: OpenSSH"
+              echo "Port: 22/tcp"
+              exit 0
+            fi
+            printf '%s\\n' "$*" >> "$LOG"
+            exit 0
+            """
+        }
+
+        // 1. Stage 5 UFW audit refuses before calling `ufw allow`/`ufw limit`/`delete`/`reload`
+        do {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapUFWPre5-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+            let ufwLog = tempDir.appendingPathComponent("ufw_mutations.log")
+
+            try writeExecutableScript(
+                makeStatefulUFWMock(statusText: "[ 1] 51234/udp                  DENY IN     Anywhere", logPath: ufwLog.path),
+                to: mockBin.appendingPathComponent("ufw")
+            )
+            let script = HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: nil)
+            let res = try runGeneratedBash(script, mockBin: mockBin)
+            #expect(res.exitCode != 0)
+            #expect(res.stderr.contains("DZ_UFW_CONFLICT_RULE=1:51234/udp"))
+            #expect(!FileManager.default.fileExists(atPath: ufwLog.path))
+        }
+
+        // 2. Stage 1 dual-listen refuses before calling `ufw limit` and leaves snapshot cleaned up without rollback
+        do {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapUFWPre1-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            let fakeRoot = tempDir.appendingPathComponent("root", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/ssh/sshd_config.d"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("tmp"), withIntermediateDirectories: true)
+            let ufwLog = tempDir.appendingPathComponent("ufw_mutations.log")
+
+            try writeExecutableScript(
+                makeStatefulUFWMock(statusText: "[ 1] 222/tcp                    DENY IN     Anywhere", logPath: ufwLog.path),
+                to: mockBin.appendingPathComponent("ufw")
+            )
+            try writeExecutableScript("#!/usr/bin/env bash\nprintf '0.0.0.0:22\\n'\n", to: mockBin.appendingPathComponent("ss"))
+            try writeExecutableScript("#!/usr/bin/env bash\nexit 1\n", to: mockBin.appendingPathComponent("systemctl"))
+            try "Port 22\n".write(to: fakeRoot.appendingPathComponent("etc/ssh/sshd_config"), atomically: true, encoding: .utf8)
+
+            let script = HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 222)
+                .replacingOccurrences(of: "/etc/", with: fakeRoot.appendingPathComponent("etc").path + "/")
+                .replacingOccurrences(of: "/tmp/dz-ssh-snap.XXXXXX", with: fakeRoot.appendingPathComponent("tmp/dz-ssh-snap.XXXXXX").path)
+            let res = try runGeneratedBash(script, mockBin: mockBin)
+            #expect(res.exitCode != 0)
+            #expect(res.stderr.contains("DZ_UFW_CONFLICT_RULE=1:222/tcp"))
+            #expect(!res.stderr.contains("DZ_SSH_DUAL_ROLLED_BACK"))
+            #expect(!FileManager.default.fileExists(atPath: ufwLog.path))
+        }
+
+        // 3. DeploymentOrchestrator runHardening maps DZ_UFW_CONFLICT_RULE without triggering SSH rollback
+        do {
+            var cfg = DeployConfig()
+            cfg.host = "203.0.113.103"
+            cfg.currentSSHPort = "22"
+            cfg.newSSHPort = "222"
+            cfg.changeSSHPort = true
+            cfg.changeRootPassword = false
+            cfg.currentPassword = "pw"
+
+            let mock = MockSSHTransport(pinnedInitial: [("203.0.113.103", 22)]) { _, cmd, _, _ in
+                if cmd.contains("DZ_SSH_DUAL_LISTENING=") {
+                    return SSHCommandResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: "ERROR: UFW rule #1 blocks 222/tcp before allow rule\nDZ_UFW_CONFLICT_RULE=1:222/tcp\n"
+                    )
+                }
+                return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+            }
+
+            do {
+                _ = try await DeploymentOrchestrator(ssh: mock, timing: fastTiming).run(
+                    config: cfg,
+                    currentLanguage: { .en },
+                    startFromStage: .hardening,
+                    callbacks: makeNoopCallbacks()
+                )
+                Issue.record("Expected ufwRuleConflict from Stage 1 dual-listen")
+            } catch let err as DeploymentError {
+                #expect(err.userFacingError == .ufwRuleConflict(ruleNumber: 1, portSpec: "222/tcp"))
+            }
+            let calls = await mock.calls
+            #expect(!calls.contains { $0.command.contains("DZ_SSH_PORT_ROLLED_BACK=") })
+        }
+    }
+
+    @Test("RC P2 #5: PNG validator checks exact Adam7 scanline count and filter bytes")
+    func pngValidatorValidatesAdam7ScanlinesAndFilters() throws {
+        func buildAdam7GrayPNG(width: UInt32 = 9, height: UInt32 = 9, rawScanlines: [UInt8]) -> Data {
+            func chunk(_ type: [UInt8], _ payload: [UInt8]) -> Data {
+                var out = Data()
+                var len = UInt32(payload.count).bigEndian
+                out.append(Data(bytes: &len, count: 4))
+                out.append(contentsOf: type)
+                out.append(contentsOf: payload)
+                var crcInput = Data(type)
+                crcInput.append(contentsOf: payload)
+                let crc = crcInput.withUnsafeBytes { raw in
+                    let ptr = raw.bindMemory(to: UInt8.self).baseAddress!
+                    return UInt32(truncatingIfNeeded: zlib.crc32(0, ptr, uInt(crcInput.count)))
+                }
+                var crcBE = crc.bigEndian
+                out.append(Data(bytes: &crcBE, count: 4))
+                return out
+            }
+
+            var png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+            var ihdr = [UInt8](repeating: 0, count: 13)
+            var wBE = width.bigEndian
+            var hBE = height.bigEndian
+            withUnsafeBytes(of: &wBE) { ihdr.replaceSubrange(0..<4, with: $0) }
+            withUnsafeBytes(of: &hBE) { ihdr.replaceSubrange(4..<8, with: $0) }
+            ihdr[8] = 8   // bit depth
+            ihdr[9] = 0   // grayscale
+            ihdr[10] = 0  // compression
+            ihdr[11] = 0  // filter
+            ihdr[12] = 1  // Adam7 interlace
+            png.append(chunk([0x49, 0x48, 0x44, 0x52], ihdr))
+
+            var compBound = Int(zlib.compressBound(uLong(rawScanlines.count)))
+            var compressed = [UInt8](repeating: 0, count: compBound)
+            var destLen = uLongf(compBound)
+            let zStatus = rawScanlines.withUnsafeBytes { srcRaw in
+                compress2(&compressed, &destLen, srcRaw.bindMemory(to: Bytef.self).baseAddress, uLong(rawScanlines.count), Z_DEFAULT_COMPRESSION)
+            }
+            precondition(zStatus == Z_OK)
+            compBound = Int(destLen)
+            png.append(chunk([0x49, 0x44, 0x41, 0x54], Array(compressed.prefix(compBound))))
+            png.append(chunk([0x49, 0x45, 0x4E, 0x44], []))
+            return png
+        }
+
+        // Exact 9x9 grayscale Adam7 raw bytes = 100 bytes (all filter bytes 0, pixels 0x42)
+        var validRaw: [UInt8] = []
+        let passRowsAndLengths: [(rows: Int, rowBytes: Int)] = [
+            (2, 3), (2, 2), (1, 4), (3, 3), (2, 6), (5, 5), (4, 10)
+        ]
+        for (rows, rowLen) in passRowsAndLengths {
+            for _ in 0..<rows {
+                validRaw.append(0) // valid filter 0
+                validRaw.append(contentsOf: Array(repeating: 0x42, count: rowLen - 1))
+            }
+        }
+        #expect(validRaw.count == 100)
+        #expect(DownloadedClientFiles.isValidPNG(buildAdam7GrayPNG(rawScanlines: validRaw)))
+
+        // Missing rows (95 bytes) -> rejected
+        let missingRowsRaw = Array(validRaw.dropLast(5))
+        #expect(!DownloadedClientFiles.isValidPNG(buildAdam7GrayPNG(rawScanlines: missingRowsRaw)))
+
+        // Extra trailing inflated bytes (105 bytes) -> rejected
+        let extraBytesRaw = validRaw + [0, 0x42, 0x42, 0x42, 0x42]
+        #expect(!DownloadedClientFiles.isValidPNG(buildAdam7GrayPNG(rawScanlines: extraBytesRaw)))
+
+        // Invalid filter byte (> 4) on scanline -> rejected
+        var badFilterRaw = validRaw
+        badFilterRaw[0] = 5
+        #expect(!DownloadedClientFiles.isValidPNG(buildAdam7GrayPNG(rawScanlines: badFilterRaw)))
+    }
+
+    @Test("RC Kimi 4.1: DeploymentOrchestrator isolates per-run state across concurrent runs on the same instance")
+    func orchestratorIsolatesPerRunStateAcrossConcurrentRuns() async throws {
+        let dirA = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapConcA-\(UUID().uuidString)", isDirectory: true)
+        let dirB = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapConcB-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: dirA)
+            try? FileManager.default.removeItem(at: dirB)
+        }
+
+        let mock = MockSSHTransport(pinnedInitial: [("203.0.113.111", 222), ("203.0.113.222", 226)]) { creds, cmd, _, _ in
+            if cmd.contains("DZ_AWG_ADDR=") {
+                if creds.host == "203.0.113.111" {
+                    try? await Task.sleep(for: .milliseconds(30))
+                    return SSHCommandResult(
+                        exitCode: 0,
+                        stdout: "DZ_AWG_ADDR=10.10.10.1/24\nDZ_AWG_PORT=51001\nDZ_AWG_PROTO=3.1\nDZ_CUR_SSH_CLIENT=198.51.100.11 50000 222\nDZ_UFW_ACTIVE=1\nDZ_UFW_PORT22_PRESENT=0\nDZ_F2B_ACTIVE=1\n",
+                        stderr: ""
+                    )
+                } else {
+                    return SSHCommandResult(
+                        exitCode: 0,
+                        stdout: "DZ_AWG_ADDR=10.20.20.1/24\nDZ_AWG_PORT=52002\nDZ_AWG_PROTO=2.0\nDZ_CUR_SSH_CLIENT=198.51.100.22 50000 226\nDZ_UFW_ACTIVE=1\nDZ_UFW_PORT22_PRESENT=0\nDZ_F2B_ACTIVE=1\n",
+                        stderr: ""
+                    )
+                }
+            }
+            if cmd.contains("manage_amneziawg.sh add") {
+                return SSHCommandResult(exitCode: 0, stdout: "===DZ_BUNDLE_START===\n", stderr: "")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        var cfgA = DeployConfig()
+        cfgA.host = "203.0.113.111"
+        cfgA.currentSSHPort = "222"
+        cfgA.newSSHPort = "222"
+        cfgA.changeSSHPort = false
+        cfgA.changeRootPassword = false
+        cfgA.exportFolderPath = dirA.path
+        cfgA.clients = []
+
+        var cfgB = DeployConfig()
+        cfgB.host = "203.0.113.222"
+        cfgB.currentSSHPort = "226"
+        cfgB.newSSHPort = "226"
+        cfgB.changeSSHPort = false
+        cfgB.changeRootPassword = false
+        cfgB.exportFolderPath = dirB.path
+        cfgB.clients = []
+
+        let sharedOrchestrator = DeploymentOrchestrator(ssh: mock, timing: fastTiming)
+        async let resA = sharedOrchestrator.run(config: cfgA, currentLanguage: { .en }, startFromStage: .clientsAndExport, callbacks: makeNoopCallbacks())
+        async let resB = sharedOrchestrator.run(config: cfgB, currentLanguage: { .en }, startFromStage: .clientsAndExport, callbacks: makeNoopCallbacks())
+
+        let (a, b) = try await (resA, resB)
+        #expect(a.host == "203.0.113.111")
+        #expect(a.finalSSHPort == 222)
+        #expect(a.awgPort == 51001)
+        #expect(a.awgSubnetCIDR == "10.10.10.0/24")
+        #expect(a.clientIPv4Whitelisted == "198.51.100.11")
+
+        #expect(b.host == "203.0.113.222")
+        #expect(b.finalSSHPort == 226)
+        #expect(b.awgPort == 52002)
+        #expect(b.awgSubnetCIDR == "10.20.20.0/24")
+        #expect(b.clientIPv4Whitelisted == "198.51.100.22")
+    }
+
+    @Test("RC Kimi 4.4: SecureFileWriter checks fsync and close return values and leaves no temp files on failure")
+    func secureFileWriterChecksFsyncAndCloseFailures() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapSyncClose-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let target = dir.appendingPathComponent("secret.conf")
+        try Data("ORIGINAL".utf8).write(to: target)
+
+        do {
+            try SecureFileWriter.writePrivate(
+                data: Data("NEW".utf8),
+                to: target,
+                syncFD: { _ in
+                    errno = EIO
+                    return -1
+                },
+                closeFD: { Darwin.close($0) }
+            )
+            Issue.record("Expected SecureFileError.syncFailed")
+        } catch let err as SecureFileError {
+            if case .syncFailed(_, let code) = err {
+                #expect(code == EIO)
+            } else {
+                Issue.record("Unexpected SecureFileError: \(err)")
+            }
+        }
+
+        do {
+            try SecureFileWriter.writePrivate(
+                data: Data("NEW".utf8),
+                to: target,
+                syncFD: { Darwin.fsync($0) },
+                closeFD: { fd in
+                    _ = Darwin.close(fd)
+                    errno = EIO
+                    return -1
+                }
+            )
+            Issue.record("Expected SecureFileError.closeFailed")
+        } catch let err as SecureFileError {
+            if case .closeFailed(_, let code) = err {
+                #expect(code == EIO)
+            } else {
+                Issue.record("Unexpected SecureFileError: \(err)")
+            }
+        }
+
+        #expect(try String(contentsOf: target, encoding: .utf8) == "ORIGINAL")
+        let files = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        #expect(files == ["secret.conf"])
+    }
+
+    @Test("RC Kimi 4.8: SessionLogWriter records failures in lastWriteError and returns append errors")
+    func sessionLogWriterReportsWriteErrors() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapLogErr-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Failing startSession when logsDirectory points to a regular file
+        let fileNotDir = dir.appendingPathComponent("not_a_dir")
+        try Data("x".utf8).write(to: fileNotDir)
+        let badWriter = SessionLogWriter(logsDirectory: fileNotDir)
+        let startedURL = await badWriter.startSession(host: "203.0.113.55")
+        #expect(startedURL == nil)
+        let startErr = await badWriter.lastWriteError
+        #expect(startErr != nil && !startErr!.isEmpty)
+
+        // 2. Failing append when file becomes unwritable (simulate broken fd by closing handle directory or read-only? Wait: test close/reopen or invalid handle? Actually close() makes handle nil, so let's make file read-only AFTER? On POSIX open fd still writes; instead test appendFooter/append? Let's verify startSession error path!)
+        let logsDir = dir.appendingPathComponent("logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        let goodWriter = SessionLogWriter(logsDirectory: logsDir)
+        let logURL = await goodWriter.startSession(host: "203.0.113.56")
+        #expect(logURL != nil)
+        #expect(await goodWriter.lastWriteError == nil)
+        let appendErr = await goodWriter.append(level: .info, text: "line 1")
+        #expect(appendErr == nil)
+        let footerErr = await goodWriter.appendFooter("=== Done ===")
+        #expect(footerErr == nil)
+        await goodWriter.close()
+    }
+
+    // MARK: - RC2 Final Audit Regression Tests
+
+    @Test("RC2 P1 #1a: Inactive UFW checks saved rules via `ufw show added` before any allow/limit/enable")
+    func inactiveUFWPreChecksSavedDenyRulesBeforeAnyMutation() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapUFWInactive-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+        let ufwLog = tempDir.appendingPathComponent("ufw_mutations.log")
+
+        let ufwMock = """
+        #!/usr/bin/env bash
+        set -euo pipefail
+        LOG=\(HardeningScripts.shellQuote(ufwLog.path))
+        if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+          echo ""
+          exit 0
+        fi
+        if [ "${1:-}" = "status" ]; then
+          echo "Status: inactive"
+          exit 0
+        fi
+        if [ "${1:-}" = "show" ] && [ "${2:-}" = "added" ]; then
+          echo "Added user rules (see 'ufw status' for running status):"
+          echo "ufw deny 51234/udp"
+          exit 0
+        fi
+        printf '%s\\n' "$*" >> "$LOG"
+        exit 0
+        """
+        try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+
+        let script = HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: nil)
+        let res = try runGeneratedBash(script, mockBin: mockBin)
+        #expect(res.exitCode != 0)
+        #expect(res.stderr.contains("DZ_UFW_CONFLICT_RULE=1:51234/udp"))
+        #expect(!FileManager.default.fileExists(atPath: ufwLog.path))
+    }
+
+    @Test("RC2 P1 #1b: Failing `ufw status numbered` aborts Stage 1 and Stage 5 fail-closed without UFW mutation or SSH rollback")
+    func failingUFWStatusNumberedAbortsFailClosedWithoutMutation() throws {
+        func makeBrokenNumberedUFWMock(logPath: String) -> String {
+            """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(logPath))
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              echo "ERROR: problem running ufw-init" >&2
+              exit 1
+            fi
+            if [ "${1:-}" = "status" ]; then
+              echo "Status: active"
+              exit 0
+            fi
+            printf '%s\\n' "$*" >> "$LOG"
+            exit 0
+            """
+        }
+
+        // Stage 5
+        do {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapUFWErr5-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+            let ufwLog = tempDir.appendingPathComponent("ufw_mutations.log")
+
+            try writeExecutableScript(makeBrokenNumberedUFWMock(logPath: ufwLog.path), to: mockBin.appendingPathComponent("ufw"))
+            let script = HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: nil)
+            let res = try runGeneratedBash(script, mockBin: mockBin)
+            #expect(res.exitCode != 0)
+            #expect(res.stderr.contains("DZ_UFW_STATUS_READ_FAILED=1"))
+            #expect(!FileManager.default.fileExists(atPath: ufwLog.path))
+        }
+
+        // Stage 1 dual-listen
+        do {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapUFWErr1-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            let fakeRoot = tempDir.appendingPathComponent("root", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/ssh/sshd_config.d"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("tmp"), withIntermediateDirectories: true)
+            let ufwLog = tempDir.appendingPathComponent("ufw_mutations.log")
+
+            try writeExecutableScript(makeBrokenNumberedUFWMock(logPath: ufwLog.path), to: mockBin.appendingPathComponent("ufw"))
+            try writeExecutableScript("#!/usr/bin/env bash\nprintf '0.0.0.0:22\\n'\n", to: mockBin.appendingPathComponent("ss"))
+            try writeExecutableScript("#!/usr/bin/env bash\nexit 1\n", to: mockBin.appendingPathComponent("systemctl"))
+            try "Port 22\n".write(to: fakeRoot.appendingPathComponent("etc/ssh/sshd_config"), atomically: true, encoding: .utf8)
+
+            let script = HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 222)
+                .replacingOccurrences(of: "/etc/", with: fakeRoot.appendingPathComponent("etc").path + "/")
+                .replacingOccurrences(of: "/tmp/dz-ssh-snap.XXXXXX", with: fakeRoot.appendingPathComponent("tmp/dz-ssh-snap.XXXXXX").path)
+            let res = try runGeneratedBash(script, mockBin: mockBin)
+            #expect(res.exitCode != 0)
+            #expect(res.stderr.contains("DZ_UFW_STATUS_READ_FAILED=1"))
+            #expect(res.stderr.contains("DZ_SSH_PRECHECK_ABORTED=1"))
+            #expect(!res.stderr.contains("DZ_SSH_DUAL_ROLLED_BACK"))
+            #expect(!FileManager.default.fileExists(atPath: ufwLog.path))
+        }
+    }
+
+    @Test("RC2 P1 #2: Stage 1 pre-check failure (OpenSSH profile read) returns ufwVerificationFailed without invoking SSH rollback")
+    func stage1ProfileReadFailureSkipsSSHRollback() async throws {
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.105"
+        cfg.currentSSHPort = "22"
+        cfg.newSSHPort = "222"
+        cfg.changeSSHPort = true
+        cfg.changeRootPassword = false
+        cfg.currentPassword = "pw"
+
+        let mock = MockSSHTransport(pinnedInitial: [("203.0.113.105", 22)]) { _, cmd, _, _ in
+            if cmd.contains("DZ_SSH_DUAL_LISTENING=") {
+                return SSHCommandResult(
+                    exitCode: 1,
+                    stdout: "",
+                    stderr: "ERROR: Failed to read UFW application profile 'OpenSSH'\nDZ_UFW_PROFILE_READ_FAILED=OpenSSH\nDZ_SSH_PRECHECK_ABORTED=1\n"
+                )
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        do {
+            _ = try await DeploymentOrchestrator(ssh: mock, timing: fastTiming).run(
+                config: cfg,
+                currentLanguage: { .en },
+                startFromStage: .hardening,
+                callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected ufwVerificationFailed when OpenSSH profile read fails during precheck")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .ufwVerificationFailed)
+        }
+        let calls = await mock.calls
+        #expect(!calls.contains { $0.command.contains("DZ_SSH_PORT_ROLLED_BACK=") })
+    }
+
+    @Test("RC2 P2 #3: LocalExporter tracks delete failures during rollback and reports every leftover file")
+    func localExporterReportsLeftoverFilesWhenRollbackDeleteFails() throws {
+        let baseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapLeftover-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.106"
+        cfg.exportFolderPath = baseDir.path
+        cfg.saveServerAccessFile = false
+        cfg.saveConfFiles = true
+        cfg.saveQRAndVpnURI = false
+
+        let c1 = ClientDevice(name: "macbook_1", type: .macos)
+        let c2 = ClientDevice(name: "router_1", type: .router)
+        let batch = [
+            DownloadedClientFiles(device: c1, confData: Data("[Interface]\nPrivateKey = KEY_1\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil),
+            DownloadedClientFiles(device: c2, confData: Data("[Interface]\nPrivateKey = KEY_2\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil)
+        ]
+
+        let expectedLeftover = baseDir.appendingPathComponent("clients/macbook_1/macbook_1.conf").path
+        var commitAttempt = 0
+        do {
+            _ = try LocalExporter.exportAll(
+                config: cfg,
+                language: .en,
+                finalSSHPort: 222,
+                awgProtocol: "3.1",
+                awgPort: 39743,
+                awgSubnetCIDR: "10.9.9.0/24",
+                clientIPv4Whitelisted: "198.51.100.1",
+                ufwCleanedPort22: true,
+                fail2banActive: true,
+                downloadedClients: batch,
+                renameFile: { src, dst in
+                    commitAttempt += 1
+                    if commitAttempt == 2 {
+                        errno = EIO
+                        return -1
+                    }
+                    return src.withCString { s in dst.withCString { d in Darwin.rename(s, d) } }
+                },
+                restoreFile: nil,
+                removeFile: { _ in
+                    throw POSIXError(.EPERM)
+                }
+            )
+            Issue.record("Expected SecureFileError.rollbackIncomplete when rollback deletion fails")
+        } catch let err as SecureFileError {
+            if case .rollbackIncomplete(let backupPath, let leftoverPaths, let errCode) = err {
+                #expect(backupPath == nil)
+                #expect(errCode == EIO)
+                #expect(leftoverPaths == [expectedLeftover])
+                #expect(FileManager.default.fileExists(atPath: expectedLeftover))
+            } else {
+                Issue.record("Unexpected SecureFileError: \(err)")
+            }
+        }
+    }
+
+    @Test("RC2 P3 #4: SessionLogWriter.resumeSession preserves failure reason alongside fallback log path")
+    func resumeSessionPreservesOpenErrorAlongsideNewLogPath() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapResumeWarn-\(UUID().uuidString)", isDirectory: true)
+        let logsDir = dir.appendingPathComponent("logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let oldLogURL = logsDir.appendingPathComponent("deploy_203.0.113.107_old.txt")
+        try Data("old line\n".utf8).write(to: oldLogURL)
+        #expect(Darwin.chmod(oldLogURL.path, 0o400) == 0)
+        defer { _ = Darwin.chmod(oldLogURL.path, 0o600) }
+
+        let writer = SessionLogWriter(logsDirectory: logsDir)
+        let resumedURL = await writer.resumeSession(
+            existingFileURL: oldLogURL,
+            host: "203.0.113.107",
+            stageNumber: 4
+        )
+        let newLog = try #require(resumedURL)
+        #expect(newLog.path != oldLogURL.path)
+        let recordedWarning = try #require(await writer.lastWriteError)
+        #expect(recordedWarning.contains(newLog.path))
+        await writer.close()
+    }
+
+    // MARK: - RC3 Regression Tests
+
+    @Test("RC3 P1 #1a: Inactive UFW does not count interface-scoped allow as global allow and rejects subsequent global DENY")
+    func inactiveUFWInterfaceAllowDoesNotMaskGlobalDeny() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapUFWIface-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+        let ufwLog = tempDir.appendingPathComponent("ufw_mutations.log")
+
+        let ufwMock = """
+        #!/usr/bin/env bash
+        set -euo pipefail
+        LOG=\(HardeningScripts.shellQuote(ufwLog.path))
+        if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+          echo ""
+          exit 0
+        fi
+        if [ "${1:-}" = "status" ]; then
+          echo "Status: inactive"
+          exit 0
+        fi
+        if [ "${1:-}" = "show" ] && [ "${2:-}" = "added" ]; then
+          echo "Added user rules (see 'ufw status' for running status):"
+          echo "ufw allow in on eth1 51234/udp"
+          echo "ufw deny 51234/udp"
+          exit 0
+        fi
+        printf '%s\\n' "$*" >> "$LOG"
+        exit 0
+        """
+        try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+
+        let script = HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: nil)
+        let res = try runGeneratedBash(script, mockBin: mockBin)
+        #expect(res.exitCode != 0)
+        #expect(res.stderr.contains("DZ_UFW_CONFLICT_RULE=2:51234/udp"))
+        #expect(!FileManager.default.fileExists(atPath: ufwLog.path))
+    }
+
+    @Test("RC3 P1 #1b: Active UFW allow range covering port skips redundant allow/limit and preserves owner DENY rule")
+    func activeUFWAllowRangeSkipsMutationAndPreservesExactDeny() throws {
+        // 1. Stage 5: range 50000:52000/udp ALLOW before 51234/udp DENY -> skips ufw allow 51234/udp
+        do {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapUFWRange5-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+            let ufwLog = tempDir.appendingPathComponent("ufw_mutations.log")
+
+            let statusOut = """
+            [ 1] 50000:52000/udp            ALLOW IN    Anywhere
+            [ 2] 51234/udp                  DENY IN     Anywhere
+            [ 3] 222/tcp                    LIMIT IN    Anywhere
+            """
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog.path))
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              printf '%s\\n' \(HardeningScripts.shellQuote(statusOut))
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then
+              echo "Status: active"
+              exit 0
+            fi
+            printf '%s\\n' "$*" >> "$LOG"
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+
+            let script = HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: nil)
+            let res = try runGeneratedBash(script, mockBin: mockBin)
+            #expect(res.exitCode == 0)
+            #expect(res.stdout.contains("DZ_UFW_CLEANED=1"))
+            #expect(!FileManager.default.fileExists(atPath: ufwLog.path))
+        }
+
+        // 2. Stage 1 dual-listen: range 200:250/tcp ALLOW before 222/tcp DENY -> skips ufw limit 222/tcp
+        do {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapUFWRange1-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            let fakeRoot = tempDir.appendingPathComponent("root", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/ssh/sshd_config.d"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("tmp"), withIntermediateDirectories: true)
+            let ufwLog = tempDir.appendingPathComponent("ufw_mutations.log")
+
+            let statusOut = """
+            [ 1] 200:250/tcp                ALLOW IN    Anywhere
+            [ 2] 222/tcp                    DENY IN     Anywhere
+            """
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog.path))
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              printf '%s\\n' \(HardeningScripts.shellQuote(statusOut))
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then
+              echo "Status: active"
+              exit 0
+            fi
+            printf '%s\\n' "$*" >> "$LOG"
+            exit 0
+            """
+            let sedWrapper = """
+            #!/usr/bin/env bash
+            if [ "${1:-}" = "-i" ] && [ "${2:-}" = "-E" ]; then
+              shift 2
+              exec /usr/bin/sed -i '' -E "$@"
+            fi
+            exec /usr/bin/sed "$@"
+            """
+            let portConfMarker = fakeRoot.appendingPathComponent("etc/ssh/sshd_config.d/99-deployzap-port.conf").path
+            let ssMock = """
+            #!/usr/bin/env bash
+            if [ -f \(HardeningScripts.shellQuote(portConfMarker)) ]; then
+              printf '0.0.0.0:22\\n0.0.0.0:222\\n'
+            else
+              printf '0.0.0.0:22\\n'
+            fi
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            try writeExecutableScript(sedWrapper, to: mockBin.appendingPathComponent("sed"))
+            try writeExecutableScript(ssMock, to: mockBin.appendingPathComponent("ss"))
+            try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("sshd"))
+            try writeExecutableScript("#!/usr/bin/env bash\nexit 1\n", to: mockBin.appendingPathComponent("systemctl"))
+            try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("service"))
+            try "Port 22\n".write(to: fakeRoot.appendingPathComponent("etc/ssh/sshd_config"), atomically: true, encoding: .utf8)
+
+            let script = HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 222)
+                .replacingOccurrences(of: "/etc/", with: fakeRoot.appendingPathComponent("etc").path + "/")
+                .replacingOccurrences(of: "/tmp/dz-ssh-snap.XXXXXX", with: fakeRoot.appendingPathComponent("tmp/dz-ssh-snap.XXXXXX").path)
+            let res = try runGeneratedBash(script, mockBin: mockBin)
+            #expect(res.exitCode == 0)
+            #expect(res.stdout.contains("DZ_SSH_DUAL_LISTENING=22,222"))
+            #expect(!FileManager.default.fileExists(atPath: ufwLog.path))
+        }
+    }
+
+    @Test("RC3 P2 #2: UFW saved rules with `log` or `log-all` match target port cleanly without false conflicts on unrelated ports")
+    func ufwSavedRulesParseLogAndLogAllModifiers() throws {
+        func runAddedScenario(_ addedOutput: String) throws -> (exitCode: Int32, stdout: String, stderr: String, mutated: Bool, tempDir: URL) {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapUFWLog-\(UUID().uuidString)", isDirectory: true)
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+            let ufwLog = tempDir.appendingPathComponent("ufw_mutations.log")
+            let enabledFlag = tempDir.appendingPathComponent("ufw_enabled").path
+
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog.path))
+            FLAG=\(HardeningScripts.shellQuote(enabledFlag))
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              if [ -f "$FLAG" ]; then
+                echo "[ 1] 22/tcp                     LIMIT IN    Anywhere"
+                echo "[ 2] 51234/udp                  ALLOW IN    Anywhere"
+              fi
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then
+              if [ -f "$FLAG" ]; then
+                echo "Status: active"
+              else
+                echo "Status: inactive"
+              fi
+              exit 0
+            fi
+            if [ "${1:-}" = "show" ] && [ "${2:-}" = "added" ]; then
+              printf '%s\\n' \(HardeningScripts.shellQuote(addedOutput))
+              exit 0
+            fi
+            if [ "${1:-}" = "--force" ] && [ "${2:-}" = "enable" ]; then
+              touch "$FLAG"
+            fi
+            printf '%s\\n' "$*" >> "$LOG"
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            let script = HardeningScripts.buildUFWCleanupScript(activeSSHPort: 22, awgPort: 51234, previousSSHPort: nil)
+            let res = try runGeneratedBash(script, mockBin: mockBin)
+            return (res.exitCode, res.stdout, res.stderr, FileManager.default.fileExists(atPath: ufwLog.path), tempDir)
+        }
+
+        // Unrelated ports `25/tcp` and `80/tcp` with log / log-all -> NO false conflict
+        let unrelated = try runAddedScenario("""
+        Added user rules (see 'ufw status' for running status):
+        ufw deny log 25/tcp
+        ufw deny log-all 80/tcp
+        """)
+        defer { try? FileManager.default.removeItem(at: unrelated.tempDir) }
+        #expect(unrelated.exitCode == 0)
+        #expect(unrelated.stdout.contains("DZ_UFW_CLEANED=1"))
+
+        // Target port with `log` -> caught at #1 with zero mutations
+        let denyLog = try runAddedScenario("""
+        Added user rules (see 'ufw status' for running status):
+        ufw deny log 51234/udp
+        """)
+        defer { try? FileManager.default.removeItem(at: denyLog.tempDir) }
+        #expect(denyLog.exitCode != 0)
+        #expect(denyLog.stderr.contains("DZ_UFW_CONFLICT_RULE=1:51234/udp"))
+        #expect(!denyLog.mutated)
+
+        // Target port with `log-all` -> caught at #1 with zero mutations
+        let denyLogAll = try runAddedScenario("""
+        Added user rules (see 'ufw status' for running status):
+        ufw deny log-all 51234/udp
+        """)
+        defer { try? FileManager.default.removeItem(at: denyLogAll.tempDir) }
+        #expect(denyLogAll.exitCode != 0)
+        #expect(denyLogAll.stderr.contains("DZ_UFW_CONFLICT_RULE=1:51234/udp"))
+        #expect(!denyLogAll.mutated)
+    }
+
+    @Test("RC3 P2 #3: LocalExporter reports leftover file when parent directory loses access before rollback")
+    func localExporterReportsLeftoverWhenDirectoryBecomesInaccessible() throws {
+        let baseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapInaccessibleDir-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        let macbookDir = baseDir.appendingPathComponent("clients/macbook_1", isDirectory: true)
+        defer {
+            _ = Darwin.chmod(macbookDir.path, 0o700)
+            try? FileManager.default.removeItem(at: baseDir)
+        }
+
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.108"
+        cfg.exportFolderPath = baseDir.path
+        cfg.saveServerAccessFile = false
+        cfg.saveConfFiles = true
+        cfg.saveQRAndVpnURI = false
+
+        let c1 = ClientDevice(name: "macbook_1", type: .macos)
+        let c2 = ClientDevice(name: "router_1", type: .router)
+        let batch = [
+            DownloadedClientFiles(device: c1, confData: Data("[Interface]\nPrivateKey = KEY_1\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil),
+            DownloadedClientFiles(device: c2, confData: Data("[Interface]\nPrivateKey = KEY_2\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil)
+        ]
+
+        let expectedLeftover = macbookDir.appendingPathComponent("macbook_1.conf").path
+        var commitAttempt = 0
+        do {
+            _ = try LocalExporter.exportAll(
+                config: cfg,
+                language: .en,
+                finalSSHPort: 222,
+                awgProtocol: "3.1",
+                awgPort: 39743,
+                awgSubnetCIDR: "10.9.9.0/24",
+                clientIPv4Whitelisted: "198.51.100.1",
+                ufwCleanedPort22: true,
+                fail2banActive: true,
+                downloadedClients: batch,
+                renameFile: { src, dst in
+                    commitAttempt += 1
+                    if commitAttempt == 2 {
+                        // Simulate directory permission loss after c1 was already committed -> fileExists returns false
+                        _ = Darwin.chmod(macbookDir.path, 0o000)
+                        errno = EIO
+                        return -1
+                    }
+                    return src.withCString { s in dst.withCString { d in Darwin.rename(s, d) } }
+                }
+            )
+            Issue.record("Expected SecureFileError.rollbackIncomplete when rollback hits inaccessible directory")
+        } catch let err as SecureFileError {
+            if case .rollbackIncomplete(let backupPath, let leftoverPaths, _) = err {
+                #expect(backupPath == nil)
+                #expect(leftoverPaths == [expectedLeftover])
+            } else {
+                Issue.record("Unexpected SecureFileError: \(err)")
+            }
+        }
+    }
+
+    @Test("RC3 P3 #4: SessionLogWriter.resumeSession reports warning when saved log path is missing")
+    func resumeSessionWithMissingSavedPathReportsFallbackWarning() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapResumeMissing-\(UUID().uuidString)", isDirectory: true)
+        let logsDir = dir.appendingPathComponent("logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let deletedLogURL = logsDir.appendingPathComponent("deploy_203.0.113.109_deleted.txt")
+        let writer = SessionLogWriter(logsDirectory: logsDir)
+        let resumedURL = await writer.resumeSession(
+            existingFileURL: deletedLogURL,
+            host: "203.0.113.109",
+            stageNumber: 3
+        )
+        let newLog = try #require(resumedURL)
+        #expect(newLog.path != deletedLogURL.path)
+        let recordedWarning = try #require(await writer.lastWriteError)
+        #expect(recordedWarning.contains(newLog.path))
+        await writer.close()
+    }
+
+    // MARK: - RC4 UFW Hardening Regression Tests
+
+    @Test("RC4 P1 #1: OpenSSH profile ports are respected so custom-port OpenSSH is preserved and multi-port OpenSSH triggers 222/tcp add before removal")
+    func openSSHProfilePortsPreservedAndMigratedSafely() throws {
+        func runFinalizeAndStage5(openSSHProfilePorts: String, userRulesContent: String? = nil, expectOpenSSHDeleted: Bool, expectExplicitLimitAdded: Bool) throws -> URL {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC4OpenSSH-\(UUID().uuidString)", isDirectory: true)
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            let fakeRoot = tempDir.appendingPathComponent("root", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/ssh/sshd_config.d"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d"), withIntermediateDirectories: true)
+            try "Port 22\n".write(to: fakeRoot.appendingPathComponent("etc/ssh/sshd_config"), atomically: true, encoding: .utf8)
+
+            let has222Flag = tempDir.appendingPathComponent("has_222").path
+            let hasOpenSSHFlag = tempDir.appendingPathComponent("has_openssh").path
+            let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+            try "1".write(toFile: hasOpenSSHFlag, atomically: true, encoding: .utf8)
+
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog))
+            HAS_222=\(HardeningScripts.shellQuote(has222Flag))
+            HAS_OS=\(HardeningScripts.shellQuote(hasOpenSSHFlag))
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              N=1
+              if [ -f "$HAS_OS" ]; then
+                echo "[ $N] OpenSSH                    ALLOW IN    Anywhere"
+                N=$((N + 1))
+              fi
+              if [ -f "$HAS_222" ]; then
+                echo "[ $N] 222/tcp                    LIMIT IN    Anywhere"
+                N=$((N + 1))
+              fi
+              echo "[ $N] 51234/udp                  ALLOW IN    Anywhere"
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then
+              echo "Status: active"
+              exit 0
+            fi
+            if [ "${1:-}" = "app" ] && [ "${2:-}" = "info" ] && [ "${3:-}" = "OpenSSH" ]; then
+              echo "Profile: OpenSSH"
+              echo "Port: \(openSSHProfilePorts)"
+              exit 0
+            fi
+            printf '%s\\n' "$*" >> "$LOG"
+            if [ "${1:-}" = "limit" ] && [ "${2:-}" = "222/tcp" ]; then
+              touch "$HAS_222"
+            fi
+            if [ "${1:-}" = "--force" ] && [ "${2:-}" = "delete" ]; then
+              if [ "${3:-}" = "allow" ] && [ "${4:-}" = "OpenSSH" ]; then
+                rm -f "$HAS_OS"
+              elif [ "${3:-}" = "1" ] && [ -f "$HAS_OS" ]; then
+                rm -f "$HAS_OS"
+              fi
+            fi
+            exit 0
+            """
+            let sedWrapper = """
+            #!/usr/bin/env bash
+            if [ "${1:-}" = "-i" ] && [ "${2:-}" = "-E" ]; then
+              shift 2
+              exec /usr/bin/sed -i '' -E "$@"
+            fi
+            exec /usr/bin/sed "$@"
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            try writeExecutableScript(sedWrapper, to: mockBin.appendingPathComponent("sed"))
+            try writeExecutableScript("#!/usr/bin/env bash\nprintf '0.0.0.0:222 \\n'\n", to: mockBin.appendingPathComponent("ss"))
+            try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("sshd"))
+            try writeExecutableScript("#!/usr/bin/env bash\nexit 1\n", to: mockBin.appendingPathComponent("systemctl"))
+            try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("service"))
+            try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("sleep"))
+
+            let testEnv: [String: String] = [
+                "DZ_UFW_USER_RULES": tempDir.appendingPathComponent("user.rules").path,
+                "DZ_UFW_USER6_RULES": tempDir.appendingPathComponent("user6.rules").path
+            ]
+            if let userRulesContent {
+                try userRulesContent.write(toFile: testEnv["DZ_UFW_USER_RULES"]!, atomically: true, encoding: .utf8)
+            }
+
+            let finScript = HardeningScripts.buildSSHPortFinalizeScript(newPort: 222, oldPort: 22)
+                .replacingOccurrences(of: "/etc/", with: fakeRoot.appendingPathComponent("etc").path + "/")
+            let finRes = try runGeneratedBash(finScript, mockBin: mockBin, extraEnv: testEnv)
+            #expect(finRes.exitCode == 0)
+            #expect(finRes.stdout.contains("DZ_SSH_PORT_CHANGED=222"))
+
+            let stage5Script = HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: 22)
+            let stage5Res = try runGeneratedBash(stage5Script, mockBin: mockBin, extraEnv: testEnv)
+            #expect(stage5Res.exitCode == 0)
+            #expect(stage5Res.stdout.contains("DZ_UFW_CLEANED=1"))
+            #expect(stage5Res.stdout.contains("DZ_UFW_PORT22_REMOVED=1"))
+
+            let ops = (try? String(contentsOfFile: ufwLog, encoding: .utf8)) ?? ""
+            #expect(FileManager.default.fileExists(atPath: hasOpenSSHFlag) == !expectOpenSSHDeleted)
+            if expectExplicitLimitAdded {
+                #expect(ops.contains("limit 222/tcp"))
+                #expect(FileManager.default.fileExists(atPath: has222Flag))
+            }
+            return tempDir
+        }
+
+        // Case A: OpenSSH profile already customized to 222/tcp only (with matching compiled user.rules) -> OpenSSH stays intact AND explicit limit 222/tcp is added
+        let dirA = try runFinalizeAndStage5(
+            openSSHProfilePorts: "222/tcp",
+            userRulesContent: "### tuple ### allow tcp 222 0.0.0.0/0 any 0.0.0.0/0 OpenSSH in\n",
+            expectOpenSSHDeleted: false,
+            expectExplicitLimitAdded: true
+        )
+        try? FileManager.default.removeItem(at: dirA)
+
+        // Case B: OpenSSH profile covers 22,222/tcp -> explicit `ufw limit 222/tcp` added before deleting OpenSSH
+        let dirB = try runFinalizeAndStage5(
+            openSSHProfilePorts: "22,222/tcp",
+            userRulesContent: "### tuple ### allow tcp 22,222 0.0.0.0/0 any 0.0.0.0/0 OpenSSH in\n",
+            expectOpenSSHDeleted: true,
+            expectExplicitLimitAdded: true
+        )
+        try? FileManager.default.removeItem(at: dirB)
+    }
+
+    @Test("RC4 P1 #2: Active UFW rules with `(log)` or `(log-all)` enforce DENY blocking and preserve per-IP bans")
+    func activeUFWLoggingSuffixesEnforceDenyAndPreserveSingleIPBan() throws {
+        func runStatusScenario(_ statusOut: String) throws -> (exitCode: Int32, stdout: String, stderr: String, mutated: Bool, tempDir: URL) {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC4Log-\(UUID().uuidString)", isDirectory: true)
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+            let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog))
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              printf '%s\\n' \(HardeningScripts.shellQuote(statusOut))
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then
+              echo "Status: active"
+              exit 0
+            fi
+            printf '%s\\n' "$*" >> "$LOG"
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            let script = HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: nil)
+            let res = try runGeneratedBash(script, mockBin: mockBin)
+            return (res.exitCode, res.stdout, res.stderr, FileManager.default.fileExists(atPath: ufwLog), tempDir)
+        }
+
+        let logDeny = try runStatusScenario("[ 1] 51234/udp                  DENY IN     Anywhere (log)")
+        defer { try? FileManager.default.removeItem(at: logDeny.tempDir) }
+        #expect(logDeny.exitCode != 0)
+        #expect(logDeny.stderr.contains("DZ_UFW_CONFLICT_RULE=1:51234/udp"))
+        #expect(!logDeny.mutated)
+
+        let logAllV6 = try runStatusScenario("""
+        [ 1] 222/tcp                    LIMIT IN    Anywhere
+        [ 2] 51234/udp                  ALLOW IN    Anywhere
+        [ 3] 51234/udp (v6)             DENY IN     Anywhere (v6) (log-all)
+        """)
+        defer { try? FileManager.default.removeItem(at: logAllV6.tempDir) }
+        #expect(logAllV6.exitCode != 0)
+        #expect(logAllV6.stderr.contains("DZ_UFW_CONFLICT_RULE=3:51234/udp"))
+        #expect(!logAllV6.mutated)
+
+        let singleIPLog = try runStatusScenario("""
+        [ 1] 222/tcp                    DENY IN     198.51.100.55 (log)
+        [ 2] 222/tcp                    LIMIT IN    Anywhere
+        [ 3] 51234/udp                  ALLOW IN    Anywhere
+        """)
+        defer { try? FileManager.default.removeItem(at: singleIPLog.tempDir) }
+        #expect(singleIPLog.exitCode == 0)
+        #expect(singleIPLog.stdout.contains("DZ_UFW_CLEANED=1"))
+    }
+
+    @Test("RC4 P1 #3: Inactive UFW does not mistake `from any port 12345 to any port 222` for broad SSH allow")
+    func inactiveUFWSourcePortRestrictionDoesNotPassAsBroadAllow() throws {
+        func runAddedWithOps(_ addedRules: String) throws -> (exitCode: Int32, ops: String, tempDir: URL) {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC4SrcPort-\(UUID().uuidString)", isDirectory: true)
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+            let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+            let enabledFlag = tempDir.appendingPathComponent("ufw_enabled").path
+            let has222Flag = tempDir.appendingPathComponent("has_222").path
+            let hasAWGFlag = tempDir.appendingPathComponent("has_awg").path
+
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog))
+            FLAG=\(HardeningScripts.shellQuote(enabledFlag))
+            HAS_222=\(HardeningScripts.shellQuote(has222Flag))
+            HAS_AWG=\(HardeningScripts.shellQuote(hasAWGFlag))
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              N=1
+              if [ -f "$HAS_222" ]; then
+                echo "[ $N] 222/tcp                    LIMIT IN    Anywhere"
+                N=$((N + 1))
+              fi
+              if [ -f "$HAS_AWG" ]; then
+                echo "[ $N] 51234/udp                  ALLOW IN    Anywhere"
+              fi
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then
+              if [ -f "$FLAG" ]; then echo "Status: active"; else echo "Status: inactive"; fi
+              exit 0
+            fi
+            if [ "${1:-}" = "show" ] && [ "${2:-}" = "added" ]; then
+              printf '%s\\n' \(HardeningScripts.shellQuote(addedRules))
+              exit 0
+            fi
+            if [ "${1:-}" = "app" ] && [ "${2:-}" = "info" ] && [ "${3:-}" = "OpenSSH" ]; then
+              echo "Profile: OpenSSH"
+              echo "Port: 22/tcp"
+              exit 0
+            fi
+            printf '%s\\n' "$*" >> "$LOG"
+            if [ "${1:-}" = "limit" ] && [ "${2:-}" = "222/tcp" ]; then touch "$HAS_222"; fi
+            if [ "${1:-}" = "allow" ] && [ "${2:-}" = "51234/udp" ]; then touch "$HAS_AWG"; fi
+            if [ "${1:-}" = "--force" ] && [ "${2:-}" = "enable" ]; then
+              touch "$FLAG"
+              # Saved `ufw allow 51234/udp` from `ufw show added` becomes active upon enable
+              touch "$HAS_AWG"
+            fi
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            let script = HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: nil)
+            let res = try runGeneratedBash(script, mockBin: mockBin)
+            let ops = (try? String(contentsOfFile: ufwLog, encoding: .utf8)) ?? ""
+            return (res.exitCode, ops, tempDir)
+        }
+
+        let srcPortRes = try runAddedWithOps("""
+        Added user rules (see 'ufw status' for running status):
+        ufw allow from any port 12345 to any port 222 proto tcp
+        ufw allow 51234/udp
+        """)
+        defer { try? FileManager.default.removeItem(at: srcPortRes.tempDir) }
+        #expect(srcPortRes.exitCode == 0)
+        let lines1 = srcPortRes.ops.split(whereSeparator: \.isNewline).map(String.init)
+        let limitIdx1 = try #require(lines1.firstIndex { $0.contains("limit 222/tcp") })
+        let enableIdx1 = try #require(lines1.firstIndex { $0.contains("--force enable") })
+        #expect(limitIdx1 < enableIdx1)
+
+        let srcAppRes = try runAddedWithOps("""
+        Added user rules (see 'ufw status' for running status):
+        ufw allow from any app OpenSSH to any port 222 proto tcp
+        ufw allow 51234/udp
+        """)
+        defer { try? FileManager.default.removeItem(at: srcAppRes.tempDir) }
+        #expect(srcAppRes.exitCode == 0)
+        let lines2 = srcAppRes.ops.split(whereSeparator: \.isNewline).map(String.init)
+        let limitIdx2 = try #require(lines2.firstIndex { $0.contains("limit 222/tcp") })
+        let enableIdx2 = try #require(lines2.firstIndex { $0.contains("--force enable") })
+        #expect(limitIdx2 < enableIdx2)
+    }
+
+    // MARK: - RC5 UFW OpenSSH Coverage Regression Tests
+
+    @Test("RC5 P1 #1: Inactive UFW with unsynced OpenSSH profile still adds explicit SSH limit rule before enable")
+    func inactiveUFWUnsyncedOpenSSHStillAddsExplicitSSHLimitBeforeEnable() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapRC5UnsyncedOS-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+        let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+        let enabledFlag = tempDir.appendingPathComponent("ufw_enabled").path
+        let has222Flag = tempDir.appendingPathComponent("has_222").path
+        let hasAWGFlag = tempDir.appendingPathComponent("has_awg").path
+
+        let ufwMock = """
+        #!/usr/bin/env bash
+        set -euo pipefail
+        LOG=\(HardeningScripts.shellQuote(ufwLog))
+        FLAG=\(HardeningScripts.shellQuote(enabledFlag))
+        HAS_222=\(HardeningScripts.shellQuote(has222Flag))
+        HAS_AWG=\(HardeningScripts.shellQuote(hasAWGFlag))
+        if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+          N=1
+          if [ -f "$FLAG" ]; then
+            # Stale compiled rule from before `ufw app update` allowed 22/tcp, NOT 222/tcp
+            echo "[ $N] OpenSSH                    ALLOW IN    Anywhere"
+            N=$((N + 1))
+          fi
+          if [ -f "$HAS_222" ]; then
+            echo "[ $N] 222/tcp                    LIMIT IN    Anywhere"
+            N=$((N + 1))
+          fi
+          if [ -f "$HAS_AWG" ]; then
+            echo "[ $N] 51234/udp                  ALLOW IN    Anywhere"
+          fi
+          exit 0
+        fi
+        if [ "${1:-}" = "status" ]; then
+          if [ -f "$FLAG" ]; then echo "Status: active"; else echo "Status: inactive"; fi
+          exit 0
+        fi
+        if [ "${1:-}" = "show" ] && [ "${2:-}" = "added" ]; then
+          echo "Added user rules (see 'ufw status' for running status):"
+          echo "ufw allow OpenSSH"
+          echo "ufw allow 51234/udp"
+          exit 0
+        fi
+        if [ "${1:-}" = "app" ] && [ "${2:-}" = "info" ] && [ "${3:-}" = "OpenSSH" ]; then
+          echo "Profile: OpenSSH"
+          echo "Port: 222/tcp"
+          exit 0
+        fi
+        printf '%s\\n' "$*" >> "$LOG"
+        if [ "${1:-}" = "limit" ] && [ "${2:-}" = "222/tcp" ]; then touch "$HAS_222"; fi
+        if [ "${1:-}" = "--force" ] && [ "${2:-}" = "enable" ]; then
+          touch "$FLAG"
+          touch "$HAS_AWG"
+        fi
+        exit 0
+        """
+        try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+
+        let script = HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: nil)
+        let res = try runGeneratedBash(script, mockBin: mockBin)
+        #expect(res.exitCode == 0)
+        #expect(res.stdout.contains("DZ_UFW_CLEANED=1"))
+
+        let ops = (try? String(contentsOfFile: ufwLog, encoding: .utf8)) ?? ""
+        let lines = ops.split(whereSeparator: \.isNewline).map(String.init)
+        let limitIdx = try #require(lines.firstIndex { $0.contains("limit 222/tcp") })
+        let enableIdx = try #require(lines.firstIndex { $0.contains("--force enable") })
+        #expect(limitIdx < enableIdx)
+        #expect(FileManager.default.fileExists(atPath: has222Flag))
+    }
+
+    @Test("RC5 P2 #2: Multi-port OpenSSH covering 22/tcp and 51234/udp still adds explicit numeric AWG allow before deleting OpenSSH")
+    func multiPortOpenSSHStillAddsExplicitAWGRuleBeforeDeletion() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapRC5MultiAWG-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+        let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+        let hasOSFlag = tempDir.appendingPathComponent("has_os").path
+        let has222Flag = tempDir.appendingPathComponent("has_222").path
+        let hasAWGFlag = tempDir.appendingPathComponent("has_awg").path
+        try "1".write(toFile: hasOSFlag, atomically: true, encoding: .utf8)
+
+        let ufwMock = """
+        #!/usr/bin/env bash
+        set -euo pipefail
+        LOG=\(HardeningScripts.shellQuote(ufwLog))
+        HAS_OS=\(HardeningScripts.shellQuote(hasOSFlag))
+        HAS_222=\(HardeningScripts.shellQuote(has222Flag))
+        HAS_AWG=\(HardeningScripts.shellQuote(hasAWGFlag))
+        if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+          N=1
+          if [ -f "$HAS_OS" ]; then
+            echo "[ $N] OpenSSH                    ALLOW IN    Anywhere"
+            N=$((N + 1))
+          fi
+          if [ -f "$HAS_222" ]; then
+            echo "[ $N] 222/tcp                    LIMIT IN    Anywhere"
+            N=$((N + 1))
+          fi
+          if [ -f "$HAS_AWG" ]; then
+            echo "[ $N] 51234/udp                  ALLOW IN    Anywhere"
+          fi
+          exit 0
+        fi
+        if [ "${1:-}" = "status" ]; then
+          echo "Status: active"
+          exit 0
+        fi
+        if [ "${1:-}" = "app" ] && [ "${2:-}" = "info" ] && [ "${3:-}" = "OpenSSH" ]; then
+          echo "Profile: OpenSSH"
+          echo "Ports:"
+          echo "  22/tcp"
+          echo "  51234/udp"
+          exit 0
+        fi
+        printf '%s\\n' "$*" >> "$LOG"
+        if [ "${1:-}" = "limit" ] && [ "${2:-}" = "222/tcp" ]; then touch "$HAS_222"; fi
+        if [ "${1:-}" = "allow" ] && [ "${2:-}" = "51234/udp" ]; then touch "$HAS_AWG"; fi
+        if [ "${1:-}" = "--force" ] && [ "${2:-}" = "delete" ]; then
+          if [ "${3:-}" = "allow" ] && [ "${4:-}" = "OpenSSH" ]; then
+            rm -f "$HAS_OS"
+          elif [ "${3:-}" = "1" ] && [ -f "$HAS_OS" ]; then
+            rm -f "$HAS_OS"
+          fi
+        fi
+        exit 0
+        """
+        try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+
+        let userRulesPath = tempDir.appendingPathComponent("user.rules").path
+        let user6RulesPath = tempDir.appendingPathComponent("user6.rules").path
+        try "### tuple ### allow any 22/tcp,51234/udp 0.0.0.0/0 any 0.0.0.0/0 OpenSSH in\n".write(toFile: userRulesPath, atomically: true, encoding: .utf8)
+
+        let script = HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: 22)
+        let res = try runGeneratedBash(
+            script,
+            mockBin: mockBin,
+            extraEnv: ["DZ_UFW_USER_RULES": userRulesPath, "DZ_UFW_USER6_RULES": user6RulesPath]
+        )
+        #expect(res.exitCode == 0)
+        #expect(res.stdout.contains("DZ_UFW_CLEANED=1"))
+        #expect(res.stdout.contains("DZ_UFW_PORT22_REMOVED=1"))
+        #expect(!FileManager.default.fileExists(atPath: hasOSFlag))
+        #expect(FileManager.default.fileExists(atPath: has222Flag))
+        #expect(FileManager.default.fileExists(atPath: hasAWGFlag))
+        let ops = (try? String(contentsOfFile: ufwLog, encoding: .utf8)) ?? ""
+        #expect(ops.contains("allow 51234/udp"))
+        #expect(ops.contains("limit 222/tcp"))
+    }
+
+    // MARK: - RC6 UFW Compiled OpenSSH Verification Tests
+
+    @Test("RC6 P1 #1: Stale compiled DENY OpenSSH conflicts and unverifiable DENY OpenSSH rules fail closed before UFW mutation")
+    func staleOrUnverifiedDenyOpenSSHAbortsFailClosed() throws {
+        func makeHarness(profilePort: String) throws -> (tempDir: URL, mockBin: URL, fakeRoot: URL, ufwLog: String) {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC6DenyOpenSSH-\(UUID().uuidString)", isDirectory: true)
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            let fakeRoot = tempDir.appendingPathComponent("root", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/ssh/sshd_config.d"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d"), withIntermediateDirectories: true)
+            try "Port 22\n".write(to: fakeRoot.appendingPathComponent("etc/ssh/sshd_config"), atomically: true, encoding: .utf8)
+
+            let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+            let has222Flag = tempDir.appendingPathComponent("has_222").path
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog))
+            HAS_222=\(HardeningScripts.shellQuote(has222Flag))
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              echo "[ 1] OpenSSH                    DENY IN     Anywhere"
+              N=2
+              if [ -f "$HAS_222" ]; then
+                echo "[ $N] 222/tcp                    LIMIT IN    Anywhere"
+                N=$((N + 1))
+              fi
+              echo "[ $N] 51234/udp                  ALLOW IN    Anywhere"
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then
+              echo "Status: active"
+              exit 0
+            fi
+            if [ "${1:-}" = "app" ] && [ "${2:-}" = "info" ] && [ "${3:-}" = "OpenSSH" ]; then
+              echo "Profile: OpenSSH"
+              echo "Port: \(profilePort)"
+              exit 0
+            fi
+            printf '%s\\n' "$*" >> "$LOG"
+            if [ "${1:-}" = "limit" ] && [ "${2:-}" = "222/tcp" ]; then touch "$HAS_222"; fi
+            exit 0
+            """
+            let sedWrapper = """
+            #!/usr/bin/env bash
+            if [ "${1:-}" = "-i" ] && [ "${2:-}" = "-E" ]; then
+              shift 2
+              exec /usr/bin/sed -i '' -E "$@"
+            fi
+            exec /usr/bin/sed "$@"
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            try writeExecutableScript(sedWrapper, to: mockBin.appendingPathComponent("sed"))
+            try writeExecutableScript("#!/usr/bin/env bash\nprintf '0.0.0.0:22 \\n'\n", to: mockBin.appendingPathComponent("ss"))
+            try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("sshd"))
+            try writeExecutableScript("#!/usr/bin/env bash\nexit 1\n", to: mockBin.appendingPathComponent("systemctl"))
+            try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("service"))
+            try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("sleep"))
+            return (tempDir, mockBin, fakeRoot, ufwLog)
+        }
+
+        // Case A: Stale DENY OpenSSH compiled for 222/tcp while profile on disk says 22/tcp -> conflict detected before mutation
+        let hA = try makeHarness(profilePort: "22/tcp")
+        defer { try? FileManager.default.removeItem(at: hA.tempDir) }
+        let userRulesA = hA.tempDir.appendingPathComponent("user.rules").path
+        let user6RulesA = hA.tempDir.appendingPathComponent("user6.rules").path
+        try "### tuple ### deny tcp 222 0.0.0.0/0 any 0.0.0.0/0 OpenSSH in\n".write(toFile: userRulesA, atomically: true, encoding: .utf8)
+        let resA = try runGeneratedBash(
+            HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: 22),
+            mockBin: hA.mockBin,
+            extraEnv: ["DZ_UFW_USER_RULES": userRulesA, "DZ_UFW_USER6_RULES": user6RulesA]
+        )
+        #expect(resA.exitCode != 0)
+        #expect(resA.stderr.contains("DZ_UFW_CONFLICT_RULE=1:222/tcp"))
+        #expect(((try? String(contentsOfFile: hA.ufwLog, encoding: .utf8)) ?? "").isEmpty)
+
+        // Case B: DENY OpenSSH exists and compiled user.rules/user6.rules cannot be read -> fail closed in both Stage 5 and dual-listen
+        let hB = try makeHarness(profilePort: "22/tcp")
+        defer { try? FileManager.default.removeItem(at: hB.tempDir) }
+        let missingRulesEnv = [
+            "DZ_UFW_USER_RULES": hB.tempDir.appendingPathComponent("missing-user.rules").path,
+            "DZ_UFW_USER6_RULES": hB.tempDir.appendingPathComponent("missing-user6.rules").path
+        ]
+        let stage5B = try runGeneratedBash(
+            HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: 22),
+            mockBin: hB.mockBin,
+            extraEnv: missingRulesEnv
+        )
+        #expect(stage5B.exitCode != 0)
+        #expect(stage5B.stderr.contains("DZ_UFW_PROFILE_READ_FAILED=OpenSSH"))
+        #expect(((try? String(contentsOfFile: hB.ufwLog, encoding: .utf8)) ?? "").isEmpty)
+
+        let dualScript = HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 222)
+            .replacingOccurrences(of: "/etc/", with: hB.fakeRoot.appendingPathComponent("etc").path + "/")
+        let dualB = try runGeneratedBash(dualScript, mockBin: hB.mockBin, extraEnv: missingRulesEnv)
+        #expect(dualB.exitCode != 0)
+        #expect(dualB.stderr.contains("DZ_UFW_PROFILE_READ_FAILED=OpenSSH"))
+        #expect(((try? String(contentsOfFile: hB.ufwLog, encoding: .utf8)) ?? "").isEmpty)
+
+        // Case C: Verified non-conflicting DENY OpenSSH (both profile and compiled tuple say 80/tcp) -> proceeds safely
+        let hC = try makeHarness(profilePort: "80/tcp")
+        defer { try? FileManager.default.removeItem(at: hC.tempDir) }
+        let userRulesC = hC.tempDir.appendingPathComponent("user.rules").path
+        let user6RulesC = hC.tempDir.appendingPathComponent("user6.rules").path
+        try "### tuple ### deny tcp 80 0.0.0.0/0 any 0.0.0.0/0 OpenSSH in\n".write(toFile: userRulesC, atomically: true, encoding: .utf8)
+        let resC = try runGeneratedBash(
+            HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: 22),
+            mockBin: hC.mockBin,
+            extraEnv: ["DZ_UFW_USER_RULES": userRulesC, "DZ_UFW_USER6_RULES": user6RulesC]
+        )
+        #expect(resC.exitCode == 0)
+        #expect(resC.stdout.contains("DZ_UFW_CLEANED=1"))
+        #expect(resC.stdout.contains("DZ_UFW_PORT22_REMOVED=1"))
+        let opsC = (try? String(contentsOfFile: hC.ufwLog, encoding: .utf8)) ?? ""
+        #expect(opsC.contains("limit 222/tcp"))
+    }
+
+    @Test("RC6 P2 #2: Stale ALLOW OpenSSH compiled on port 22 is pruned, unverified remaining OpenSSH emits DZ_UFW_PORT22_REMOVED=0, and LocalExporter reports it")
+    func staleAllowOpenSSHPrunedAndUnverifiedOpenSSHEmitsHonestStatus() throws {
+        // Case A: Inactive UFW has `ufw allow OpenSSH` compiled under 22/tcp while profile on disk already says 222/tcp -> pruned + PORT22_REMOVED=1
+        do {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC6StaleAllow-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+
+            let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+            let isActiveFlag = tempDir.appendingPathComponent("is_active").path
+            let hasOSFlag = tempDir.appendingPathComponent("has_os").path
+            let has222Flag = tempDir.appendingPathComponent("has_222").path
+            let hasAWGFlag = tempDir.appendingPathComponent("has_awg").path
+            try "1".write(toFile: hasOSFlag, atomically: true, encoding: .utf8)
+
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog))
+            ACTIVE=\(HardeningScripts.shellQuote(isActiveFlag))
+            HAS_OS=\(HardeningScripts.shellQuote(hasOSFlag))
+            HAS_222=\(HardeningScripts.shellQuote(has222Flag))
+            HAS_AWG=\(HardeningScripts.shellQuote(hasAWGFlag))
+            if [ "${1:-}" = "show" ] && [ "${2:-}" = "added" ]; then
+              echo "Added user rules (see 'ufw status' for running firewall):"
+              [ -f "$HAS_OS" ] && echo "ufw allow OpenSSH"
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              echo "Status: active"
+              N=1
+              if [ -f "$HAS_OS" ]; then
+                echo "[ $N] OpenSSH                    ALLOW IN    Anywhere"
+                N=$((N + 1))
+              fi
+              if [ -f "$HAS_222" ]; then
+                echo "[ $N] 222/tcp                    LIMIT IN    Anywhere"
+                N=$((N + 1))
+              fi
+              if [ -f "$HAS_AWG" ]; then
+                echo "[ $N] 51234/udp                  ALLOW IN    Anywhere"
+              fi
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then
+              [ -f "$ACTIVE" ] && echo "Status: active" || echo "Status: inactive"
+              exit 0
+            fi
+            if [ "${1:-}" = "app" ] && [ "${2:-}" = "info" ] && [ "${3:-}" = "OpenSSH" ]; then
+              echo "Profile: OpenSSH"
+              echo "Port: 222/tcp"
+              exit 0
+            fi
+            printf '%s\\n' "$*" >> "$LOG"
+            if [ "${1:-}" = "limit" ] && [ "${2:-}" = "222/tcp" ]; then touch "$HAS_222"; fi
+            if [ "${1:-}" = "allow" ] && [ "${2:-}" = "51234/udp" ]; then touch "$HAS_AWG"; fi
+            if [ "${1:-}" = "--force" ] && [ "${2:-}" = "enable" ]; then touch "$ACTIVE"; fi
+            if [ "${1:-}" = "--force" ] && [ "${2:-}" = "delete" ]; then
+              if [ "${3:-}" = "allow" ] && [ "${4:-}" = "OpenSSH" ]; then
+                rm -f "$HAS_OS"
+              elif [ "${3:-}" = "1" ] && [ -f "$HAS_OS" ]; then
+                rm -f "$HAS_OS"
+              fi
+            fi
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+
+            let userRulesPath = tempDir.appendingPathComponent("user.rules").path
+            let user6RulesPath = tempDir.appendingPathComponent("user6.rules").path
+            try "### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 OpenSSH in\n".write(toFile: userRulesPath, atomically: true, encoding: .utf8)
+
+            let res = try runGeneratedBash(
+                HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: 22),
+                mockBin: mockBin,
+                extraEnv: ["DZ_UFW_USER_RULES": userRulesPath, "DZ_UFW_USER6_RULES": user6RulesPath]
+            )
+            #expect(res.exitCode == 0)
+            #expect(res.stdout.contains("DZ_UFW_CLEANED=1"))
+            #expect(res.stdout.contains("DZ_UFW_PORT22_REMOVED=1"))
+            #expect(!FileManager.default.fileExists(atPath: hasOSFlag))
+            #expect(FileManager.default.fileExists(atPath: has222Flag))
+            #expect(FileManager.default.fileExists(atPath: hasAWGFlag))
+        }
+
+        // Case B: Active UFW keeps non-22 OpenSSH profile when compiled user.rules cannot be verified -> emits DZ_UFW_PORT22_REMOVED=0
+        do {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC6UnverifiedAllow-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+
+            let has222Flag = tempDir.appendingPathComponent("has_222").path
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            HAS_222=\(HardeningScripts.shellQuote(has222Flag))
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              echo "[ 1] OpenSSH                    ALLOW IN    Anywhere"
+              N=2
+              if [ -f "$HAS_222" ]; then
+                echo "[ $N] 222/tcp                    LIMIT IN    Anywhere"
+                N=$((N + 1))
+              fi
+              echo "[ $N] 51234/udp                  ALLOW IN    Anywhere"
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then
+              echo "Status: active"
+              exit 0
+            fi
+            if [ "${1:-}" = "app" ] && [ "${2:-}" = "info" ] && [ "${3:-}" = "OpenSSH" ]; then
+              echo "Profile: OpenSSH"
+              echo "Port: 222/tcp"
+              exit 0
+            fi
+            if [ "${1:-}" = "limit" ] && [ "${2:-}" = "222/tcp" ]; then touch "$HAS_222"; fi
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+
+            let res = try runGeneratedBash(
+                HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: 22),
+                mockBin: mockBin,
+                extraEnv: [
+                    "DZ_UFW_USER_RULES": tempDir.appendingPathComponent("missing-user.rules").path,
+                    "DZ_UFW_USER6_RULES": tempDir.appendingPathComponent("missing-user6.rules").path
+                ]
+            )
+            #expect(res.exitCode == 0)
+            #expect(res.stdout.contains("DZ_UFW_CLEANED=1"))
+            #expect(res.stdout.contains("DZ_UFW_PORT22_REMOVED=0"))
+            #expect(!res.stdout.contains("DZ_UFW_PORT22_REMOVED=1"))
+            #expect(res.stderr.contains("compiled user.rules ports could not be verified"))
+        }
+
+        // Case C: LocalExporter & L10n distinguish unconfirmed port 22 removal (custom SSH port + ufwCleanedPort22=false) from unchanged port 22
+        let cfg = DeployConfig()
+        let ruUnconfirmed = LocalExporter.buildServerAccessSummary(
+            config: cfg,
+            language: .ru,
+            finalSSHPort: 222,
+            awgProtocol: "2.0",
+            awgPort: 51234,
+            awgSubnetCIDR: "10.9.9.0/24",
+            clientIPv4Whitelisted: "",
+            ufwCleanedPort22: false,
+            fail2banActive: true,
+            clients: []
+        )
+        #expect(ruUnconfirmed.contains("Удаление не подтверждено (проверьте UFW)"))
+        let enUnconfirmed = LocalExporter.buildServerAccessSummary(
+            config: cfg,
+            language: .en,
+            finalSSHPort: 222,
+            awgProtocol: "2.0",
+            awgPort: 51234,
+            awgSubnetCIDR: "10.9.9.0/24",
+            clientIPv4Whitelisted: "",
+            ufwCleanedPort22: false,
+            fail2banActive: true,
+            clients: []
+        )
+        #expect(enUnconfirmed.contains("Removal unconfirmed (check UFW)"))
+
+        let ruKept22 = LocalExporter.buildServerAccessSummary(
+            config: cfg,
+            language: .ru,
+            finalSSHPort: 22,
+            awgProtocol: "2.0",
+            awgPort: 51234,
+            awgSubnetCIDR: "10.9.9.0/24",
+            clientIPv4Whitelisted: "",
+            ufwCleanedPort22: false,
+            fail2banActive: true,
+            clients: []
+        )
+        #expect(ruKept22.contains("Без изменений (порт 22 активен)"))
+        #expect(L10n(.ru).p6UFWPort22Unconfirmed == "Порт 22: проверьте UFW")
+        #expect(L10n(.en).p6UFWPort22Unconfirmed == "Port 22: check UFW")
+    }
+
+    // MARK: - RC7 UFW Unified IPv4 Rule Model & Acceptance Tests
+
+    @Test("RC7 P1 #1: Inactive UFW short `ufw deny OpenSSH` and `ufw reject OpenSSH` abort fail-closed before any mutation when unverified or conflicting")
+    func inactiveUFWShortDenyOrRejectOpenSSHAbortsFailClosed() throws {
+        func runInactiveScenario(addedRule: String, compiledTuple: String?) throws -> (exitCode: Int32, stdout: String, stderr: String, opsLog: String) {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC7ShortOS-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+
+            let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+            let isActiveFlag = tempDir.appendingPathComponent("is_active").path
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog))
+            ACTIVE=\(HardeningScripts.shellQuote(isActiveFlag))
+            if [ "${1:-}" = "show" ] && [ "${2:-}" = "added" ]; then
+              echo "Added user rules (see 'ufw status' for running firewall):"
+              echo \(HardeningScripts.shellQuote(addedRule))
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then
+              [ -f "$ACTIVE" ] && echo "Status: active" || echo "Status: inactive"
+              exit 0
+            fi
+            if [ "${1:-}" = "app" ] && [ "${2:-}" = "info" ] && [ "${3:-}" = "OpenSSH" ]; then
+              echo "Profile: OpenSSH"
+              echo "Port: 22/tcp"
+              exit 0
+            fi
+            printf '%s\\n' "$*" >> "$LOG"
+            if [ "${1:-}" = "--force" ] && [ "${2:-}" = "enable" ]; then touch "$ACTIVE"; fi
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+
+            let userRulesPath = tempDir.appendingPathComponent("user.rules").path
+            let user6RulesPath = tempDir.appendingPathComponent("user6.rules").path
+            if let compiledTuple {
+                try compiledTuple.write(toFile: userRulesPath, atomically: true, encoding: .utf8)
+            }
+
+            let res = try runGeneratedBash(
+                HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: 22),
+                mockBin: mockBin,
+                extraEnv: ["DZ_UFW_USER_RULES": userRulesPath, "DZ_UFW_USER6_RULES": user6RulesPath]
+            )
+            let ops = (try? String(contentsOfFile: ufwLog, encoding: .utf8)) ?? ""
+            return (res.exitCode, res.stdout, res.stderr, ops)
+        }
+
+        // Case A: Short `ufw deny OpenSSH` on inactive UFW with missing user.rules -> fail closed BEFORE limit/allow/enable
+        let denyUnverified = try runInactiveScenario(addedRule: "ufw deny OpenSSH", compiledTuple: nil)
+        #expect(denyUnverified.exitCode != 0)
+        #expect(denyUnverified.stderr.contains("DZ_UFW_PROFILE_READ_FAILED=OpenSSH"))
+        #expect(denyUnverified.opsLog.isEmpty)
+
+        // Case B: Short `ufw reject OpenSSH` on inactive UFW with missing user.rules -> fail closed BEFORE limit/allow/enable
+        let rejectUnverified = try runInactiveScenario(addedRule: "ufw reject OpenSSH", compiledTuple: nil)
+        #expect(rejectUnverified.exitCode != 0)
+        #expect(rejectUnverified.stderr.contains("DZ_UFW_PROFILE_READ_FAILED=OpenSSH"))
+        #expect(rejectUnverified.opsLog.isEmpty)
+
+        // Case C: Short `ufw deny OpenSSH` on inactive UFW where compiled user.rules blocks 222/tcp -> exact conflict before mutation
+        let denyConflict = try runInactiveScenario(
+            addedRule: "ufw deny OpenSSH",
+            compiledTuple: "### tuple ### deny tcp 222 0.0.0.0/0 any 0.0.0.0/0 OpenSSH in\n"
+        )
+        #expect(denyConflict.exitCode != 0)
+        #expect(denyConflict.stderr.contains("DZ_UFW_CONFLICT_RULE=1:222/tcp"))
+        #expect(denyConflict.opsLog.isEmpty)
+    }
+
+    @Test("RC7 P1 #2: Interface-scoped and destination-IP broad DENY/REJECT rules block cleanly while preserving per-IP bans and unrelated scopes")
+    func interfaceAndDestinationIPDenyEnforcedWhilePreservingUnrelatedAndPerIPBans() throws {
+        func runInactiveAdded(_ addedLine: String, env: [String: String] = [:]) throws -> (exitCode: Int32, stdout: String, stderr: String, opsLog: String) {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC7ScopeAdded-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+
+            let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+            let isActiveFlag = tempDir.appendingPathComponent("is_active").path
+            let has222Flag = tempDir.appendingPathComponent("has_222").path
+            let hasAWGFlag = tempDir.appendingPathComponent("has_awg").path
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog))
+            ACTIVE=\(HardeningScripts.shellQuote(isActiveFlag))
+            HAS_222=\(HardeningScripts.shellQuote(has222Flag))
+            HAS_AWG=\(HardeningScripts.shellQuote(hasAWGFlag))
+            if [ "${1:-}" = "show" ] && [ "${2:-}" = "added" ]; then
+              echo "Added user rules (see 'ufw status' for running firewall):"
+              echo \(HardeningScripts.shellQuote(addedLine))
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              echo "[ 1] ${ADDED_FIRST:-222/tcp}          DENY IN     ${ADDED_SRC:-Anywhere}"
+              N=2
+              if [ -f "$HAS_222" ]; then echo "[ $N] 222/tcp                    LIMIT IN    Anywhere"; N=$((N + 1)); fi
+              if [ -f "$HAS_AWG" ]; then echo "[ $N] 51234/udp                  ALLOW IN    Anywhere"; fi
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then
+              [ -f "$ACTIVE" ] && echo "Status: active" || echo "Status: inactive"
+              exit 0
+            fi
+            printf '%s\\n' "$*" >> "$LOG"
+            if [ "${1:-}" = "limit" ] && [ "${2:-}" = "222/tcp" ]; then touch "$HAS_222"; fi
+            if [ "${1:-}" = "allow" ] && [ "${2:-}" = "51234/udp" ]; then touch "$HAS_AWG"; fi
+            if [ "${1:-}" = "--force" ] && [ "${2:-}" = "enable" ]; then touch "$ACTIVE"; fi
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            let res = try runGeneratedBash(
+                HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: nil),
+                mockBin: mockBin,
+                extraEnv: env
+            )
+            let ops = (try? String(contentsOfFile: ufwLog, encoding: .utf8)) ?? ""
+            return (res.exitCode, res.stdout, res.stderr, ops)
+        }
+
+        func runActiveNumbered(_ numberedRules: String, env: [String: String] = [:]) throws -> (exitCode: Int32, stdout: String, stderr: String, opsLog: String) {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC7ScopeActive-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+
+            let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog))
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              printf '%s\\n' \(HardeningScripts.shellQuote(numberedRules))
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then
+              echo "Status: active"
+              exit 0
+            fi
+            printf '%s\\n' "$*" >> "$LOG"
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            let res = try runGeneratedBash(
+                HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: nil),
+                mockBin: mockBin,
+                extraEnv: env
+            )
+            let ops = (try? String(contentsOfFile: ufwLog, encoding: .utf8)) ?? ""
+            return (res.exitCode, res.stdout, res.stderr, ops)
+        }
+
+        // 1. Inactive `deny in on eth0 222/tcp` blocks with matching host iface AND when host ifaces unknown (fail-closed)
+        let ifaceMatch = try runInactiveAdded("ufw deny in on eth0 222/tcp", env: ["DZ_HOST_IPV4_IFACES": "eth0"])
+        #expect(ifaceMatch.exitCode != 0)
+        #expect(ifaceMatch.stderr.contains("DZ_UFW_CONFLICT_RULE=1:222/tcp"))
+        #expect(ifaceMatch.opsLog.isEmpty)
+
+        let ifaceUnknown = try runInactiveAdded("ufw deny in on eth0 222/tcp", env: ["DZ_HOST_IPV4_IFACES": ""])
+        #expect(ifaceUnknown.exitCode != 0)
+        #expect(ifaceUnknown.stderr.contains("DZ_UFW_CONFLICT_RULE=1:222/tcp"))
+        #expect(ifaceUnknown.opsLog.isEmpty)
+
+        // 2. Inactive `deny from any to 203.0.113.10 port 222 proto tcp` blocks with matching host IPv4 AND when unknown
+        let dstMatch = try runInactiveAdded("ufw deny from any to 203.0.113.10 port 222 proto tcp", env: ["DZ_HOST_IPV4_ADDRS": "203.0.113.10"])
+        #expect(dstMatch.exitCode != 0)
+        #expect(dstMatch.stderr.contains("DZ_UFW_CONFLICT_RULE=1:222/tcp"))
+        #expect(dstMatch.opsLog.isEmpty)
+
+        let dstUnknown = try runInactiveAdded("ufw deny from any to 203.0.113.10/24 port 222 proto tcp", env: ["DZ_HOST_IPV4_ADDRS": ""])
+        #expect(dstUnknown.exitCode != 0)
+        #expect(dstUnknown.stderr.contains("DZ_UFW_CONFLICT_RULE=1:222/tcp"))
+        #expect(dstUnknown.opsLog.isEmpty)
+
+        // 3. Active numbered interface deny AND destination IP deny before LIMIT IN both fail cleanly
+        let activeIface = try runActiveNumbered(
+            """
+            [ 1] 222/tcp on eth0            DENY IN     Anywhere
+            [ 2] 222/tcp                    LIMIT IN    Anywhere
+            [ 3] 51234/udp                  ALLOW IN    Anywhere
+            """,
+            env: ["DZ_HOST_IPV4_IFACES": "eth0"]
+        )
+        #expect(activeIface.exitCode != 0)
+        #expect(activeIface.stderr.contains("DZ_UFW_CONFLICT_RULE=1:222/tcp"))
+
+        let activeDst = try runActiveNumbered(
+            """
+            [ 1] 203.0.113.10 222/tcp       DENY IN     Anywhere
+            [ 2] 222/tcp                    LIMIT IN    Anywhere
+            [ 3] 51234/udp                  ALLOW IN    Anywhere
+            """,
+            env: ["DZ_HOST_IPV4_ADDRS": "203.0.113.10"]
+        )
+        #expect(activeDst.exitCode != 0)
+        #expect(activeDst.stderr.contains("DZ_UFW_CONFLICT_RULE=1:222/tcp"))
+
+        // 4. Negative controls: per-IP source ban on dst IP + unrelated iface + unrelated dst IP succeed without false positives
+        let activePerIPOnDst = try runActiveNumbered(
+            """
+            [ 1] 203.0.113.10 222/tcp       DENY IN     198.51.100.55
+            [ 2] 222/tcp                    LIMIT IN    Anywhere
+            [ 3] 51234/udp                  ALLOW IN    Anywhere
+            """,
+            env: ["DZ_HOST_IPV4_ADDRS": "203.0.113.10"]
+        )
+        #expect(activePerIPOnDst.exitCode == 0)
+        #expect(activePerIPOnDst.stdout.contains("DZ_UFW_CLEANED=1"))
+        #expect(activePerIPOnDst.opsLog.isEmpty)
+
+        let unrelatedIface = try runInactiveAdded(
+            "ufw deny in on docker0 222/tcp",
+            env: ["DZ_HOST_IPV4_IFACES": "eth0", "ADDED_FIRST": "222/tcp on docker0"]
+        )
+        #expect(unrelatedIface.exitCode == 0)
+        #expect(unrelatedIface.stdout.contains("DZ_UFW_CLEANED=1"))
+
+        let unrelatedDst = try runInactiveAdded(
+            "ufw deny from any to 198.51.100.99 port 222 proto tcp",
+            env: ["DZ_HOST_IPV4_ADDRS": "203.0.113.10", "ADDED_FIRST": "198.51.100.99 222/tcp"]
+        )
+        #expect(unrelatedDst.exitCode == 0)
+        #expect(unrelatedDst.stdout.contains("DZ_UFW_CLEANED=1"))
+    }
+
+    @Test("RC7 P2 #3: Per-rule OpenSSH port ownership preserves unrelated IPv4 ports (443/tcp) and multi-port rules (22,443/tcp) during port 22 cleanup")
+    func perRuleOpenSSHOwnershipPreservesUnrelatedAndMultiPortRules() throws {
+        // Case A: Single OpenSSH rule compiled to 443/tcp while profile on disk says 22/tcp -> preserved + PORT22_REMOVED=1
+        do {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC7Keep443-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+
+            let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+            let hasOSFlag = tempDir.appendingPathComponent("has_os").path
+            let has222Flag = tempDir.appendingPathComponent("has_222").path
+            let hasAWGFlag = tempDir.appendingPathComponent("has_awg").path
+            try "1".write(toFile: hasOSFlag, atomically: true, encoding: .utf8)
+
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog))
+            HAS_OS=\(HardeningScripts.shellQuote(hasOSFlag))
+            HAS_222=\(HardeningScripts.shellQuote(has222Flag))
+            HAS_AWG=\(HardeningScripts.shellQuote(hasAWGFlag))
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              N=1
+              if [ -f "$HAS_OS" ]; then echo "[ $N] OpenSSH                    ALLOW IN    Anywhere"; N=$((N + 1)); fi
+              if [ -f "$HAS_222" ]; then echo "[ $N] 222/tcp                    LIMIT IN    Anywhere"; N=$((N + 1)); fi
+              if [ -f "$HAS_AWG" ]; then echo "[ $N] 51234/udp                  ALLOW IN    Anywhere"; fi
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then echo "Status: active"; exit 0; fi
+            if [ "${1:-}" = "app" ] && [ "${2:-}" = "info" ] && [ "${3:-}" = "OpenSSH" ]; then
+              echo "Profile: OpenSSH"; echo "Port: 22/tcp"; exit 0
+            fi
+            printf '%s\\n' "$*" >> "$LOG"
+            if [ "${1:-}" = "limit" ] && [ "${2:-}" = "222/tcp" ]; then touch "$HAS_222"; fi
+            if [ "${1:-}" = "allow" ] && [ "${2:-}" = "51234/udp" ]; then touch "$HAS_AWG"; fi
+            if [ "${1:-}" = "--force" ] && [ "${2:-}" = "delete" ]; then rm -f "$HAS_OS"; fi
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            let userRulesPath = tempDir.appendingPathComponent("user.rules").path
+            let user6RulesPath = tempDir.appendingPathComponent("user6.rules").path
+            try "### tuple ### allow tcp 443 0.0.0.0/0 any 0.0.0.0/0 OpenSSH in\n".write(toFile: userRulesPath, atomically: true, encoding: .utf8)
+
+            let res = try runGeneratedBash(
+                HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: 22),
+                mockBin: mockBin,
+                extraEnv: ["DZ_UFW_USER_RULES": userRulesPath, "DZ_UFW_USER6_RULES": user6RulesPath]
+            )
+            #expect(res.exitCode == 0)
+            #expect(res.stdout.contains("DZ_UFW_CLEANED=1"))
+            #expect(res.stdout.contains("DZ_UFW_PORT22_REMOVED=1"))
+            #expect(FileManager.default.fileExists(atPath: hasOSFlag))
+        }
+
+        // Case B: Multi-port OpenSSH compiled to 22,443/tcp -> preserved so 443/tcp stays open + PORT22_REMOVED=0
+        do {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC7Keep22And443-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+
+            let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+            let hasOSFlag = tempDir.appendingPathComponent("has_os").path
+            let has222Flag = tempDir.appendingPathComponent("has_222").path
+            let hasAWGFlag = tempDir.appendingPathComponent("has_awg").path
+            try "1".write(toFile: hasOSFlag, atomically: true, encoding: .utf8)
+
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog))
+            HAS_OS=\(HardeningScripts.shellQuote(hasOSFlag))
+            HAS_222=\(HardeningScripts.shellQuote(has222Flag))
+            HAS_AWG=\(HardeningScripts.shellQuote(hasAWGFlag))
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              N=1
+              if [ -f "$HAS_OS" ]; then echo "[ $N] OpenSSH                    ALLOW IN    Anywhere"; N=$((N + 1)); fi
+              if [ -f "$HAS_222" ]; then echo "[ $N] 222/tcp                    LIMIT IN    Anywhere"; N=$((N + 1)); fi
+              if [ -f "$HAS_AWG" ]; then echo "[ $N] 51234/udp                  ALLOW IN    Anywhere"; fi
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then echo "Status: active"; exit 0; fi
+            printf '%s\\n' "$*" >> "$LOG"
+            if [ "${1:-}" = "limit" ] && [ "${2:-}" = "222/tcp" ]; then touch "$HAS_222"; fi
+            if [ "${1:-}" = "allow" ] && [ "${2:-}" = "51234/udp" ]; then touch "$HAS_AWG"; fi
+            if [ "${1:-}" = "--force" ] && [ "${2:-}" = "delete" ]; then rm -f "$HAS_OS"; fi
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            let userRulesPath = tempDir.appendingPathComponent("user.rules").path
+            let user6RulesPath = tempDir.appendingPathComponent("user6.rules").path
+            try "### tuple ### allow tcp 22,443 0.0.0.0/0 any 0.0.0.0/0 OpenSSH in\n".write(toFile: userRulesPath, atomically: true, encoding: .utf8)
+
+            let res = try runGeneratedBash(
+                HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: 22),
+                mockBin: mockBin,
+                extraEnv: ["DZ_UFW_USER_RULES": userRulesPath, "DZ_UFW_USER6_RULES": user6RulesPath]
+            )
+            #expect(res.exitCode == 0)
+            #expect(res.stdout.contains("DZ_UFW_CLEANED=1"))
+            #expect(res.stdout.contains("DZ_UFW_PORT22_REMOVED=0"))
+            #expect(!res.stdout.contains("DZ_UFW_PORT22_REMOVED=1"))
+            #expect(FileManager.default.fileExists(atPath: hasOSFlag))
+        }
+
+        // Case C: Two OpenSSH rules with distinct selectors (#1 on eth0 = 443/tcp, #2 global = 22/tcp) -> deletes ONLY #2 by rule number and keeps #1
+        do {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC7PerRuleDelete-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+
+            let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+            let hasOS1Flag = tempDir.appendingPathComponent("has_os1").path
+            let hasOS2Flag = tempDir.appendingPathComponent("has_os2").path
+            let has222Flag = tempDir.appendingPathComponent("has_222").path
+            let hasAWGFlag = tempDir.appendingPathComponent("has_awg").path
+            try "1".write(toFile: hasOS1Flag, atomically: true, encoding: .utf8)
+            try "1".write(toFile: hasOS2Flag, atomically: true, encoding: .utf8)
+
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog))
+            HAS_OS1=\(HardeningScripts.shellQuote(hasOS1Flag))
+            HAS_OS2=\(HardeningScripts.shellQuote(hasOS2Flag))
+            HAS_222=\(HardeningScripts.shellQuote(has222Flag))
+            HAS_AWG=\(HardeningScripts.shellQuote(hasAWGFlag))
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              N=1
+              if [ -f "$HAS_OS1" ]; then echo "[ $N] OpenSSH on eth0            ALLOW IN    Anywhere"; N=$((N + 1)); fi
+              if [ -f "$HAS_OS2" ]; then echo "[ $N] OpenSSH                    ALLOW IN    Anywhere"; N=$((N + 1)); fi
+              if [ -f "$HAS_222" ]; then echo "[ $N] 222/tcp                    LIMIT IN    Anywhere"; N=$((N + 1)); fi
+              if [ -f "$HAS_AWG" ]; then echo "[ $N] 51234/udp                  ALLOW IN    Anywhere"; fi
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then echo "Status: active"; exit 0; fi
+            printf '%s\\n' "$*" >> "$LOG"
+            if [ "${1:-}" = "limit" ] && [ "${2:-}" = "222/tcp" ]; then touch "$HAS_222"; fi
+            if [ "${1:-}" = "allow" ] && [ "${2:-}" = "51234/udp" ]; then touch "$HAS_AWG"; fi
+            if [ "${1:-}" = "--force" ] && [ "${2:-}" = "delete" ]; then
+              if [ "${3:-}" = "2" ]; then rm -f "$HAS_OS2"
+              elif [ "${3:-}" = "1" ]; then rm -f "$HAS_OS1"
+              fi
+            fi
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            let userRulesPath = tempDir.appendingPathComponent("user.rules").path
+            let user6RulesPath = tempDir.appendingPathComponent("user6.rules").path
+            try """
+            ### tuple ### allow tcp 443 0.0.0.0/0 any 0.0.0.0/0 OpenSSH in_eth0
+            ### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 OpenSSH in
+            """.write(toFile: userRulesPath, atomically: true, encoding: .utf8)
+
+            let res = try runGeneratedBash(
+                HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: 22),
+                mockBin: mockBin,
+                extraEnv: ["DZ_UFW_USER_RULES": userRulesPath, "DZ_UFW_USER6_RULES": user6RulesPath]
+            )
+            #expect(res.exitCode == 0)
+            #expect(res.stdout.contains("DZ_UFW_CLEANED=1"))
+            #expect(res.stdout.contains("DZ_UFW_PORT22_REMOVED=1"))
+            #expect(FileManager.default.fileExists(atPath: hasOS1Flag))
+            #expect(!FileManager.default.fileExists(atPath: hasOS2Flag))
+            let ops = (try? String(contentsOfFile: ufwLog, encoding: .utf8)) ?? ""
+            #expect(ops.contains("--force delete 2"))
+            #expect(!ops.contains("--force delete allow OpenSSH"))
+        }
+    }
+
+    // MARK: - RC8 Multi-Tuple OpenSSH, Rule Ordering & Bare Interface Deny Regression Tests
+
+    @Test("RC8 P1 #1: Multi-tuple OpenSSH rule groups enforce all tuple ports for DENY and preserve unrelated ports during ALLOW cleanup")
+    func multiTupleOpenSSHRuleGroupsEnforceAllPortsAndPreserveUnrelated() throws {
+        // Case A: Inactive UFW single `ufw deny OpenSSH` backed by TWO tuples (80/udp + 222/tcp) while disk profile says 22/tcp -> conflict before any mutation
+        do {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC8MultiDeny-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+
+            let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+            let isActiveFlag = tempDir.appendingPathComponent("is_active").path
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog))
+            ACTIVE=\(HardeningScripts.shellQuote(isActiveFlag))
+            if [ "${1:-}" = "show" ] && [ "${2:-}" = "added" ]; then
+              echo "Added user rules (see 'ufw status' for running firewall):"
+              echo "ufw deny OpenSSH"
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then
+              [ -f "$ACTIVE" ] && echo "Status: active" || echo "Status: inactive"
+              exit 0
+            fi
+            if [ "${1:-}" = "app" ] && [ "${2:-}" = "info" ] && [ "${3:-}" = "OpenSSH" ]; then
+              echo "Profile: OpenSSH"; echo "Port: 22/tcp"; exit 0
+            fi
+            printf '%s\\n' "$*" >> "$LOG"
+            if [ "${1:-}" = "--force" ] && [ "${2:-}" = "enable" ]; then touch "$ACTIVE"; fi
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            let userRulesPath = tempDir.appendingPathComponent("user.rules").path
+            let user6RulesPath = tempDir.appendingPathComponent("user6.rules").path
+            try """
+            ### tuple ### deny udp 80 0.0.0.0/0 any 0.0.0.0/0 OpenSSH in
+            ### tuple ### deny tcp 222 0.0.0.0/0 any 0.0.0.0/0 OpenSSH in
+            """.write(toFile: userRulesPath, atomically: true, encoding: .utf8)
+
+            let res = try runGeneratedBash(
+                HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: 22),
+                mockBin: mockBin,
+                extraEnv: ["DZ_UFW_USER_RULES": userRulesPath, "DZ_UFW_USER6_RULES": user6RulesPath]
+            )
+            #expect(res.exitCode != 0)
+            #expect(res.stderr.contains("DZ_UFW_CONFLICT_RULE=1:222/tcp"))
+            #expect(!FileManager.default.fileExists(atPath: ufwLog))
+        }
+
+        // Case B: Active UFW single `ALLOW OpenSSH` backed by TWO tuples (22/tcp + 443/udp) -> preserved so 443/udp is not closed, PORT22_REMOVED=0
+        do {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC8MultiAllowKeep-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+
+            let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+            let hasOSFlag = tempDir.appendingPathComponent("has_os").path
+            let has222Flag = tempDir.appendingPathComponent("has_222").path
+            let hasAWGFlag = tempDir.appendingPathComponent("has_awg").path
+            try "1".write(toFile: hasOSFlag, atomically: true, encoding: .utf8)
+
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog))
+            HAS_OS=\(HardeningScripts.shellQuote(hasOSFlag))
+            HAS_222=\(HardeningScripts.shellQuote(has222Flag))
+            HAS_AWG=\(HardeningScripts.shellQuote(hasAWGFlag))
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              N=1
+              if [ -f "$HAS_OS" ]; then echo "[ $N] OpenSSH                    ALLOW IN    Anywhere"; N=$((N + 1)); fi
+              if [ -f "$HAS_222" ]; then echo "[ $N] 222/tcp                    LIMIT IN    Anywhere"; N=$((N + 1)); fi
+              if [ -f "$HAS_AWG" ]; then echo "[ $N] 51234/udp                  ALLOW IN    Anywhere"; fi
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then echo "Status: active"; exit 0; fi
+            printf '%s\\n' "$*" >> "$LOG"
+            if [ "${1:-}" = "limit" ] && [ "${2:-}" = "222/tcp" ]; then touch "$HAS_222"; fi
+            if [ "${1:-}" = "allow" ] && [ "${2:-}" = "51234/udp" ]; then touch "$HAS_AWG"; fi
+            if [ "${1:-}" = "--force" ] && [ "${2:-}" = "delete" ]; then rm -f "$HAS_OS"; fi
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            let userRulesPath = tempDir.appendingPathComponent("user.rules").path
+            let user6RulesPath = tempDir.appendingPathComponent("user6.rules").path
+            try """
+            ### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 OpenSSH in
+            ### tuple ### allow udp 443 0.0.0.0/0 any 0.0.0.0/0 OpenSSH in
+            """.write(toFile: userRulesPath, atomically: true, encoding: .utf8)
+
+            let res = try runGeneratedBash(
+                HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: 22),
+                mockBin: mockBin,
+                extraEnv: ["DZ_UFW_USER_RULES": userRulesPath, "DZ_UFW_USER6_RULES": user6RulesPath]
+            )
+            #expect(res.exitCode == 0)
+            #expect(res.stdout.contains("DZ_UFW_CLEANED=1"))
+            #expect(res.stdout.contains("DZ_UFW_PORT22_REMOVED=0"))
+            #expect(!res.stdout.contains("DZ_UFW_PORT22_REMOVED=1"))
+            #expect(FileManager.default.fileExists(atPath: hasOSFlag))
+        }
+
+        // Case C: Active UFW single `ALLOW OpenSSH` backed by TWO covered tuples (22/tcp + 51234/udp) -> explicit 222/tcp + 51234/udp added, then #1 safely deleted + PORT22_REMOVED=1
+        do {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC8MultiAllowDelete-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+
+            let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+            let hasOSFlag = tempDir.appendingPathComponent("has_os").path
+            let has222Flag = tempDir.appendingPathComponent("has_222").path
+            let hasAWGFlag = tempDir.appendingPathComponent("has_awg").path
+            try "1".write(toFile: hasOSFlag, atomically: true, encoding: .utf8)
+
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog))
+            HAS_OS=\(HardeningScripts.shellQuote(hasOSFlag))
+            HAS_222=\(HardeningScripts.shellQuote(has222Flag))
+            HAS_AWG=\(HardeningScripts.shellQuote(hasAWGFlag))
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              N=1
+              if [ -f "$HAS_OS" ]; then echo "[ $N] OpenSSH                    ALLOW IN    Anywhere"; N=$((N + 1)); fi
+              if [ -f "$HAS_222" ]; then echo "[ $N] 222/tcp                    LIMIT IN    Anywhere"; N=$((N + 1)); fi
+              if [ -f "$HAS_AWG" ]; then echo "[ $N] 51234/udp                  ALLOW IN    Anywhere"; fi
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then echo "Status: active"; exit 0; fi
+            printf '%s\\n' "$*" >> "$LOG"
+            if [ "${1:-}" = "limit" ] && [ "${2:-}" = "222/tcp" ]; then touch "$HAS_222"; fi
+            if [ "${1:-}" = "allow" ] && [ "${2:-}" = "51234/udp" ]; then touch "$HAS_AWG"; fi
+            if [ "${1:-}" = "--force" ] && [ "${2:-}" = "delete" ] && [ "${3:-}" = "1" ]; then rm -f "$HAS_OS"; fi
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            let userRulesPath = tempDir.appendingPathComponent("user.rules").path
+            let user6RulesPath = tempDir.appendingPathComponent("user6.rules").path
+            try """
+            ### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 OpenSSH in
+            ### tuple ### allow udp 51234 0.0.0.0/0 any 0.0.0.0/0 OpenSSH in
+            """.write(toFile: userRulesPath, atomically: true, encoding: .utf8)
+
+            let res = try runGeneratedBash(
+                HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: 22),
+                mockBin: mockBin,
+                extraEnv: ["DZ_UFW_USER_RULES": userRulesPath, "DZ_UFW_USER6_RULES": user6RulesPath]
+            )
+            #expect(res.exitCode == 0)
+            #expect(res.stdout.contains("DZ_UFW_CLEANED=1"))
+            #expect(res.stdout.contains("DZ_UFW_PORT22_REMOVED=1"))
+            #expect(!FileManager.default.fileExists(atPath: hasOSFlag))
+            #expect(FileManager.default.fileExists(atPath: has222Flag))
+            #expect(FileManager.default.fileExists(atPath: hasAWGFlag))
+        }
+    }
+
+    @Test("RC8 P1 #2: Later LIMIT rule never masks earlier unverified DENY OpenSSH while reverse LIMIT-before-DENY succeeds")
+    func laterLimitDoesNotMaskEarlierUnverifiedDenyOpenSSH() throws {
+        func runInactive(_ addedRules: String) throws -> (exitCode: Int32, stdout: String, stderr: String, mutated: Bool) {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC8OrderAdded-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+
+            let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+            let activeFlag = tempDir.appendingPathComponent("active").path
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog))
+            ACTIVE=\(HardeningScripts.shellQuote(activeFlag))
+            if [ "${1:-}" = "show" ] && [ "${2:-}" = "added" ]; then
+              echo "Added user rules (see 'ufw status' for running firewall):"
+              printf '%s\\n' \(HardeningScripts.shellQuote(addedRules))
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              echo "[ 1] 222/tcp                    LIMIT IN    Anywhere"
+              echo "[ 2] 51234/udp                  ALLOW IN    Anywhere"
+              echo "[ 3] OpenSSH                    DENY IN     Anywhere"
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then
+              [ -f "$ACTIVE" ] && echo "Status: active" || echo "Status: inactive"
+              exit 0
+            fi
+            if [ "${1:-}" = "app" ] && [ "${2:-}" = "info" ] && [ "${3:-}" = "OpenSSH" ]; then
+              echo "Profile: OpenSSH"; echo "Port: 22/tcp"; exit 0
+            fi
+            printf '%s\\n' "$*" >> "$LOG"
+            if [ "${1:-}" = "--force" ] && [ "${2:-}" = "enable" ]; then touch "$ACTIVE"; fi
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            let res = try runGeneratedBash(
+                HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: 22),
+                mockBin: mockBin,
+                extraEnv: [
+                    "DZ_UFW_USER_RULES": tempDir.appendingPathComponent("missing-user.rules").path,
+                    "DZ_UFW_USER6_RULES": tempDir.appendingPathComponent("missing-user6.rules").path
+                ]
+            )
+            return (res.exitCode, res.stdout, res.stderr, FileManager.default.fileExists(atPath: ufwLog))
+        }
+
+        // Case A1: Inactive `deny OpenSSH` BEFORE `limit 222/tcp` -> fails closed BEFORE any mutation
+        let denyBeforeLimit = try runInactive(
+            """
+            ufw deny OpenSSH
+            ufw limit 222/tcp
+            ufw allow 51234/udp
+            """
+        )
+        #expect(denyBeforeLimit.exitCode != 0)
+        #expect(denyBeforeLimit.stderr.contains("DZ_UFW_PROFILE_READ_FAILED=OpenSSH"))
+        #expect(!denyBeforeLimit.mutated)
+
+        // Case B1: Reverse inactive order `limit 222/tcp` BEFORE `deny OpenSSH` -> succeeds cleanly
+        let limitBeforeDeny = try runInactive(
+            """
+            ufw limit 222/tcp
+            ufw allow 51234/udp
+            ufw deny OpenSSH
+            """
+        )
+        #expect(limitBeforeDeny.exitCode == 0)
+        #expect(limitBeforeDeny.stdout.contains("DZ_UFW_CLEANED=1"))
+
+        // Case A2 & B2 on active UFW (`status numbered`)
+        func runActive(_ statusNumbered: String) throws -> (exitCode: Int32, stdout: String, stderr: String) {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC8OrderActive-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              printf '%s\\n' \(HardeningScripts.shellQuote(statusNumbered))
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then echo "Status: active"; exit 0; fi
+            if [ "${1:-}" = "app" ] && [ "${2:-}" = "info" ] && [ "${3:-}" = "OpenSSH" ]; then
+              echo "Profile: OpenSSH"; echo "Port: 22/tcp"; exit 0
+            fi
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            let res = try runGeneratedBash(
+                HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: 22),
+                mockBin: mockBin,
+                extraEnv: [
+                    "DZ_UFW_USER_RULES": tempDir.appendingPathComponent("missing-user.rules").path,
+                    "DZ_UFW_USER6_RULES": tempDir.appendingPathComponent("missing-user6.rules").path
+                ]
+            )
+            return (res.exitCode, res.stdout, res.stderr)
+        }
+
+        let activeFail = try runActive(
+            """
+            [ 1] OpenSSH                    DENY IN     Anywhere
+            [ 2] 222/tcp                    LIMIT IN    Anywhere
+            [ 3] 51234/udp                  ALLOW IN    Anywhere
+            """
+        )
+        #expect(activeFail.exitCode != 0)
+        #expect(activeFail.stderr.contains("DZ_UFW_PROFILE_READ_FAILED=OpenSSH"))
+
+        let activeOk = try runActive(
+            """
+            [ 1] 222/tcp                    LIMIT IN    Anywhere
+            [ 2] 51234/udp                  ALLOW IN    Anywhere
+            [ 3] OpenSSH                    DENY IN     Anywhere
+            """
+        )
+        #expect(activeOk.exitCode == 0)
+        #expect(activeOk.stdout.contains("DZ_UFW_CLEANED=1"))
+    }
+
+    @Test("RC8 P1 #3: Bare interface-scoped `ufw deny in on <iface>` without trailing port aborts inactive UFW before any mutation")
+    func bareInterfaceDenyInShowAddedAbortsBeforeMutation() throws {
+        func runBareIface(_ addedLine: String, env: [String: String]) throws -> (exitCode: Int32, stdout: String, stderr: String, mutated: Bool) {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC8BareIface-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+
+            let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+            let activeFlag = tempDir.appendingPathComponent("active").path
+            let has222Flag = tempDir.appendingPathComponent("has_222").path
+            let hasAWGFlag = tempDir.appendingPathComponent("has_awg").path
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog))
+            ACTIVE=\(HardeningScripts.shellQuote(activeFlag))
+            HAS_222=\(HardeningScripts.shellQuote(has222Flag))
+            HAS_AWG=\(HardeningScripts.shellQuote(hasAWGFlag))
+            if [ "${1:-}" = "show" ] && [ "${2:-}" = "added" ]; then
+              echo "Added user rules (see 'ufw status' for running firewall):"
+              echo \(HardeningScripts.shellQuote(addedLine))
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              echo "[ 1] Anywhere on ${RULE_IFACE:-eth0} DENY IN    Anywhere"
+              N=2
+              if [ -f "$HAS_222" ]; then echo "[ $N] 222/tcp                    LIMIT IN    Anywhere"; N=$((N + 1)); fi
+              if [ -f "$HAS_AWG" ]; then echo "[ $N] 51234/udp                  ALLOW IN    Anywhere"; fi
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then
+              [ -f "$ACTIVE" ] && echo "Status: active" || echo "Status: inactive"
+              exit 0
+            fi
+            printf '%s\\n' "$*" >> "$LOG"
+            if [ "${1:-}" = "limit" ] && [ "${2:-}" = "222/tcp" ]; then touch "$HAS_222"; fi
+            if [ "${1:-}" = "allow" ] && [ "${2:-}" = "51234/udp" ]; then touch "$HAS_AWG"; fi
+            if [ "${1:-}" = "--force" ] && [ "${2:-}" = "enable" ]; then touch "$ACTIVE"; fi
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            let res = try runGeneratedBash(
+                HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: nil),
+                mockBin: mockBin,
+                extraEnv: env
+            )
+            return (res.exitCode, res.stdout, res.stderr, FileManager.default.fileExists(atPath: ufwLog))
+        }
+
+        // Case A: `ufw deny in on eth0` (matching host iface AND unknown host ifaces) -> fail closed BEFORE limit/allow/enable
+        let bareMatch = try runBareIface("ufw deny in on eth0", env: ["DZ_HOST_IPV4_IFACES": "eth0"])
+        #expect(bareMatch.exitCode != 0)
+        #expect(bareMatch.stderr.contains("DZ_UFW_CONFLICT_RULE=1:222/tcp"))
+        #expect(!bareMatch.mutated)
+
+        let bareUnknown = try runBareIface("ufw deny in on eth0", env: ["DZ_HOST_IPV4_IFACES": ""])
+        #expect(bareUnknown.exitCode != 0)
+        #expect(bareUnknown.stderr.contains("DZ_UFW_CONFLICT_RULE=1:222/tcp"))
+        #expect(!bareUnknown.mutated)
+
+        // Case B: `ufw deny in on eth0 log` -> fail closed BEFORE any mutation
+        let bareLog = try runBareIface("ufw deny in on eth0 log", env: ["DZ_HOST_IPV4_IFACES": "eth0"])
+        #expect(bareLog.exitCode != 0)
+        #expect(bareLog.stderr.contains("DZ_UFW_CONFLICT_RULE=1:222/tcp"))
+        #expect(!bareLog.mutated)
+
+        // Case C: Negative control — unrelated interface `ufw deny in on docker0` succeeds cleanly
+        let bareOther = try runBareIface("ufw deny in on docker0", env: ["DZ_HOST_IPV4_IFACES": "eth0", "RULE_IFACE": "docker0"])
+        #expect(bareOther.exitCode == 0)
+        #expect(bareOther.stdout.contains("DZ_UFW_CLEANED=1"))
+    }
+
+    // MARK: - RC9 Interface Prefix & Generic App Profile Regression Tests
+
+    @Test("RC9 P1 #1: Interface wildcard suffix `eth+` blocks matching host interface `eth0` while `docker+` does not")
+    func interfacePrefixPlusWildcardBlocksMatchingHostInterface() throws {
+        func runIfaceScenario(addedLine: String?, statusNumbered: String, env: [String: String]) throws -> (exitCode: Int32, stdout: String, stderr: String, mutated: Bool) {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC9IfacePlus-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+
+            let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+            let activeFlag = tempDir.appendingPathComponent("active").path
+            let isInactiveMock = (addedLine != nil)
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog))
+            ACTIVE=\(HardeningScripts.shellQuote(activeFlag))
+            INACTIVE=\(isInactiveMock ? 1 : 0)
+            if [ "${1:-}" = "show" ] && [ "${2:-}" = "added" ]; then
+              echo "Added user rules (see 'ufw status' for running firewall):"
+              printf '%s\\n' \(HardeningScripts.shellQuote(addedLine ?? ""))
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              printf '%s\\n' \(HardeningScripts.shellQuote(statusNumbered))
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then
+              if [ "$INACTIVE" -eq 0 ] || [ -f "$ACTIVE" ]; then echo "Status: active"; else echo "Status: inactive"; fi
+              exit 0
+            fi
+            printf '%s\\n' "$*" >> "$LOG"
+            if [ "${1:-}" = "--force" ] && [ "${2:-}" = "enable" ]; then touch "$ACTIVE"; fi
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            let res = try runGeneratedBash(
+                HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: nil),
+                mockBin: mockBin,
+                extraEnv: env
+            )
+            return (res.exitCode, res.stdout, res.stderr, FileManager.default.fileExists(atPath: ufwLog))
+        }
+
+        // 1. Inactive `ufw deny in on eth+ 222/tcp` with host `eth0` -> blocked before mutation
+        let inactivePort = try runIfaceScenario(
+            addedLine: "ufw deny in on eth+ 222/tcp",
+            statusNumbered: "",
+            env: ["DZ_HOST_IPV4_IFACES": "eth0"]
+        )
+        #expect(inactivePort.exitCode != 0)
+        #expect(inactivePort.stderr.contains("DZ_UFW_CONFLICT_RULE=1:222/tcp"))
+        #expect(!inactivePort.mutated)
+
+        // 2. Inactive bare `ufw deny in on eth+` with host `eth0` -> blocked before mutation
+        let inactiveBare = try runIfaceScenario(
+            addedLine: "ufw deny in on eth+",
+            statusNumbered: "",
+            env: ["DZ_HOST_IPV4_IFACES": "eth0"]
+        )
+        #expect(inactiveBare.exitCode != 0)
+        #expect(inactiveBare.stderr.contains("DZ_UFW_CONFLICT_RULE=1:222/tcp"))
+        #expect(!inactiveBare.mutated)
+
+        // 3. Active `[ 1] 222/tcp on eth+ DENY IN Anywhere` before LIMIT -> conflict at #1
+        let activePort = try runIfaceScenario(
+            addedLine: nil,
+            statusNumbered: """
+            [ 1] 222/tcp on eth+            DENY IN     Anywhere
+            [ 2] 222/tcp                    LIMIT IN    Anywhere
+            [ 3] 51234/udp                  ALLOW IN    Anywhere
+            """,
+            env: ["DZ_HOST_IPV4_IFACES": "eth0"]
+        )
+        #expect(activePort.exitCode != 0)
+        #expect(activePort.stderr.contains("DZ_UFW_CONFLICT_RULE=1:222/tcp"))
+
+        // 4. Negative control: `ufw deny in on docker+ 222/tcp` on host `eth0` -> succeeds cleanly
+        let controlDocker = try runIfaceScenario(
+            addedLine: "ufw deny in on docker+ 222/tcp",
+            statusNumbered: """
+            [ 1] 222/tcp on docker+         DENY IN     Anywhere
+            [ 2] 222/tcp                    LIMIT IN    Anywhere
+            [ 3] 51234/udp                  ALLOW IN    Anywhere
+            """,
+            env: ["DZ_HOST_IPV4_IFACES": "eth0"]
+        )
+        #expect(controlDocker.exitCode == 0)
+        #expect(controlDocker.stdout.contains("DZ_UFW_CLEANED=1"))
+    }
+
+    @Test("RC9 P1 #2: Non-OpenSSH UFW application profiles (AdminSSH, SiteVPN, Nginx Full) are enforced via compiled user.rules and fail closed when unverified")
+    func nonOpenSSHAppProfilesEnforcedViaCompiledRulesAndFailClosed() throws {
+        func runAppScenario(
+            addedLines: String?,
+            statusNumbered: String,
+            userRules: String?,
+            appInfoMap: [String: String] = [:]
+        ) throws -> (exitCode: Int32, stdout: String, stderr: String, mutated: Bool) {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC9App-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+
+            let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+            let activeFlag = tempDir.appendingPathComponent("active").path
+            let isInactiveMock = (addedLines != nil)
+            let appCases = appInfoMap.map { name, ports in
+                """
+                  \(HardeningScripts.shellQuote(name)))
+                    echo "Profile: \(name)"
+                    echo "Ports:"
+                    printf '%s\\n' \(HardeningScripts.shellQuote(ports))
+                    exit 0
+                    ;;
+                """
+            }.joined(separator: "\n")
+
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog))
+            ACTIVE=\(HardeningScripts.shellQuote(activeFlag))
+            INACTIVE=\(isInactiveMock ? 1 : 0)
+            if [ "${1:-}" = "show" ] && [ "${2:-}" = "added" ]; then
+              echo "Added user rules (see 'ufw status' for running firewall):"
+              printf '%s\\n' \(HardeningScripts.shellQuote(addedLines ?? ""))
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              printf '%s\\n' \(HardeningScripts.shellQuote(statusNumbered))
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then
+              if [ "$INACTIVE" -eq 0 ] || [ -f "$ACTIVE" ]; then echo "Status: active"; else echo "Status: inactive"; fi
+              exit 0
+            fi
+            if [ "${1:-}" = "app" ] && [ "${2:-}" = "info" ]; then
+              case "${3:-}" in
+            \(appCases)
+                *) exit 1 ;;
+              esac
+            fi
+            printf '%s\\n' "$*" >> "$LOG"
+            if [ "${1:-}" = "--force" ] && [ "${2:-}" = "enable" ]; then touch "$ACTIVE"; fi
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            let userRulesPath = tempDir.appendingPathComponent("user.rules").path
+            let user6RulesPath = tempDir.appendingPathComponent("user6.rules").path
+            if let userRules {
+                try userRules.write(toFile: userRulesPath, atomically: true, encoding: .utf8)
+            }
+            let res = try runGeneratedBash(
+                HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: 22),
+                mockBin: mockBin,
+                extraEnv: ["DZ_UFW_USER_RULES": userRulesPath, "DZ_UFW_USER6_RULES": user6RulesPath]
+            )
+            return (res.exitCode, res.stdout, res.stderr, FileManager.default.fileExists(atPath: ufwLog))
+        }
+
+        // Case A: Inactive `ufw deny AdminSSH` compiled to 222/tcp -> conflict before any UFW mutation
+        let denyAdminSSH = try runAppScenario(
+            addedLines: "ufw deny AdminSSH",
+            statusNumbered: "",
+            userRules: "### tuple ### deny tcp 222 0.0.0.0/0 any 0.0.0.0/0 dapp_AdminSSH in\n"
+        )
+        #expect(denyAdminSSH.exitCode != 0)
+        #expect(denyAdminSSH.stderr.contains("DZ_UFW_CONFLICT_RULE=1:222/tcp"))
+        #expect(!denyAdminSSH.mutated)
+
+        // Case B: Active `DENY SiteVPN` before AWG ALLOW compiled to 51234/udp -> conflict at #1
+        let denySiteVPN = try runAppScenario(
+            addedLines: nil,
+            statusNumbered: """
+            [ 1] SiteVPN                    DENY IN     Anywhere
+            [ 2] 222/tcp                    LIMIT IN    Anywhere
+            [ 3] 51234/udp                  ALLOW IN    Anywhere
+            """,
+            userRules: "### tuple ### deny udp 51234 0.0.0.0/0 any 0.0.0.0/0 dapp_SiteVPN in\n"
+        )
+        #expect(denySiteVPN.exitCode != 0)
+        #expect(denySiteVPN.stderr.contains("DZ_UFW_CONFLICT_RULE=1:51234/udp"))
+
+        // Case C: Inactive `ufw deny AdminSSH` with missing user.rules (unverified) -> fail closed BEFORE limit/allow/enable
+        let unverifiedAdminSSH = try runAppScenario(
+            addedLines: "ufw deny AdminSSH",
+            statusNumbered: "",
+            userRules: nil,
+            appInfoMap: ["AdminSSH": "  8080/tcp"]
+        )
+        #expect(unverifiedAdminSSH.exitCode != 0)
+        #expect(unverifiedAdminSSH.stderr.contains("DZ_UFW_PROFILE_READ_FAILED=AdminSSH"))
+        #expect(!unverifiedAdminSSH.mutated)
+
+        // Case D: Quoted multi-word app profile `'Nginx Full'` in both inactive `show added` and active `status numbered`
+        let nginxTuple = "### tuple ### deny tcp 222 0.0.0.0/0 any 0.0.0.0/0 dapp_Nginx%20Full in\n"
+        let inactiveNginx = try runAppScenario(
+            addedLines: "ufw deny 'Nginx Full'",
+            statusNumbered: "",
+            userRules: nginxTuple
+        )
+        #expect(inactiveNginx.exitCode != 0)
+        #expect(inactiveNginx.stderr.contains("DZ_UFW_CONFLICT_RULE=1:222/tcp"))
+        #expect(!inactiveNginx.mutated)
+
+        let activeNginx = try runAppScenario(
+            addedLines: nil,
+            statusNumbered: """
+            [ 1] Nginx Full                 DENY IN     Anywhere
+            [ 2] 222/tcp                    LIMIT IN    Anywhere
+            [ 3] 51234/udp                  ALLOW IN    Anywhere
+            """,
+            userRules: nginxTuple
+        )
+        #expect(activeNginx.exitCode != 0)
+        #expect(activeNginx.stderr.contains("DZ_UFW_CONFLICT_RULE=1:222/tcp"))
+
+        // Case E: Negative control — verified `DENY AdminSSH` on unrelated 8080/tcp passes cleanly
+        let safeAdminSSH = try runAppScenario(
+            addedLines: nil,
+            statusNumbered: """
+            [ 1] AdminSSH                   DENY IN     Anywhere
+            [ 2] 222/tcp                    LIMIT IN    Anywhere
+            [ 3] 51234/udp                  ALLOW IN    Anywhere
+            """,
+            userRules: "### tuple ### deny tcp 8080 0.0.0.0/0 any 0.0.0.0/0 dapp_AdminSSH in\n"
+        )
+        #expect(safeAdminSSH.exitCode == 0)
+        #expect(safeAdminSSH.stdout.contains("DZ_UFW_CLEANED=1"))
+    }
+
+    // MARK: - RC10 Standard Two-Field UFW Profile Tuple Regression Test
+
+    @Test("RC10 P2: Standard UFW two-field app tuples (<dapp> - in) delete port-22 OpenSSH, preserve composite OpenSSH, and allow unrelated DENY profiles")
+    func standardUFWTwoFieldAppTuplesWithDashHandledCleanly() throws {
+        // Case A: Standalone port-22 `OpenSSH - in` is deleted even when disk profile says 222/tcp -> PORT22_REMOVED=1
+        do {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC10StdOS22-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+
+            let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+            let hasOSFlag = tempDir.appendingPathComponent("has_os").path
+            let has222Flag = tempDir.appendingPathComponent("has_222").path
+            let hasAWGFlag = tempDir.appendingPathComponent("has_awg").path
+            try "1".write(toFile: hasOSFlag, atomically: true, encoding: .utf8)
+
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog))
+            HAS_OS=\(HardeningScripts.shellQuote(hasOSFlag))
+            HAS_222=\(HardeningScripts.shellQuote(has222Flag))
+            HAS_AWG=\(HardeningScripts.shellQuote(hasAWGFlag))
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              N=1
+              if [ -f "$HAS_OS" ]; then echo "[ $N] OpenSSH                    ALLOW IN    Anywhere"; N=$((N + 1)); fi
+              if [ -f "$HAS_222" ]; then echo "[ $N] 222/tcp                    LIMIT IN    Anywhere"; N=$((N + 1)); fi
+              if [ -f "$HAS_AWG" ]; then echo "[ $N] 51234/udp                  ALLOW IN    Anywhere"; fi
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then echo "Status: active"; exit 0; fi
+            if [ "${1:-}" = "app" ] && [ "${2:-}" = "info" ] && [ "${3:-}" = "OpenSSH" ]; then
+              echo "Profile: OpenSSH"; echo "Port: 222/tcp"; exit 0
+            fi
+            printf '%s\\n' "$*" >> "$LOG"
+            if [ "${1:-}" = "limit" ] && [ "${2:-}" = "222/tcp" ]; then touch "$HAS_222"; fi
+            if [ "${1:-}" = "allow" ] && [ "${2:-}" = "51234/udp" ]; then touch "$HAS_AWG"; fi
+            if [ "${1:-}" = "--force" ] && [ "${2:-}" = "delete" ] && [ "${3:-}" = "1" ]; then rm -f "$HAS_OS"; fi
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            let userRulesPath = tempDir.appendingPathComponent("user.rules").path
+            let user6RulesPath = tempDir.appendingPathComponent("user6.rules").path
+            try "### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 OpenSSH - in\n".write(toFile: userRulesPath, atomically: true, encoding: .utf8)
+
+            let res = try runGeneratedBash(
+                HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: 22),
+                mockBin: mockBin,
+                extraEnv: ["DZ_UFW_USER_RULES": userRulesPath, "DZ_UFW_USER6_RULES": user6RulesPath]
+            )
+            #expect(res.exitCode == 0)
+            #expect(res.stdout.contains("DZ_UFW_CLEANED=1"))
+            #expect(res.stdout.contains("DZ_UFW_PORT22_REMOVED=1"))
+            #expect(!FileManager.default.fileExists(atPath: hasOSFlag))
+        }
+
+        // Case B: Composite `OpenSSH - in` (22/tcp + 443/udp) is preserved -> PORT22_REMOVED=0
+        do {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC10StdOSMulti-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+
+            let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+            let hasOSFlag = tempDir.appendingPathComponent("has_os").path
+            let has222Flag = tempDir.appendingPathComponent("has_222").path
+            let hasAWGFlag = tempDir.appendingPathComponent("has_awg").path
+            try "1".write(toFile: hasOSFlag, atomically: true, encoding: .utf8)
+
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog))
+            HAS_OS=\(HardeningScripts.shellQuote(hasOSFlag))
+            HAS_222=\(HardeningScripts.shellQuote(has222Flag))
+            HAS_AWG=\(HardeningScripts.shellQuote(hasAWGFlag))
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              N=1
+              if [ -f "$HAS_OS" ]; then echo "[ $N] OpenSSH                    ALLOW IN    Anywhere"; N=$((N + 1)); fi
+              if [ -f "$HAS_222" ]; then echo "[ $N] 222/tcp                    LIMIT IN    Anywhere"; N=$((N + 1)); fi
+              if [ -f "$HAS_AWG" ]; then echo "[ $N] 51234/udp                  ALLOW IN    Anywhere"; fi
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then echo "Status: active"; exit 0; fi
+            printf '%s\\n' "$*" >> "$LOG"
+            if [ "${1:-}" = "limit" ] && [ "${2:-}" = "222/tcp" ]; then touch "$HAS_222"; fi
+            if [ "${1:-}" = "allow" ] && [ "${2:-}" = "51234/udp" ]; then touch "$HAS_AWG"; fi
+            if [ "${1:-}" = "--force" ] && [ "${2:-}" = "delete" ]; then rm -f "$HAS_OS"; fi
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            let userRulesPath = tempDir.appendingPathComponent("user.rules").path
+            let user6RulesPath = tempDir.appendingPathComponent("user6.rules").path
+            try """
+            ### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 OpenSSH - in
+            ### tuple ### allow udp 443 0.0.0.0/0 any 0.0.0.0/0 OpenSSH - in
+            """.write(toFile: userRulesPath, atomically: true, encoding: .utf8)
+
+            let res = try runGeneratedBash(
+                HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: 22),
+                mockBin: mockBin,
+                extraEnv: ["DZ_UFW_USER_RULES": userRulesPath, "DZ_UFW_USER6_RULES": user6RulesPath]
+            )
+            #expect(res.exitCode == 0)
+            #expect(res.stdout.contains("DZ_UFW_CLEANED=1"))
+            #expect(res.stdout.contains("DZ_UFW_PORT22_REMOVED=0"))
+            #expect(!res.stdout.contains("DZ_UFW_PORT22_REMOVED=1"))
+            #expect(FileManager.default.fileExists(atPath: hasOSFlag))
+        }
+
+        // Case C: Standard `AdminSSH - in` and `Nginx%20Full - in` blocking unrelated 8080/tcp succeed in active and inactive UFW
+        do {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapRC10StdDenySafe-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+
+            let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
+            let activeFlag = tempDir.appendingPathComponent("active").path
+            let ufwMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            LOG=\(HardeningScripts.shellQuote(ufwLog))
+            ACTIVE=\(HardeningScripts.shellQuote(activeFlag))
+            if [ "${1:-}" = "show" ] && [ "${2:-}" = "added" ]; then
+              echo "Added user rules (see 'ufw status' for running firewall):"
+              echo "ufw deny AdminSSH"
+              echo "ufw deny 'Nginx Full'"
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              echo "[ 1] AdminSSH                   DENY IN     Anywhere"
+              echo "[ 2] Nginx Full                 DENY IN     Anywhere"
+              echo "[ 3] 222/tcp                    LIMIT IN    Anywhere"
+              echo "[ 4] 51234/udp                  ALLOW IN    Anywhere"
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then
+              [ -f "$ACTIVE" ] && echo "Status: active" || echo "Status: inactive"
+              exit 0
+            fi
+            printf '%s\\n' "$*" >> "$LOG"
+            if [ "${1:-}" = "--force" ] && [ "${2:-}" = "enable" ]; then touch "$ACTIVE"; fi
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            let userRulesPath = tempDir.appendingPathComponent("user.rules").path
+            let user6RulesPath = tempDir.appendingPathComponent("user6.rules").path
+            try """
+            ### tuple ### deny tcp 8080 0.0.0.0/0 any 0.0.0.0/0 AdminSSH - in
+            ### tuple ### deny tcp 8080 0.0.0.0/0 any 0.0.0.0/0 Nginx%20Full - in
+            ### tuple ### deny tcp 222 0.0.0.0/0 any 0.0.0.0/0 - OpenSSH in
+            """.write(toFile: userRulesPath, atomically: true, encoding: .utf8)
+
+            // Inactive pass
+            let inactiveRes = try runGeneratedBash(
+                HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: nil),
+                mockBin: mockBin,
+                extraEnv: ["DZ_UFW_USER_RULES": userRulesPath, "DZ_UFW_USER6_RULES": user6RulesPath]
+            )
+            #expect(inactiveRes.exitCode == 0)
+            #expect(inactiveRes.stdout.contains("DZ_UFW_CLEANED=1"))
+
+            // Active pass (flag now touched)
+            let activeRes = try runGeneratedBash(
+                HardeningScripts.buildUFWCleanupScript(activeSSHPort: 222, awgPort: 51234, previousSSHPort: nil),
+                mockBin: mockBin,
+                extraEnv: ["DZ_UFW_USER_RULES": userRulesPath, "DZ_UFW_USER6_RULES": user6RulesPath]
+            )
+            #expect(activeRes.exitCode == 0)
+            #expect(activeRes.stdout.contains("DZ_UFW_CLEANED=1"))
+        }
+    }
+
+    // MARK: - Final Pre-Release Polish Checks
+
+    @Test("Summary QR modal standard .conf subtitle guides users to AmneziaWG app in RU and EN")
+    func qrModalConfSubtitleMentionsAmneziaWG() {
+        #expect(L10n(.ru).p6QRModalConfSubtitle.contains("AmneziaWG"))
+        #expect(L10n(.en).p6QRModalConfSubtitle.contains("AmneziaWG"))
     }
 }

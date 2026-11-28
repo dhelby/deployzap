@@ -137,13 +137,53 @@ public struct DownloadedClientFiles: Sendable {
             return false
         }
 
-        // Verify the combined IDAT zlib stream decompresses cleanly to Z_STREAM_END within bounded output.
+        var passes: [(rows: Int, bytesPerScanline: Int)] = []
+        if ihdrInterlace == 0 {
+            let bitsPerRow = Int(ihdrWidth) * ihdrChannels * Int(ihdrBitDepth)
+            let bytesPerScanline = 1 + ((bitsPerRow + 7) / 8)
+            passes.append((rows: Int(ihdrHeight), bytesPerScanline: bytesPerScanline))
+        } else {
+            let adam7: [(x0: Int, dx: Int, y0: Int, dy: Int)] = [
+                (0, 8, 0, 8),
+                (4, 8, 0, 8),
+                (0, 4, 4, 8),
+                (2, 4, 0, 4),
+                (0, 2, 2, 4),
+                (1, 2, 0, 2),
+                (0, 1, 1, 2)
+            ]
+            let w = Int(ihdrWidth)
+            let h = Int(ihdrHeight)
+            for p in adam7 {
+                let passW = w > p.x0 ? ((w - 1 - p.x0) / p.dx + 1) : 0
+                let passH = h > p.y0 ? ((h - 1 - p.y0) / p.dy + 1) : 0
+                if passW > 0 && passH > 0 {
+                    let bitsPerRow = passW * ihdrChannels * Int(ihdrBitDepth)
+                    let bytesPerScanline = 1 + ((bitsPerRow + 7) / 8)
+                    passes.append((rows: passH, bytesPerScanline: bytesPerScanline))
+                }
+            }
+        }
+        var expectedRawBytes = 0
+        for pass in passes {
+            let (prod, mulOverflow) = pass.rows.multipliedReportingOverflow(by: pass.bytesPerScanline)
+            guard !mulOverflow else { return false }
+            let (sum, addOverflow) = expectedRawBytes.addingReportingOverflow(prod)
+            guard !addOverflow else { return false }
+            expectedRawBytes = sum
+        }
+        guard expectedRawBytes > 0, expectedRawBytes <= maxInflatedBytes else { return false }
+
+        // Verify the combined IDAT zlib stream decompresses cleanly to Z_STREAM_END with valid per-scanline filter bytes.
         var stream = z_stream()
         let initStatus = inflateInit_(&stream, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
         guard initStatus == Z_OK else { return false }
         defer { inflateEnd(&stream) }
 
         var totalInflated = 0
+        var passIdx = 0
+        var rowInPass = 0
+        var byteInRow = 0
         var scratch = [UInt8](repeating: 0, count: 65536)
         let zlibValid = idatCompressed.withUnsafeBytes { rawBuf -> Bool in
             guard let srcBase = rawBuf.bindMemory(to: Bytef.self).baseAddress else { return false }
@@ -158,11 +198,34 @@ public struct DownloadedClientFiles: Sendable {
                 }
                 let produced = scratch.count - Int(stream.avail_out)
                 totalInflated += produced
-                if totalInflated > maxInflatedBytes {
+                if totalInflated > expectedRawBytes {
                     return false
                 }
+                var cursor = 0
+                while cursor < produced {
+                    guard passIdx < passes.count else { return false }
+                    let rowLen = passes[passIdx].bytesPerScanline
+                    if byteInRow == 0 {
+                        guard scratch[cursor] <= 4 else { return false }
+                    }
+                    let step = min(produced - cursor, rowLen - byteInRow)
+                    cursor += step
+                    byteInRow += step
+                    if byteInRow == rowLen {
+                        byteInRow = 0
+                        rowInPass += 1
+                        if rowInPass == passes[passIdx].rows {
+                            rowInPass = 0
+                            passIdx += 1
+                        }
+                    }
+                }
                 if status == Z_STREAM_END {
-                    return stream.avail_in == 0 && totalInflated > 0
+                    return stream.avail_in == 0
+                        && totalInflated == expectedRawBytes
+                        && passIdx == passes.count
+                        && rowInPass == 0
+                        && byteInRow == 0
                 }
                 if status != Z_OK {
                     return false
@@ -173,13 +236,6 @@ public struct DownloadedClientFiles: Sendable {
             }
         }
         guard zlibValid else { return false }
-
-        if ihdrInterlace == 0 {
-            let bitsPerRow = Int(ihdrWidth) * ihdrChannels * Int(ihdrBitDepth)
-            let bytesPerScanline = 1 + ((bitsPerRow + 7) / 8)
-            let expectedRawBytes = Int(ihdrHeight) * bytesPerScanline
-            guard totalInflated == expectedRawBytes else { return false }
-        }
 
         // Decode with ImageIO to ensure the rendered image matches IHDR dimensions and produces pixel data.
         let sourceOptions: [CFString: Any] = [
@@ -254,6 +310,23 @@ public struct DownloadedClientFiles: Sendable {
 }
 
 public enum LocalExporter {
+    private static func isFileNotFoundError(_ error: Error) -> Bool {
+        if let posixErr = error as? POSIXError, posixErr.code == .ENOENT {
+            return true
+        }
+        let nsErr = error as NSError
+        if nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileNoSuchFileError {
+            return true
+        }
+        if nsErr.domain == NSPOSIXErrorDomain && nsErr.code == ENOENT {
+            return true
+        }
+        if let underlying = nsErr.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isFileNotFoundError(underlying)
+        }
+        return false
+    }
+
     public static func isExportFolderWritable(_ rawPath: String) -> Bool {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
@@ -318,8 +391,16 @@ public enum LocalExporter {
         ufwCleanedPort22: Bool,
         fail2banActive: Bool,
         downloadedClients: [DownloadedClientFiles],
-        renameFile: (String, String) -> Int32
+        renameFile: (String, String) -> Int32,
+        restoreFile: ((String, String) -> Int32)? = nil,
+        removeFile: ((String) throws -> Void)? = nil
     ) throws -> DeploymentResult {
+        let performRestore = restoreFile ?? { src, dst in
+            src.withCString { s in dst.withCString { d in Darwin.rename(s, d) } }
+        }
+        let performRemove: (String) throws -> Void = removeFile ?? { path in
+            try FileManager.default.removeItem(atPath: path)
+        }
         // Pre-validate every requested client artifact before creating or modifying anything on disk.
         for item in downloadedClients {
             try item.validate(saveConf: config.saveConfFiles, saveQRAndVpnURI: config.saveQRAndVpnURI)
@@ -333,9 +414,12 @@ public enum LocalExporter {
         let stagingURL = baseURL.appendingPathComponent(".deployzap-staging-\(UUID().uuidString)", isDirectory: true)
         try SecureFileWriter.ensurePrivateDirectory(at: stagingURL, strictIfExisting: true)
         var commitSucceeded = false
+        var preserveStaging = false
         defer {
-            try? fm.removeItem(at: stagingURL)
-            if !commitSucceeded && !baseExisted,
+            if !preserveStaging {
+                try? fm.removeItem(at: stagingURL)
+            }
+            if !commitSucceeded && !baseExisted && !preserveStaging,
                let remaining = try? fm.contentsOfDirectory(atPath: baseURL.path),
                remaining.isEmpty {
                 try? fm.removeItem(at: baseURL)
@@ -432,13 +516,51 @@ public enum LocalExporter {
             accessFilePath = finalAccessURL.path
         }
 
-        // All files staged cleanly — commit atomically into destination folder with full rollback on error.
+        // All files staged cleanly — validate destination types first, then commit atomically with full rollback on error.
+        func lstatMode(atPath path: String) throws -> mode_t? {
+            var st = stat()
+            if path.withCString({ Darwin.lstat($0, &st) }) == 0 {
+                return st.st_mode & S_IFMT
+            }
+            if errno == ENOENT {
+                return nil
+            }
+            throw SecureFileError.destinationNotRegularFile(path: path)
+        }
+
+        func verifyDestinationDir(_ dir: URL) throws {
+            if let mode = try lstatMode(atPath: dir.path), mode != S_IFDIR {
+                throw SecureFileError.destinationNotRegularFile(path: dir.path)
+            }
+        }
+
+        func verifyDestinationRegularFile(_ dst: URL) throws {
+            if let mode = try lstatMode(atPath: dst.path), mode != S_IFREG {
+                throw SecureFileError.destinationNotRegularFile(path: dst.path)
+            }
+        }
+
+        if writeClientFiles {
+            try verifyDestinationDir(finalClientsDir)
+            for folder in stagedDeviceFolders {
+                let dstDeviceDir = finalClientsDir.appendingPathComponent(folder.name, isDirectory: true)
+                try verifyDestinationDir(dstDeviceDir)
+                for filename in folder.files {
+                    try verifyDestinationRegularFile(dstDeviceDir.appendingPathComponent(filename))
+                }
+            }
+        }
+        if config.saveServerAccessFile {
+            try verifyDestinationRegularFile(baseURL.appendingPathComponent("server-access.txt"))
+        }
+
         let rollbackURL = stagingURL.appendingPathComponent(".rollback", isDirectory: true)
         try SecureFileWriter.ensurePrivateDirectory(at: rollbackURL)
 
         var committed: [(dst: URL, backup: URL?)] = []
         var createdDirs: [URL] = []
         var backupCounter = 0
+        var partialCommitRestoreFailed = false
 
         func ensureTrackedDir(_ dir: URL) throws {
             let existed = fm.fileExists(atPath: dir.path)
@@ -450,7 +572,10 @@ public enum LocalExporter {
 
         func commitStagedFile(src: URL, dst: URL) throws {
             var backupURL: URL?
-            if fm.fileExists(atPath: dst.path) {
+            if let mode = try lstatMode(atPath: dst.path) {
+                guard mode == S_IFREG else {
+                    throw SecureFileError.destinationNotRegularFile(path: dst.path)
+                }
                 backupCounter += 1
                 let bak = rollbackURL.appendingPathComponent("bak_\(backupCounter)_\(dst.lastPathComponent)")
                 let bakRC = bak.path.withCString { b in
@@ -466,8 +591,8 @@ public enum LocalExporter {
             guard rc == 0 else {
                 let errCode = errno
                 if let bak = backupURL {
-                    _ = bak.path.withCString { b in
-                        dst.path.withCString { d in Darwin.rename(b, d) }
+                    if performRestore(bak.path, dst.path) != 0 {
+                        partialCommitRestoreFailed = true
                     }
                 }
                 throw SecureFileError.renameFailed(path: dst.path, errnoValue: errCode)
@@ -496,11 +621,21 @@ public enum LocalExporter {
                 try commitStagedFile(src: srcAccess, dst: dstAccess)
             }
         } catch {
+            var anyRestoreFailed = partialCommitRestoreFailed
+            var leftoverPaths: [String] = []
             for entry in committed.reversed() {
-                try? fm.removeItem(at: entry.dst)
+                var removedDst = true
+                do {
+                    try performRemove(entry.dst.path)
+                } catch {
+                    if !Self.isFileNotFoundError(error) {
+                        removedDst = false
+                        leftoverPaths.append(entry.dst.path)
+                    }
+                }
                 if let bak = entry.backup {
-                    _ = bak.path.withCString { b in
-                        entry.dst.path.withCString { d in Darwin.rename(b, d) }
+                    if !removedDst || performRestore(bak.path, entry.dst.path) != 0 {
+                        anyRestoreFailed = true
                     }
                 }
             }
@@ -508,6 +643,32 @@ public enum LocalExporter {
                 if let contents = try? fm.contentsOfDirectory(atPath: dir.path), contents.isEmpty {
                     try? fm.removeItem(at: dir)
                 }
+            }
+            if anyRestoreFailed || !leftoverPaths.isEmpty {
+                let underlyingErrno: Int32
+                if case SecureFileError.renameFailed(_, let code) = error {
+                    underlyingErrno = code
+                } else {
+                    underlyingErrno = errno
+                }
+                var preservedBackupPath: String? = nil
+                if anyRestoreFailed {
+                    let recoveryDir = baseURL.appendingPathComponent("deployzap-rollback-backup-\(UUID().uuidString.prefix(8))", isDirectory: true)
+                    let moved = rollbackURL.path.withCString { src in
+                        recoveryDir.path.withCString { dst in Darwin.rename(src, dst) }
+                    } == 0
+                    let preservedURL = moved ? recoveryDir : rollbackURL
+                    if !moved {
+                        preserveStaging = true
+                    }
+                    _ = Darwin.chmod(preservedURL.path, 0o700)
+                    preservedBackupPath = preservedURL.path
+                }
+                throw SecureFileError.rollbackIncomplete(
+                    backupPath: preservedBackupPath,
+                    leftoverPaths: leftoverPaths,
+                    errnoValue: underlyingErrno
+                )
             }
             throw error
         }
@@ -567,6 +728,19 @@ public enum LocalExporter {
         )
         let exclusionsLine = extraExclusions.isEmpty ? "127.0.0.1/8, ::1" : "127.0.0.1/8, ::1, \(extraExclusions)"
 
+        let ufwPort22RU: String
+        let ufwPort22EN: String
+        if ufwCleanedPort22 {
+            ufwPort22RU = "Удалён"
+            ufwPort22EN = "Removed"
+        } else if finalSSHPort != 22 {
+            ufwPort22RU = "Удаление не подтверждено (проверьте UFW)"
+            ufwPort22EN = "Removal unconfirmed (check UFW)"
+        } else {
+            ufwPort22RU = "Без изменений (порт 22 активен)"
+            ufwPort22EN = "Unchanged (port 22 active)"
+        }
+
         if language == .ru {
             return """
             ============================================================
@@ -589,7 +763,7 @@ public enum LocalExporter {
             DNS клиентов:     \(config.clientDNS)
 
             [ЗАЩИТА (UFW + FAIL2BAN)]
-            UFW порт 22:      \(ufwCleanedPort22 ? "Удалён" : "Без изменений (порт 22 активен)")
+            UFW порт 22:      \(ufwPort22RU)
             Fail2ban:         \(fail2banActive ? "Активен (/etc/fail2ban/jail.local)" : "Проверьте статус")
             Правило бана:     \(config.fail2banBanTime) через UFW после \(config.fail2banMaxRetry) ошибок за \(config.fail2banFindTime)
             Исключения:       \(exclusionsLine)
@@ -621,7 +795,7 @@ public enum LocalExporter {
             Client DNS:       \(config.clientDNS)
 
             [SECURITY (UFW + FAIL2BAN)]
-            UFW Port 22:      \(ufwCleanedPort22 ? "Removed" : "Unchanged (port 22 active)")
+            UFW Port 22:      \(ufwPort22EN)
             Fail2ban:         \(fail2banActive ? "Active (/etc/fail2ban/jail.local)" : "Check status")
             Ban Policy:       \(config.fail2banBanTime) via UFW after \(config.fail2banMaxRetry) failures in \(config.fail2banFindTime)
             Exclusions:       \(exclusionsLine)

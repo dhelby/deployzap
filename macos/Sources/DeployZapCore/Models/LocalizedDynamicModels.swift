@@ -37,6 +37,8 @@ public enum UserFacingError: Equatable, Sendable, Error {
     case clientStateMismatch(clientName: String)
     case exportFilesMissing(clientName: String)
     case localExportFailed(path: String)
+    case localExportDestinationConflict(path: String)
+    case localExportRollbackFailed(path: String, backupPath: String?, leftoverPaths: [String])
     case unsupportedOS(String)
     case invalidConfiguration
     case cancelled
@@ -187,4 +189,5 @@ public enum LogMessage: Equatable, Sendable {
     case allFilesSavedLocally
     case rebootVerified(rebootNumber: Int)
     case historyPersistenceWarning(String)
+    case sessionLogWriteWarning(String)
 }

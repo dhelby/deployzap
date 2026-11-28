@@ -56,18 +56,15 @@ struct RootWizardView: View {
             Spacer().frame(height: 24)
 
             // Brand Header
-            HStack(spacing: 10) {
-                DZBrandMark(size: 34)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("DeployZap")
-                        .font(DZFont.heroTitle)
-                    Text(verbatim: "AWG \(vm.displayedAWGProtocolVersion)")
-                        .font(DZFont.microMonoSemibold)
-                        .foregroundStyle(DZTheme.accent(for: scheme))
-                }
+            HStack(alignment: .center, spacing: 8) {
+                DZBrandMark(size: 40)
+                Text("DeployZap")
+                    .font(DZFont.brandTitle)
+                    .tracking(-0.2)
+                    .lineLimit(1)
                 Spacer()
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 8)
             .padding(.bottom, 16)
 
             // Vertical Stepper (Steps 0-6)

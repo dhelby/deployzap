@@ -5,9 +5,10 @@ import CoreImage
 import CoreImage.CIFilterBuiltins
 import DeployZapCore
 
-/// Strict 6-size integer typography scale (`22 / 16 / 14 / 13 / 12 / 11 pt`) for Pure Tahoe Glass v2.
+/// Typography scale (`19 brand / 22 / 16 / 14 / 13 / 12 / 11 pt`) for Pure Tahoe Glass v2.
 public enum DZFont {
     public static let pageTitle: Font = .system(size: 22, weight: .bold)
+    public static let brandTitle: Font = .system(size: 19, weight: .bold)
     public static let heroTitle: Font = .system(size: 16, weight: .bold)
     public static let heroMono: Font = .system(size: 16, weight: .bold, design: .monospaced)
     public static let cardTitle: Font = .system(size: 14, weight: .semibold)
@@ -180,30 +181,54 @@ public struct DZAmbientCanvasBackground: View {
     }
 }
 
+@MainActor
+private enum DZAppIconAsset {
+    static let image: NSImage? = {
+        if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let img = NSImage(contentsOf: iconURL) {
+            return img
+        }
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            return NSApplication.shared.applicationIconImage
+        }
+        return nil
+    }()
+}
+
 public struct DZBrandMark: View {
     @Environment(\.colorScheme) private var scheme
     public let size: CGFloat
 
-    public init(size: CGFloat = 34) {
+    public init(size: CGFloat = 40) {
         self.size = size
     }
 
     public var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: size * 0.30, style: .continuous)
-                .fill(DZTheme.accentGradient(for: scheme))
-                .overlay(
+        Group {
+            if let icon = DZAppIconAsset.image {
+                Image(nsImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .antialiased(true)
+                    .aspectRatio(contentMode: .fit)
+            } else {
+                ZStack {
                     RoundedRectangle(cornerRadius: size * 0.30, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.75)
-                )
-                .shadow(color: DZTheme.accent(for: scheme).opacity(0.36), radius: size * 0.24, y: size * 0.10)
-            ZStack {
-                Image(systemName: "shield.fill")
-                    .font(.system(size: size * 0.56, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.24))
-                Image(systemName: "bolt.fill")
-                    .font(.system(size: size * 0.44, weight: .bold))
-                    .foregroundStyle(.white)
+                        .fill(DZTheme.accentGradient(for: scheme))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: size * 0.30, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.75)
+                        )
+                        .shadow(color: DZTheme.accent(for: scheme).opacity(0.36), radius: size * 0.24, y: size * 0.10)
+                    ZStack {
+                        Image(systemName: "shield.fill")
+                            .font(.system(size: size * 0.56, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.24))
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: size * 0.44, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
+                }
             }
         }
         .frame(width: size, height: size)

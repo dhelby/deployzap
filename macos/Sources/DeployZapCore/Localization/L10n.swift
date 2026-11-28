@@ -656,6 +656,9 @@ public struct L10n: Sendable {
     public var p6UFWPort22Removed: String {
         isRU ? "Порт 22 закрыт" : "Port 22 closed"
     }
+    public var p6UFWPort22Unconfirmed: String {
+        isRU ? "Порт 22: проверьте UFW" : "Port 22: check UFW"
+    }
     public var p6UFWPort22Kept: String {
         isRU ? "SSH защищён файрволом" : "SSH protected by firewall"
     }
@@ -674,8 +677,8 @@ public struct L10n: Sendable {
     }
     public var p6QRModalConfSubtitle: String {
         isRU
-            ? "Отсканируйте для импорта стандартного .conf профиля"
-            : "Scan to import the standard .conf profile"
+            ? "Отсканируйте в приложении AmneziaWG"
+            : "Scan with the AmneziaWG app"
     }
     public var p6NoResultTitle: String {
         isRU ? "Итоги установки недоступны" : "Deployment Summary Unavailable"
@@ -1113,6 +1116,23 @@ public struct L10n: Sendable {
             return isRU
                 ? "Не удалось сохранить файлы в \(path) — проверьте права доступа папки в macOS"
                 : "Failed to save files to \(path) — check macOS folder permissions"
+        case .localExportDestinationConflict(let path):
+            return isRU
+                ? "Невозможно экспортировать файлы: путь \(path) уже занят каталогом или несовместимым объектом"
+                : "Cannot export files: destination path \(path) is already occupied by a directory or non-regular entry"
+        case .localExportRollbackFailed(let path, let backupPath, let leftoverPaths):
+            var details: [String] = []
+            if let backupPath {
+                details.append(isRU ? "резервные копии сохранены в \(backupPath)" : "backups preserved at \(backupPath)")
+            }
+            if !leftoverPaths.isEmpty {
+                let list = leftoverPaths.joined(separator: ", ")
+                details.append(isRU ? "оставшиеся файлы: \(list)" : "leftover files: \(list)")
+            }
+            let suffix = details.isEmpty ? "" : " — " + details.joined(separator: "; ")
+            return isRU
+                ? "Ошибка сохранения файлов в \(path), и откат завершился не полностью\(suffix)"
+                : "Failed to save files to \(path) and rollback was incomplete\(suffix)"
         case .unsupportedOS(let os):
             return isRU
                 ? "Неподдерживаемая ОС: \(os) — нужна Ubuntu 24.04 или 26.04"
@@ -1312,6 +1332,10 @@ public struct L10n: Sendable {
             return isRU
                 ? "Предупреждение: не удалось сохранить историю на диск (\(detail)) — после закрытия приложения этот этап может быть недоступен для продолжения."
                 : "Warning: failed to save history to disk (\(detail)) — this stage may not be available to resume after closing the app."
+        case .sessionLogWriteWarning(let detail):
+            return isRU
+                ? "Предупреждение: не удалось записать журнал сеанса на диск (\(detail))."
+                : "Warning: failed to write the session log to disk (\(detail))."
         }
     }
 
