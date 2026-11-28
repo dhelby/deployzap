@@ -8,21 +8,40 @@ Built with **Swift 6**, **SwiftUI**, and macOS Liquid Glass, DeployZap automates
 
 ## Screenshots
 
-| Step 0 · Welcome | Step 1 · Server Connection |
-| :---: | :---: |
-| ![Welcome](assets/screenshots/01-welcome.png) | ![Server Connection](assets/screenshots/02-server-connection.png) |
-
-| Step 2 · SSH Hardening | Step 3 · VPN & Fail2ban |
-| :---: | :---: |
-| ![SSH Hardening](assets/screenshots/03-ssh-hardening.png) | ![VPN & Fail2ban](assets/screenshots/04-vpn-firewall.png) |
-
-| Step 4 · Devices & Export | Step 5 · Automated Deployment |
-| :---: | :---: |
-| ![Devices & Export](assets/screenshots/05-devices-export.png) | ![Deployment Pipeline](assets/screenshots/06-deployment.png) |
-
-| Step 6 · Server Ready | AmneziaWG QR Modal |
-| :---: | :---: |
-| ![Server Ready](assets/screenshots/07-server-ready.png) | ![QR Modal](assets/screenshots/08-qr-modal.png) |
+<table>
+  <tr>
+    <th width="50%" align="center">Step 0 · Welcome</th>
+    <th width="50%" align="center">Step 1 · Server Connection</th>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="assets/screenshots/01-welcome.png" alt="Welcome" width="440"></td>
+    <td width="50%" align="center"><img src="assets/screenshots/02-server-connection.png" alt="Server Connection" width="440"></td>
+  </tr>
+  <tr>
+    <th width="50%" align="center">Step 2 · SSH Hardening</th>
+    <th width="50%" align="center">Step 3 · VPN &amp; Fail2ban</th>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="assets/screenshots/03-ssh-hardening.png" alt="SSH Hardening" width="440"></td>
+    <td width="50%" align="center"><img src="assets/screenshots/04-vpn-firewall.png" alt="VPN &amp; Fail2ban" width="440"></td>
+  </tr>
+  <tr>
+    <th width="50%" align="center">Step 4 · Devices &amp; Export</th>
+    <th width="50%" align="center">Step 5 · Automated Deployment</th>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="assets/screenshots/05-devices-export.png" alt="Devices &amp; Export" width="440"></td>
+    <td width="50%" align="center"><img src="assets/screenshots/06-deployment.png" alt="Deployment Pipeline" width="440"></td>
+  </tr>
+  <tr>
+    <th width="50%" align="center">Step 6 · Server Ready</th>
+    <th width="50%" align="center">AmneziaWG QR Modal</th>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="assets/screenshots/07-server-ready.png" alt="Server Ready" width="440"></td>
+    <td width="50%" align="center"><img src="assets/screenshots/08-qr-modal.png" alt="QR Modal" width="440"></td>
+  </tr>
+</table>
 
 ---
 
