@@ -6,6 +6,26 @@ Built with **Swift 6**, **SwiftUI**, and macOS Liquid Glass, DeployZap automates
 
 ---
 
+## Screenshots
+
+| Step 0 · Welcome | Step 1 · Server Connection |
+| :---: | :---: |
+| ![Welcome](assets/screenshots/01-welcome.png) | ![Server Connection](assets/screenshots/02-server-connection.png) |
+
+| Step 2 · SSH Hardening | Step 3 · VPN & Fail2ban |
+| :---: | :---: |
+| ![SSH Hardening](assets/screenshots/03-ssh-hardening.png) | ![VPN & Fail2ban](assets/screenshots/04-vpn-firewall.png) |
+
+| Step 4 · Devices & Export | Step 5 · Automated Deployment |
+| :---: | :---: |
+| ![Devices & Export](assets/screenshots/05-devices-export.png) | ![Deployment Pipeline](assets/screenshots/06-deployment.png) |
+
+| Step 6 · Server Ready | AmneziaWG QR Modal |
+| :---: | :---: |
+| ![Server Ready](assets/screenshots/07-server-ready.png) | ![QR Modal](assets/screenshots/08-qr-modal.png) |
+
+---
+
 ## Features
 
 - **7-Step Native macOS Wizard (Steps 0–6)**
