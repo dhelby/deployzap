@@ -2,7 +2,7 @@
 
 **A native macOS 26+ (Apple Silicon) setup wizard for hardening a fresh Ubuntu 24.04 / 26.04 LTS VPS and deploying an [AmneziaWG](https://bivlked.github.io/amneziawg-installer/) VPN server end-to-end.**
 
-Built with **Swift 6**, **SwiftUI**, and macOS Liquid Glass, DeployZap automates the full server setup pipeline — from SSH hardening and cryptographically verified installation across mandatory reboots to firewall auditing, Fail2ban setup, and local client profile export — without leaving passwords on disk.
+Built with **Swift 6**, **SwiftUI**, and macOS Liquid Glass (with **APCA** `SAPC 0.0.98G-4g` contrast calibration), DeployZap automates the full server setup pipeline — from SSH hardening and cryptographically verified installation across mandatory reboots to firewall auditing, Fail2ban setup, and local client profile export — without leaving passwords on disk.
 
 ---
 
@@ -10,31 +10,31 @@ Built with **Swift 6**, **SwiftUI**, and macOS Liquid Glass, DeployZap automates
 
 <table>
   <tr>
-    <th width="50%" align="center">Step 0 · Welcome</th>
-    <th width="50%" align="center">Step 1 · Server Connection</th>
+    <th width="50%" align="center">Step 1 · Welcome</th>
+    <th width="50%" align="center">Step 2 · Server Connection</th>
   </tr>
   <tr>
     <td width="50%" align="center"><img src="assets/screenshots/01-welcome.png" alt="Welcome" width="440"></td>
     <td width="50%" align="center"><img src="assets/screenshots/02-server-connection.png" alt="Server Connection" width="440"></td>
   </tr>
   <tr>
-    <th width="50%" align="center">Step 2 · SSH Hardening</th>
-    <th width="50%" align="center">Step 3 · VPN &amp; Fail2ban</th>
+    <th width="50%" align="center">Step 3 · SSH Hardening</th>
+    <th width="50%" align="center">Step 4 · VPN &amp; Fail2ban</th>
   </tr>
   <tr>
     <td width="50%" align="center"><img src="assets/screenshots/03-ssh-hardening.png" alt="SSH Hardening" width="440"></td>
     <td width="50%" align="center"><img src="assets/screenshots/04-vpn-firewall.png" alt="VPN &amp; Fail2ban" width="440"></td>
   </tr>
   <tr>
-    <th width="50%" align="center">Step 4 · Devices &amp; Export</th>
-    <th width="50%" align="center">Step 5 · Automated Deployment</th>
+    <th width="50%" align="center">Step 5 · Devices &amp; Export</th>
+    <th width="50%" align="center">Step 6 · Automated Deployment</th>
   </tr>
   <tr>
     <td width="50%" align="center"><img src="assets/screenshots/05-devices-export.png" alt="Devices &amp; Export" width="440"></td>
     <td width="50%" align="center"><img src="assets/screenshots/06-deployment.png" alt="Deployment Pipeline" width="440"></td>
   </tr>
   <tr>
-    <th width="50%" align="center">Step 6 · Server Ready</th>
+    <th width="50%" align="center">Step 7 · Server Ready</th>
     <th width="50%" align="center">AmneziaWG QR Modal</th>
   </tr>
   <tr>
@@ -47,8 +47,8 @@ Built with **Swift 6**, **SwiftUI**, and macOS Liquid Glass, DeployZap automates
 
 ## Features
 
-- **7-Step Native macOS Wizard (Steps 0–6)**
-  - Clean Liquid Glass interface with Light, Dark, and System appearance support.
+- **7-Step Native macOS Wizard (Steps 1–7)**
+  - Clean Liquid Glass interface with **APCA (`SAPC 0.0.98G-4g`)** calibrated contrast across Light, Dark, and System appearances, plus automatic opaque high-contrast fallbacks when macOS **Reduce Transparency** or **Increase Contrast** is enabled.
   - Automatic **English / Russian** localization based on macOS locale with instant in-app switching.
 - **SSH Preflight, TOFU Pinning & Existing-Install Detection**
   - Uses an isolated, app-local `known_hosts` file (`0600`) with strict Trust-On-First-Use verification and automatic host-key migration when the SSH port changes.
@@ -56,16 +56,16 @@ Built with **Swift 6**, **SwiftUI**, and macOS Liquid Glass, DeployZap automates
   - Built-in one-click cleanup creates and verifies a `0600` backup archive (configs, keys, and Docker container payloads) before deleting any files or containers.
 - **Safe VPS Hardening**
   - Optional root password generation and rotation via `chpasswd` over `stdin` (never passed in command-line arguments or written to logs), with quick copy controls before deployment starts.
-  - **Two-phase SSH port migration** with Ubuntu `systemd` `ssh.socket` support: prechecks port availability, opens dual-listen on old + new ports, verifies reachability from your Mac, and automatically rolls back in-session if anything fails or an upstream firewall blocks the new port.
+  - **Two-phase SSH port migration** with Ubuntu `systemd` `ssh.socket` support, root-only migration locking, fail-closed single-snapshot `ss` socket verification, and safe watchdog auto-rollback if reachability checks fail or an upstream firewall blocks the new port.
 - **Verified & Resumable AmneziaWG Installation**
   - Downloads `releases/latest` of [`bivlked/amneziawg-installer`](https://github.com/bivlked/amneziawg-installer) and verifies its detached **`minisign` signature** natively on macOS (`CryptoKit` Ed25519 + BLAKE2b-512) before execution.
   - Configures resilient APT defaults with automatic retries for transient repository errors (e.g. HTTP `503`), enforces both mandatory VPS reboots via persistent `/proc/sys/kernel/random/boot_id` tracking, and supports resuming interrupted runs from host-bound server history (up to 5 servers, passwords stripped before saving).
 - **Turnkey Post-Install Hardening**
-  - Removes default bundled client profiles (`my_laptop`, `my_phone`).
+  - Fail-closed removal of default bundled client profiles (`my_laptop`, `my_phone`) verified against live server peers.
   - Audits active UFW rules in first-match order (single ports, port lists, ranges, `OpenSSH` profile, IPv4 & IPv6) and prunes stale `22/tcp` / old SSH rules while preserving user-defined bans and policies.
   - Configures `/etc/fail2ban/jail.local` with UFW ban actions (default: `1y` ban after `2` failed attempts in `2h`) and whitelists the AmneziaWG subnet, your Mac's public IPv4, and any custom IPs.
 - **100% Local Client Export (`chmod 0600`)**
-  - Creates profiles for your chosen devices (**iPhone / iPad**, **Android**, **macOS**, **Windows**, **Router**) and exports `.conf` files, `vpn://` URIs, and QR code PNGs — strictly verified for non-empty configs, valid URIs, and intact PNG/zlib/ImageIO QR images.
+  - Creates profiles with cryptographic client ownership verification (`managed_clients` + `status=created`) for your chosen devices (**iPhone / iPad**, **Android**, **macOS**, **Windows**, **Router**) and exports `.conf` files, `vpn://` URIs, and QR code PNGs — strictly verified for non-empty configs, valid URIs, and intact PNG/zlib/ImageIO QR images.
   - Optionally saves a local `server-access.txt` summary with `0600` permissions in your chosen folder.
 
 ---
