@@ -88,14 +88,40 @@ public extension SSHTransport {
     }
 }
 
+func withAsyncTimeout<T: Sendable>(
+    seconds: Double,
+    timeoutError: @escaping @Sendable () -> Error,
+    operation: @escaping @Sendable () async throws -> T
+) async throws -> T {
+    guard seconds > 0 else {
+        return try await operation()
+    }
+    return try await withThrowingTaskGroup(of: T.self) { group in
+        group.addTask {
+            try await operation()
+        }
+        group.addTask {
+            try await Task.sleep(for: .seconds(seconds))
+            throw timeoutError()
+        }
+        defer { group.cancelAll() }
+        guard let first = try await group.next() else {
+            throw CancellationError()
+        }
+        return first
+    }
+}
+
 /// Thread-safe OpenSSH wrapper using macOS `/usr/bin/ssh` with `SSH_ASKPASS_REQUIRE=force`
 /// and DeployZap's isolated TOFU + strict `known_hosts` store.
 /// Passwords are never exposed in process arguments or logs and temporary helper scripts are wiped immediately.
 public actor SSHService: SSHTransport {
     public let knownHosts: KnownHostsStore
+    private let inspectTimeoutSeconds: Double
 
-    public init(knownHosts: KnownHostsStore = KnownHostsStore()) {
+    public init(knownHosts: KnownHostsStore = KnownHostsStore(), inspectTimeoutSeconds: Double = 25) {
         self.knownHosts = knownHosts
+        self.inspectTimeoutSeconds = inspectTimeoutSeconds
     }
 
     public func hasPinnedHostKey(host: String, port: Int) async throws -> Bool {
@@ -140,6 +166,7 @@ public actor SSHService: SSHTransport {
     ) -> [String] {
         let strictOption = hostKeyPolicy == .acceptNew ? "accept-new" : "yes"
         var args: [String] = [
+            "-4",
             "-F", "/dev/null",
             "-p", String(credentials.port),
             "-o", "BatchMode=no",
@@ -334,12 +361,18 @@ public actor SSHService: SSHTransport {
         let policy: SSHHostKeyPolicy = (allowTrustOnFirstUse && !hasPinned)
             ? .acceptNew
             : .strict
-        let result = try await run(
-            credentials: credentials,
-            command: HardeningScripts.buildInspectionScript(),
-            connectTimeoutSeconds: 12,
-            hostKeyPolicy: policy
-        )
+        let command = HardeningScripts.buildInspectionScript()
+        let result = try await withAsyncTimeout(
+            seconds: inspectTimeoutSeconds,
+            timeoutError: { SSHError.userFacing(.connectionTimeout) }
+        ) {
+            try await self.run(
+                credentials: credentials,
+                command: command,
+                connectTimeoutSeconds: 12,
+                hostKeyPolicy: policy
+            )
+        }
         if result.exitCode != 0 {
             let classified = UserFacingError.classifySSHStderr(
                 result.stderr,
@@ -349,7 +382,11 @@ public actor SSHService: SSHTransport {
             )
             throw SSHError.userFacing(classified, rawDetail: result.stderr)
         }
-        return HardeningScripts.parseInspectionOutput(result.stdout)
+        let inspection = HardeningScripts.parseInspectionOutput(result.stdout)
+        guard inspection.isComplete else {
+            throw SSHError.userFacing(.remoteStateReadFailed(path: "server inspection"), rawDetail: result.stdout)
+        }
+        return inspection
     }
 
     private func createEphemeralAskpassScript() throws -> URL {

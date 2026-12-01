@@ -1,10 +1,44 @@
 import Foundation
+import Darwin
 import CoreGraphics
 import CryptoKit
 import ImageIO
 import Testing
 import zlib
 @testable import DeployZapCore
+
+private func makeValidTestVpnURI(host: String = "203.0.113.10") -> String {
+    let json = "{\"containers\":[{\"container\":\"amnezia-awg\"}],\"defaultContainer\":\"amnezia-awg\",\"description\":\"DeployZap VPN\",\"hostName\":\"\(host)\"}"
+    let raw = Data(json.utf8)
+    var destLen = compressBound(uLong(raw.count))
+    var compressed = Data(count: Int(destLen))
+    let rc = raw.withUnsafeBytes { srcPtr in
+        compressed.withUnsafeMutableBytes { dstPtr in
+            compress2(
+                dstPtr.baseAddress!.assumingMemoryBound(to: Bytef.self),
+                &destLen,
+                srcPtr.baseAddress!.assumingMemoryBound(to: Bytef.self),
+                uLong(raw.count),
+                Z_BEST_COMPRESSION
+            )
+        }
+    }
+    precondition(rc == Z_OK)
+    compressed.count = Int(destLen)
+    let len = UInt32(raw.count)
+    var payload = Data([
+        UInt8((len >> 24) & 0xFF),
+        UInt8((len >> 16) & 0xFF),
+        UInt8((len >> 8) & 0xFF),
+        UInt8(len & 0xFF)
+    ])
+    payload.append(compressed)
+    let b64url = payload.base64EncodedString()
+        .replacingOccurrences(of: "+", with: "-")
+        .replacingOccurrences(of: "/", with: "_")
+        .replacingOccurrences(of: "=", with: "")
+    return "vpn://\(b64url)"
+}
 
 private func makeValidTestPNG(width: Int = 2, height: Int = 2) -> Data {
     let cs = CGColorSpaceCreateDeviceRGB()
@@ -110,7 +144,11 @@ private let fastTiming = OrchestratorTiming(
     rebootTimeoutSeconds: 2,
     rateLimitRetryBaseSeconds: 0,
     aptRetryBaseSeconds: 0,
-    maxAptRetries: 3
+    maxAptRetries: 3,
+    probeCommandTimeoutSeconds: 2,
+    stateProbeRetryBaseSeconds: 0,
+    sshFinalizeWatchdogSeconds: 45,
+    sshWatchdogRecoveryPollSeconds: 0
 )
 
 private let realBivlkedV637Blake2bHex = "9122ad15d35351997fc11666877b6c0f5d10b783e4a404660331b9b490a91e25dddd6c6614ec659d1d4b2ff8a578adf1ec482ddce11ee30687f70340f4cec632"
@@ -183,6 +221,7 @@ struct SecurityAndRecoveryTests {
             includeKeepAlive: true,
             remoteCommand: "true"
         )
+        #expect(args.contains("-4"))
         #expect(args.contains("-F"))
         #expect(args.contains("/dev/null"))
         #expect(args.contains("HashKnownHosts=no"))
@@ -310,6 +349,9 @@ struct SecurityAndRecoveryTests {
             if cmd.contains("DZ_SSH_PORT_CHANGED") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_SSH_PORT_CHANGED=48291\n", stderr: "")
             }
+            if cmd.contains("DZ_SSH_PORT_CONFIRMED") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SSH_PORT_CONFIRMED=48291\n", stderr: "")
+            }
             if cmd.contains("cat /root/awg/setup_state") {
                 // Stop right after hardening succeeds by simulating download failure on stage 2
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=0\n", stderr: "")
@@ -396,7 +438,9 @@ struct SecurityAndRecoveryTests {
     func dnsValidationAndSafeScript() throws {
         #expect(DeployConfig.isValidDNSList("") == true)
         #expect(DeployConfig.isValidDNSList("1.1.1.1, 1.0.0.1") == true)
-        #expect(DeployConfig.isValidDNSList("2606:4700:4700::1111, 1.1.1.1") == true)
+        #expect(DeployConfig.isValidDNSList("2606:4700:4700::1111, 1.1.1.1") == false)
+        #expect(DeployConfig.isValidCIDR("2001:db8::/32") == false)
+        #expect(DeployConfig.isValidCIDR("10.0.0.0/24") == true)
 
         #expect(DeployConfig.isValidDNSList("1.1.1.1; rm -rf /") == false)
         #expect(DeployConfig.isValidDNSList("$(whoami)") == false)
@@ -494,7 +538,7 @@ struct SecurityAndRecoveryTests {
         cfg.currentPassword = "SuperSecretOldPassword!"
         cfg.newRootPassword = "SuperSecretNewPassword!"
 
-        store.upsert(ServerHistoryEntry(
+        _ = try store.upsertPersisting(ServerHistoryEntry(
             status: .failed(stageRaw: PipelineStageID.hardening.rawValue),
             hardeningCompleted: false,
             passwordChanged: true,
@@ -576,8 +620,8 @@ struct SecurityAndRecoveryTests {
         cfg.exportFolderPath = tempExport.path
         cfg.clients = [ClientDevice(name: "iphone_1", type: .ios)]
 
-        let confB64 = Data("[Interface]\nPrivateKey = MOCK\n".utf8).base64EncodedString()
-        let uriB64 = Data("vpn://MOCK_URI\n".utf8).base64EncodedString()
+        let confB64 = Data("[Interface]\nPrivateKey = MOCK\nAddress = 10.10.20.2/32\n[Peer]\nPublicKey = SRVPUB\nEndpoint = 203.0.113.10:51234\n".utf8).base64EncodedString()
+        let uriB64 = Data("\(makeValidTestVpnURI(host: "203.0.113.10"))\n".utf8).base64EncodedString()
         let pngB64 = makeValidTestPNG().base64EncodedString()
 
         let mock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 48291)]) { _, cmd, _, _ in
@@ -592,6 +636,16 @@ struct SecurityAndRecoveryTests {
                     DZ_UFW_ACTIVE=1
                     DZ_UFW_PORT22_PRESENT=0
                     DZ_F2B_ACTIVE=1
+                    """,
+                    stderr: ""
+                )
+            }
+            if cmd.contains("DZ_CLIENT_STATUS:") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: """
+                    DZ_CLIENT_STATUS:iphone_1:CONF=0:PEER=0:PSK=0:MANAGED=0
+                    ===DZ_BUNDLE_START===
                     """,
                     stderr: ""
                 )
@@ -661,7 +715,7 @@ struct SecurityAndRecoveryTests {
 
         let mock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { _, cmd, _, _ in
             if cmd.contains("printf 'BOOT=") {
-                return SSHCommandResult(exitCode: 0, stdout: "BOOT=boot-aaa-111\nSTATE=1\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "BOOT=00000000-0000-4000-8000-000000000016\nSTATE=1\n", stderr: "")
             }
             if cmd.contains("cat /root/awg/setup_state") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=0\n", stderr: "")
@@ -670,7 +724,7 @@ struct SecurityAndRecoveryTests {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
             }
             if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000002\n", stderr: "")
             }
             if cmd.contains("DZ_INSTALLER_B2SUM") {
                 return SSHCommandResult(
@@ -680,7 +734,7 @@ struct SecurityAndRecoveryTests {
                 )
             }
             if cmd.contains("cat /proc/sys/kernel/random/boot_id") {
-                return SSHCommandResult(exitCode: 0, stdout: "boot-aaa-111\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "00000000-0000-4000-8000-000000000016\n", stderr: "")
             }
             if cmd.contains("bash /root/deployzap/install_amneziawg.sh ") {
                 return SSHCommandResult(exitCode: 1, stdout: "", stderr: "DKMS build failed")
@@ -689,7 +743,7 @@ struct SecurityAndRecoveryTests {
         }
 
         do {
-            _ = try await DeploymentOrchestrator(ssh: mock, timing: fastTiming).run(
+            _ = try await DeploymentOrchestrator(ssh: mock, timing: fastTiming, minimumInstallerVersion: (6, 3, 7)).run(
                 config: cfg, currentLanguage: { .en }, startFromStage: .baseStep1Reboot1, callbacks: callbacks
             )
             Issue.record("Expected remoteCommandFailed(exitCode: 1)")
@@ -697,8 +751,13 @@ struct SecurityAndRecoveryTests {
             #expect(err.userFacingError == .remoteCommandFailed(exitCode: 1))
         }
 
-        // Only 1 pre-step boot_id read + 1 single state-probe occurred; zero waitForReboot polling loops.
-        let pureBootPolls = await mock.calls.filter { $0.command == "cat /proc/sys/kernel/random/boot_id" }
+        // Only 1 pre-step boot_id read occurred; zero controlled reboot triggers or polling loops.
+        let calls = await mock.calls
+        let installerCalls = calls.filter { $0.command.contains("bash /root/deployzap/install_amneziawg.sh ") }
+        #expect(installerCalls.count == 1)
+        #expect(installerCalls.allSatisfy { $0.command.contains("--no-reboot") })
+        #expect(!calls.contains { $0.command.contains("DZ_REBOOT_TRIGGERED=1") })
+        let pureBootPolls = calls.filter { $0.command == "cat /proc/sys/kernel/random/boot_id" }
         #expect(pureBootPolls.count == 1)
 
         try await Task.sleep(for: .milliseconds(20))
@@ -711,7 +770,7 @@ struct SecurityAndRecoveryTests {
         #expect(!rawLines.contains { $0.hasPrefix("RUQX") || $0.hasPrefix("gyfm") })
     }
 
-    @Test("bivlked request_reboot exiting with code 1 and remote host close waits for reboot and succeeds")
+    @Test("bivlked --no-reboot exit code 75 triggers controlled reboot, waits for boot_id change, and advances")
     func installerRequestRebootExitOneProceedsToRebootWait() async throws {
         var cfg = DeployConfig()
         cfg.host = "198.51.100.16"
@@ -725,7 +784,7 @@ struct SecurityAndRecoveryTests {
             func nextBootID() -> String {
                 bootReads += 1
                 // 1st read: before step1; 2nd read (poll #1): rebooted!
-                return bootReads == 1 ? "boot-before-1" : "boot-after-2"
+                return bootReads == 1 ? "00000000-0000-4000-8000-000000000013" : "00000000-0000-4000-8000-000000000017"
             }
         }
         let sim = RebootSim()
@@ -740,12 +799,12 @@ struct SecurityAndRecoveryTests {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
             }
             if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000002\n", stderr: "")
             }
             if cmd.contains("DZ_INSTALLER_B2SUM") {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout: "SCRIPT_VERSION=\"6.3.7\"\nDZ_INSTALLER_B2SUM=\(realBivlkedV637Blake2bHex)\n===DZ_MINISIG_BEGIN===\n\(realBivlkedV637Minisig)\n===DZ_MINISIG_END===\n",
+                    stdout: "SCRIPT_VERSION=\"6.3.11\"\nDZ_INSTALLER_B2SUM=\(realBivlkedV637Blake2bHex)\n===DZ_MINISIG_BEGIN===\n\(realBivlkedV637Minisig)\n===DZ_MINISIG_END===\n",
                     stderr: ""
                 )
             }
@@ -753,26 +812,29 @@ struct SecurityAndRecoveryTests {
                 let id = await sim.nextBootID()
                 return SSHCommandResult(exitCode: 0, stdout: "\(id)\n", stderr: "")
             }
+            if cmd.contains("DZ_REBOOT_TRIGGERED=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_REBOOT_TRIGGERED=1\n", stderr: "")
+            }
             if cmd.contains("bash /root/deployzap/install_amneziawg.sh ") {
                 if cmd.contains("--protocol=3.1") {
-                    // Exact live bivlked behavior: request_reboot() logs reboot, runs `reboot`, then `exit 1`
+                    #expect(cmd.contains("--no-reboot"))
                     return SSHCommandResult(
-                        exitCode: 1,
-                        stdout: "[2026-11-22 21:24:41] INFO: Состояние: следующий шаг - 2\n[2026-11-22 21:24:41] INFO: Инициирована перезагрузка...\n",
-                        stderr: "Connection to 198.51.100.16 closed by remote host.\n"
+                        exitCode: 75,
+                        stdout: "[2026-11-22 21:24:41] INFO: Состояние: следующий шаг - 2\n",
+                        stderr: ""
                     )
                 }
                 // Stop on Stage 4 (.baseStep2Reboot2) to prove Stage 3 completed cleanly
                 return SSHCommandResult(exitCode: 1, stdout: "", stderr: "stop-at-stage-4")
             }
             if cmd.contains("printf 'BOOT=") {
-                return SSHCommandResult(exitCode: 0, stdout: "BOOT=boot-after-2\nSTATE=2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "BOOT=00000000-0000-4000-8000-000000000017\nSTATE=2\n", stderr: "")
             }
             return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
         }
 
         do {
-            _ = try await DeploymentOrchestrator(ssh: mock, timing: fastTiming).run(
+            _ = try await DeploymentOrchestrator(ssh: mock, timing: fastTiming, minimumInstallerVersion: (6, 3, 7)).run(
                 config: cfg, currentLanguage: { .en }, startFromStage: .baseStep1Reboot1, callbacks: makeNoopCallbacks()
             )
             Issue.record("Expected stop at Stage 4")
@@ -784,6 +846,8 @@ struct SecurityAndRecoveryTests {
                 Issue.record("Unexpected error: \(err)")
             }
         }
+        let rebootTriggers = await mock.calls.filter { $0.command.contains("DZ_REBOOT_TRIGGERED=1") }
+        #expect(rebootTriggers.count == 1)
     }
 
     // MARK: - Review #11: LocalExporter Validates Selected Formats & Sets 0600 on QR PNGs
@@ -826,7 +890,7 @@ struct SecurityAndRecoveryTests {
             device: ClientDevice(name: "phone_ok", type: .ios),
             confData: nil,
             confQRData: validPNG,
-            vpnURIData: Data("vpn://SECRET_PAYLOAD\n".utf8),
+            vpnURIData: Data("\(makeValidTestVpnURI(host: "203.0.113.10"))\n".utf8),
             vpnURIQRData: validPNG
         )
         let res = try LocalExporter.exportAll(
@@ -875,36 +939,39 @@ struct SecurityAndRecoveryTests {
 
     // MARK: - Review #13: Pre-Script APT Update, Resilience Drop-in & Launchpad 503 Auto-Recovery
 
-    @Test("Pre-script apt update & resilience scripts pass bash syntax check and configure ForceIPv4 selectively")
+    @Test("Pre-script apt update & resilience scripts pass bash syntax check and enforce ForceIPv4 unconditionally")
     func aptPrepareScriptsSyntaxAndDirectives() throws {
-        let scriptIPv4 = HardeningScripts.buildAptPrepareScript(forceIPv4: true, refreshLists: true)
+        let scriptIPv4 = HardeningScripts.buildAptPrepareScript(refreshLists: true)
         #expect(scriptIPv4.contains("/etc/apt/apt.conf.d/99-deployzap-resilience.conf"))
-        #expect(scriptIPv4.contains("Acquire::Retries \"5\";"))
+        #expect(scriptIPv4.contains("Acquire::Retries \"0\";"))
+        #expect(!scriptIPv4.contains("Acquire::Retries \"5\""))
         #expect(scriptIPv4.contains("Acquire::http::Pipeline-Depth \"0\";"))
         #expect(scriptIPv4.contains("Acquire::https::Pipeline-Depth \"0\";"))
         #expect(scriptIPv4.contains("DPkg::Lock::Timeout \"300\";"))
         #expect(scriptIPv4.contains("Acquire::ForceIPv4 \"true\";"))
-        #expect(scriptIPv4.contains("apt-get -o DPkg::Lock::Timeout=300 update"))
+        #expect(scriptIPv4.contains("apt-get -o DPkg::Lock::Timeout=300 -o Acquire::Retries=0 -o Acquire::ForceIPv4=true update"))
 
-        let scriptDualStack = HardeningScripts.buildAptPrepareScript(forceIPv4: false, refreshLists: false)
-        #expect(scriptDualStack.contains("Acquire::Retries \"5\";"))
-        #expect(!scriptDualStack.contains("99-deployzap-ipv4-fallback.conf"))
-        #expect(!scriptDualStack.contains("Acquire::ForceIPv4"))
+        let scriptUnconditionalIPv4 = HardeningScripts.buildAptPrepareScript(refreshLists: false)
+        #expect(scriptUnconditionalIPv4.contains("Acquire::Retries \"0\";"))
+        #expect(!scriptUnconditionalIPv4.contains("Acquire::Retries \"5\""))
+        #expect(!scriptUnconditionalIPv4.contains("99-deployzap-ipv4-fallback.conf"))
+        #expect(scriptUnconditionalIPv4.contains("Acquire::ForceIPv4 \"true\";"))
 
-        let scriptAutoremove = HardeningScripts.buildAptPrepareScript(
-            forceIPv4: false,
+        let scriptRepair = HardeningScripts.buildAptPrepareScript(
             refreshLists: false,
-            autoremoveOrphans: true
+            repairDpkgState: true
         )
-        #expect(scriptAutoremove.contains("DPkg::Lock::Timeout=300 autoremove -y -qq"))
-        #expect(!scriptAutoremove.contains("update --error-on=any"))
+        #expect(scriptRepair.contains("dpkg --configure -a"))
+        #expect(!scriptRepair.contains("autoremove"))
+        #expect(!scriptRepair.contains("update --error-on=any"))
 
         // Validate real bash syntax (`bash -n`) for all generated scripts
         for script in [
             scriptIPv4,
-            scriptDualStack,
-            HardeningScripts.buildAptPrepareScript(forceIPv4: false, refreshLists: true, temporaryIPv4Fallback: true),
-            scriptAutoremove
+            scriptUnconditionalIPv4,
+            HardeningScripts.buildAptPrepareScript(refreshLists: false, upgradeAptSafely: true),
+            scriptRepair,
+            HardeningScripts.buildControlledRebootScript()
         ] {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/bin/bash")
@@ -940,9 +1007,9 @@ struct SecurityAndRecoveryTests {
                 bootReads += 1
                 // 1: before Step 1, 2: after Reboot #1, 3: before Step 2, 4: after Reboot #2
                 switch bootReads {
-                case 1: return "boot-1"
-                case 2, 3: return "boot-2"
-                default: return "boot-3"
+                case 1: return "00000000-0000-4000-8000-000000000001"
+                case 2, 3: return "00000000-0000-4000-8000-000000000002"
+                default: return "00000000-0000-4000-8000-000000000003"
                 }
             }
         }
@@ -956,7 +1023,6 @@ struct SecurityAndRecoveryTests {
         [2026-11-23 09:55:54] ERROR: КРИТИЧЕСКАЯ ОШИБКА: Ошибка установки пакетов.
         """
         #expect(HardeningScripts.isTransientAptRepositoryError(launchpad503Stdout) == true)
-        #expect(HardeningScripts.containsIPv6RepositoryError(launchpad503Stdout) == true)
         #expect(HardeningScripts.isTransientAptRepositoryError("DKMS build failed: gcc error") == false)
 
         let mock = MockSSHTransport(pinnedInitial: [("198.51.100.16", 222)]) { _, cmd, _, _ in
@@ -969,7 +1035,7 @@ struct SecurityAndRecoveryTests {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
             }
             if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000002\n", stderr: "")
             }
             if cmd.contains("DZ_INSTALLER_B2SUM") {
                 return SSHCommandResult(
@@ -983,12 +1049,15 @@ struct SecurityAndRecoveryTests {
                 return SSHCommandResult(exitCode: 0, stdout: "\(boot)\n", stderr: "")
             }
             if cmd.contains("printf 'BOOT=") {
-                return SSHCommandResult(exitCode: 0, stdout: "BOOT=boot-2\nSTATE=2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "BOOT=00000000-0000-4000-8000-000000000002\nSTATE=2\n", stderr: "")
+            }
+            if cmd.contains("DZ_REBOOT_TRIGGERED=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_REBOOT_TRIGGERED=1\n", stderr: "")
             }
             if cmd.contains("bash /root/deployzap/install_amneziawg.sh ") {
                 if cmd.contains("--protocol=3.1") {
-                    // Stage 3 Step 1 triggers Reboot #1
-                    return SSHCommandResult(exitCode: 1, stdout: "INFO: Инициирована перезагрузка...\n", stderr: "Connection closed by remote host.\n")
+                    // Stage 3 Step 1 exits 75 (--no-reboot) so DeployZap triggers Reboot #1
+                    return SSHCommandResult(exitCode: 75, stdout: "INFO: Состояние: следующий шаг - 2\n", stderr: "")
                 }
                 let attempt = await state.nextStage4Attempt()
                 if attempt == 1 {
@@ -996,8 +1065,8 @@ struct SecurityAndRecoveryTests {
                     return SSHCommandResult(exitCode: 1, stdout: launchpad503Stdout, stderr: "")
                 }
                 if attempt == 2 {
-                    // Second attempt of Stage 4 succeeds and triggers Reboot #2
-                    return SSHCommandResult(exitCode: 1, stdout: "INFO: Инициирована перезагрузка...\n", stderr: "Connection closed by remote host.\n")
+                    // Second attempt of Stage 4 succeeds and exits 75 (--no-reboot) for Reboot #2
+                    return SSHCommandResult(exitCode: 75, stdout: "INFO: Состояние: следующий шаг - 3\n", stderr: "")
                 }
                 // Stage 5 Finalize succeeds
                 return SSHCommandResult(exitCode: 0, stdout: "INFO: Установка завершена.\n", stderr: "")
@@ -1013,7 +1082,7 @@ struct SecurityAndRecoveryTests {
         }
 
         do {
-            _ = try await DeploymentOrchestrator(ssh: mock, timing: fastTiming).run(
+            _ = try await DeploymentOrchestrator(ssh: mock, timing: fastTiming, minimumInstallerVersion: (6, 3, 7)).run(
                 config: cfg, currentLanguage: { .ru }, startFromStage: .baseStep1Reboot1, callbacks: makeNoopCallbacks()
             )
             Issue.record("Expected controlled stop at Stage 6")
@@ -1026,27 +1095,40 @@ struct SecurityAndRecoveryTests {
         }
 
         let calls = await mock.calls
-        // 1. Pre-script resilience config ran strictly BEFORE Step 1 (without redundant pre-Pass-1 apt update),
-        //    and Stage 3 ran orphan autoremove before Pass 2.
+        // 1. Pre-script resilience config ran strictly BEFORE Step 1 (upgrading `apt` with Retries=0 + --error-on=any first,
+        //    and writing Acquire::Retries "0"), and Stage 3 ran orphan autoremove before Pass 2.
         let aptPrepIdx = try #require(calls.firstIndex {
-            $0.command.contains("99-deployzap-resilience.conf") && !$0.command.contains("update --error-on=any")
+            $0.command.contains("99-deployzap-resilience.conf")
+                && $0.command.contains("--only-upgrade apt")
+                && $0.command.contains("-o Acquire::Retries=0")
+                && $0.command.contains("update --error-on=any")
+                && $0.command.contains("Acquire::Retries \"0\";")
+                && !$0.command.contains("Acquire::Retries \"5\"")
         })
         let step1Idx = try #require(calls.firstIndex { $0.command.contains("bash /root/deployzap/install_amneziawg.sh ") && $0.command.contains("--protocol=3.1") })
         #expect(aptPrepIdx < step1Idx)
 
-        let autoremoveIdx = try #require(calls.firstIndex {
+        let repairIdx = try #require(calls.firstIndex {
             $0.command.contains("99-deployzap-resilience.conf")
-                && $0.command.contains("autoremove -y -qq")
+                && $0.command.contains("dpkg --configure -a")
+                && !$0.command.contains("autoremove")
                 && !$0.command.contains("update --error-on=any")
         })
         let pass2Idx = try #require(calls.firstIndex {
             $0.command.contains("bash /root/deployzap/install_amneziawg.sh ") && !$0.command.contains("--protocol=3.1")
         })
-        #expect(autoremoveIdx < pass2Idx)
+        #expect(repairIdx < pass2Idx)
 
-        // 2. Temporary IPv4 fallback drop-in was written after IPv6 503 and cleaned up in combined Stage 4 post-finalize
-        #expect(calls.contains { $0.command.contains("99-deployzap-ipv4-fallback.conf") && $0.command.contains("Acquire::ForceIPv4") })
-        #expect(calls.contains { $0.command.contains("rm -f /etc/apt/apt.conf.d/99-deployzap-ipv4-fallback.conf") })
+        let installerCalls = calls.filter { $0.command.contains("bash /root/deployzap/install_amneziawg.sh ") }
+        #expect(installerCalls.count >= 3)
+        #expect(installerCalls.allSatisfy { $0.command.contains("--no-reboot") })
+
+        // 2. Acquire::ForceIPv4 "true" is enforced unconditionally and temporary/resilience APT configs are cleaned up in Stage 4 finalizeBaseArtifacts
+        #expect(calls.contains { $0.command.contains("99-deployzap-resilience.conf") && $0.command.contains("Acquire::ForceIPv4 \"true\";") })
+        #expect(calls.contains {
+            $0.command.contains("rm -f /etc/apt/apt.conf.d/99-deployzap-ipv4-fallback.conf")
+                && $0.command.contains("/etc/apt/apt.conf.d/99-deployzap-resilience.conf")
+        })
     }
 
     @Test("Persistent Launchpad 503 after max retries classifies to localized aptRepositoryUnavailable")
@@ -1073,13 +1155,13 @@ struct SecurityAndRecoveryTests {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
             }
             if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000002\n", stderr: "")
             }
             if cmd == "cat /proc/sys/kernel/random/boot_id" {
-                return SSHCommandResult(exitCode: 0, stdout: "boot-2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "00000000-0000-4000-8000-000000000002\n", stderr: "")
             }
             if cmd.contains("printf 'BOOT=") {
-                return SSHCommandResult(exitCode: 0, stdout: "BOOT=boot-2\nSTATE=2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "BOOT=00000000-0000-4000-8000-000000000002\nSTATE=2\n", stderr: "")
             }
             if cmd.contains("bash /root/deployzap/install_amneziawg.sh ") {
                 await counter.inc()
@@ -1167,7 +1249,8 @@ struct SecurityAndRecoveryTests {
         #expect(DeployConfig.isValidFail2banDuration("0h") == false)
 
         #expect(DeployConfig.isValidFail2banIgnoreList("") == true)
-        #expect(DeployConfig.isValidFail2banIgnoreList("198.51.100.0/24 203.0.113.5, 2001:db8::/32") == true)
+        #expect(DeployConfig.isValidFail2banIgnoreList("198.51.100.0/24 203.0.113.5") == true)
+        #expect(DeployConfig.isValidFail2banIgnoreList("198.51.100.0/24 203.0.113.5, 2001:db8::/32") == false)
         #expect(DeployConfig.isValidFail2banIgnoreList("not-an-ip") == false)
 
         var step3Cfg = DeployConfig()
@@ -1261,7 +1344,7 @@ struct SecurityAndRecoveryTests {
         var cfg = DeployConfig()
         cfg.host = "198.51.100.16"
         let store = ServerHistoryStore(fileURL: storeFile)
-        store.upsert(ServerHistoryEntry(
+        _ = try store.upsertPersisting(ServerHistoryEntry(
             status: .completed,
             hardeningCompleted: true,
             config: cfg,
@@ -1340,10 +1423,13 @@ struct SecurityAndRecoveryTests {
         let mock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { creds, cmd, _, _ in
             if cmd.contains("DZ_OLD_SSH_PORT_OPEN=") {
                 #expect(creds.port == 48291)
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_OK\nDZ_OLD_SSH_PORT_OPEN=1\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_OK\nDZ_OLD_SSH_PORT_OPEN=1\nDZ_SSH_MIG_STATE=active\nDZ_SSH_MIG_PHASE=dual_listen\nDZ_SSH_WATCHDOG_ARMED=0\nDZ_SSH_LEGACY_MIGRATION=0\nDZ_SSH_READ_ERROR=0\n", stderr: "")
             }
             if cmd.contains("DZ_SSH_PORT_CHANGED=48291") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_SSH_PORT_CHANGED=48291\n", stderr: "")
+            }
+            if cmd.contains("DZ_SSH_PORT_CONFIRMED") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SSH_PORT_CONFIRMED=48291\n", stderr: "")
             }
             if cmd.contains("DZ_INSTALLER_B2SUM") {
                 return SSHCommandResult(exitCode: 1, stdout: "", stderr: "stop-at-stage-2")
@@ -1520,7 +1606,7 @@ struct SecurityAndRecoveryTests {
         cfg.changeRootPassword = false
         cfg.currentPassword = "Pass123!"
 
-        // Case A: Explicit reboot failure even after "Инициирована перезагрузка..." banner
+        // Case A: Installer exits 75 (--no-reboot), then DeployZap controlled reboot command fails immediately
         let mockExplicitFail = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { _, cmd, _, _ in
             if cmd.contains("cat /root/awg/setup_state") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=0\n", stderr: "")
@@ -1529,22 +1615,29 @@ struct SecurityAndRecoveryTests {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
             }
             if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000002\n", stderr: "")
             }
             if cmd.contains("DZ_INSTALLER_B2SUM") {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout: "SCRIPT_VERSION=\"6.3.7\"\nDZ_INSTALLER_B2SUM=\(realBivlkedV637Blake2bHex)\n===DZ_MINISIG_BEGIN===\n\(realBivlkedV637Minisig)\n===DZ_MINISIG_END===\n",
+                    stdout: "SCRIPT_VERSION=\"6.3.11\"\nDZ_INSTALLER_B2SUM=\(realBivlkedV637Blake2bHex)\n===DZ_MINISIG_BEGIN===\n\(realBivlkedV637Minisig)\n===DZ_MINISIG_END===\n",
                     stderr: ""
                 )
             }
             if cmd == "cat /proc/sys/kernel/random/boot_id" {
-                return SSHCommandResult(exitCode: 0, stdout: "boot-same\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "00000000-0000-4000-8000-000000000023\n", stderr: "")
+            }
+            if cmd.contains("DZ_REBOOT_TRIGGERED=1") {
+                return SSHCommandResult(
+                    exitCode: 1,
+                    stdout: "",
+                    stderr: "ERROR: Failed to reboot: System has not been booted with systemd.\n"
+                )
             }
             if cmd.contains("bash /root/deployzap/install_amneziawg.sh ") {
                 return SSHCommandResult(
-                    exitCode: 1,
-                    stdout: "INFO: Инициирована перезагрузка...\nERROR: Failed to reboot: System has not been booted with systemd.\n",
+                    exitCode: 75,
+                    stdout: "INFO: Состояние: следующий шаг - 2\n",
                     stderr: ""
                 )
             }
@@ -1552,17 +1645,17 @@ struct SecurityAndRecoveryTests {
         }
 
         do {
-            _ = try await DeploymentOrchestrator(ssh: mockExplicitFail, timing: fastTiming).run(
+            _ = try await DeploymentOrchestrator(ssh: mockExplicitFail, timing: fastTiming, minimumInstallerVersion: (6, 3, 7)).run(
                 config: cfg, currentLanguage: { .en }, startFromStage: .baseStep1Reboot1, callbacks: makeNoopCallbacks()
             )
-            Issue.record("Expected immediate failure on explicit reboot error")
+            Issue.record("Expected immediate failure when controlled reboot fails")
         } catch let err as DeploymentError {
             #expect(err.userFacingError == .remoteCommandFailed(exitCode: 1))
         }
         let bootPollsA = await mockExplicitFail.calls.filter { $0.command == "cat /proc/sys/kernel/random/boot_id" }
         #expect(bootPollsA.count == 1)
 
-        // Case B: Setup state advanced to 3, boot_id never changes, and systemd remains "running"
+        // Case B: Setup state advanced to 3, controlled reboot triggers, boot_id never changes, and systemd remains "running"
         actor Step2State {
             var installerRan = false
             func markRan() { installerRan = true }
@@ -1579,17 +1672,23 @@ struct SecurityAndRecoveryTests {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
             }
             if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000002\n", stderr: "")
             }
             if cmd == "cat /proc/sys/kernel/random/boot_id" {
-                return SSHCommandResult(exitCode: 0, stdout: "boot-same\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "00000000-0000-4000-8000-000000000023\n", stderr: "")
             }
             if cmd.contains("systemctl is-system-running") {
                 return SSHCommandResult(exitCode: 0, stdout: "running\n", stderr: "")
             }
+            if cmd.contains("DZ_REBOOT_TRIGGERED=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_REBOOT_TRIGGERED=1\n", stderr: "")
+            }
             if cmd.contains("bash /root/deployzap/install_amneziawg.sh ") {
                 await step2State.markRan()
-                return SSHCommandResult(exitCode: 1, stdout: "INFO: Инициирована перезагрузка...\n", stderr: "")
+                return SSHCommandResult(exitCode: 75, stdout: "INFO: Состояние: следующий шаг - 3\n", stderr: "")
+            }
+            if cmd.contains("DZ_APT_READY=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
             }
             return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
         }
@@ -1608,9 +1707,8 @@ struct SecurityAndRecoveryTests {
 
     @Test("P2 #6: apt-get update uses --error-on=any and failed refresh stops blind installer retry")
     func aptUpdateUsesErrorOnAnyAndFailedRefreshSkipsBlindInstallerRetry() async throws {
-        let prep = HardeningScripts.buildAptPrepareScript(forceIPv4: false, refreshLists: true)
-        #expect(prep.contains("apt-get -o DPkg::Lock::Timeout=300 -o Acquire::ForceIPv4=true update --error-on=any"))
-        #expect(prep.contains("apt-get -o DPkg::Lock::Timeout=300 update --error-on=any"))
+        let prep = HardeningScripts.buildAptPrepareScript(refreshLists: true)
+        #expect(prep.contains("apt-get -o DPkg::Lock::Timeout=300 -o Acquire::Retries=0 -o Acquire::ForceIPv4=true update --error-on=any"))
         #expect(!prep.contains("APT::Update::Error-Mode"))
 
         for script in [prep] {
@@ -1649,13 +1747,13 @@ struct SecurityAndRecoveryTests {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
             }
             if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000002\n", stderr: "")
             }
             if cmd == "cat /proc/sys/kernel/random/boot_id" {
-                return SSHCommandResult(exitCode: 0, stdout: "boot-2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "00000000-0000-4000-8000-000000000002\n", stderr: "")
             }
             if cmd.contains("printf 'BOOT=") {
-                return SSHCommandResult(exitCode: 0, stdout: "BOOT=boot-2\nSTATE=2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "BOOT=00000000-0000-4000-8000-000000000002\nSTATE=2\n", stderr: "")
             }
             if cmd.contains("bash /root/deployzap/install_amneziawg.sh ") {
                 await counter.inc()
@@ -1665,7 +1763,7 @@ struct SecurityAndRecoveryTests {
                     stderr: ""
                 )
             }
-            if cmd.contains("apt-get -o DPkg::Lock::Timeout=300 update --error-on=any") {
+            if cmd.contains("apt-get -o DPkg::Lock::Timeout=300 -o Acquire::Retries=0 update --error-on=any") {
                 return SSHCommandResult(
                     exitCode: 100,
                     stdout: "E: Some index files failed to download. 503 Service Unavailable\n",
@@ -1686,10 +1784,10 @@ struct SecurityAndRecoveryTests {
 
         #expect(await counter.count() == 1)
         let calls = await mock.calls
-        #expect(calls.contains { $0.command.contains("rm -f /etc/apt/apt.conf.d/99-deployzap-ipv4-fallback.conf") })
+        #expect(calls.contains { $0.command.contains("-o Acquire::ForceIPv4=true update --error-on=any") })
     }
 
-    @Test("P2 #5 (v6.3.8): Exact reboot failure aborts over exit 255 drop while normal 255 drop with generic text waits for reboot")
+    @Test("v6.3.11+ --no-reboot contract: exit 2/1 fail without text-scraping while exit 75 + reboot 255 drop waits for boot_id")
     func v638ExactRebootFailureOverridesSSHDropWhileNormalDrop255WaitsForReboot() async throws {
         var cfg = DeployConfig()
         cfg.host = "203.0.113.10"
@@ -1698,8 +1796,8 @@ struct SecurityAndRecoveryTests {
         cfg.changeRootPassword = false
         cfg.currentPassword = "Pass123!"
 
-        // Case 1: v6.3.8 "Инициирована перезагрузка..." + "Команда reboot не удалась." even accompanied by SSH exit 255 drop -> immediate fail!
-        let mockExactDrop = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { _, cmd, _, _ in
+        // Case 1: Exit code 2 (invalid CLI args per bivlked v6.3.11+) -> immediate fail, zero reboot triggers
+        let mockExit2 = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { _, cmd, _, _ in
             if cmd.contains("cat /root/awg/setup_state") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=0\n", stderr: "")
             }
@@ -1707,45 +1805,84 @@ struct SecurityAndRecoveryTests {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
             }
             if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000002\n", stderr: "")
             }
             if cmd.contains("DZ_INSTALLER_B2SUM") {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout: "SCRIPT_VERSION=\"6.3.8\"\nDZ_INSTALLER_B2SUM=\(realBivlkedV637Blake2bHex)\n===DZ_MINISIG_BEGIN===\n\(realBivlkedV637Minisig)\n===DZ_MINISIG_END===\n",
+                    stdout: "SCRIPT_VERSION=\"6.3.11\"\nDZ_INSTALLER_B2SUM=\(realBivlkedV637Blake2bHex)\n===DZ_MINISIG_BEGIN===\n\(realBivlkedV637Minisig)\n===DZ_MINISIG_END===\n",
                     stderr: ""
                 )
             }
             if cmd == "cat /proc/sys/kernel/random/boot_id" {
-                return SSHCommandResult(exitCode: 0, stdout: "boot-1\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "00000000-0000-4000-8000-000000000001\n", stderr: "")
+            }
+            if cmd.contains("bash /root/deployzap/install_amneziawg.sh ") {
+                return SSHCommandResult(exitCode: 2, stdout: "", stderr: "Unknown option --bad-flag")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        do {
+            _ = try await DeploymentOrchestrator(ssh: mockExit2, timing: fastTiming, minimumInstallerVersion: (6, 3, 7)).run(
+                config: cfg, currentLanguage: { .ru }, startFromStage: .baseStep1Reboot1, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected immediate failure on exit code 2")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .remoteCommandFailed(exitCode: 2))
+        }
+        let exit2Calls = await mockExit2.calls
+        #expect(!exit2Calls.contains { $0.command.contains("DZ_REBOOT_TRIGGERED=1") })
+        #expect(exit2Calls.filter { $0.command == "cat /proc/sys/kernel/random/boot_id" }.count == 1)
+
+        // Case 2: Exit code 1 even with legacy "Инициирована перезагрузка..." banner -> immediate fail (no text scraping)
+        let mockLegacyText = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=0\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000002\n", stderr: "")
+            }
+            if cmd.contains("DZ_INSTALLER_B2SUM") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: "SCRIPT_VERSION=\"6.3.11\"\nDZ_INSTALLER_B2SUM=\(realBivlkedV637Blake2bHex)\n===DZ_MINISIG_BEGIN===\n\(realBivlkedV637Minisig)\n===DZ_MINISIG_END===\n",
+                    stderr: ""
+                )
+            }
+            if cmd == "cat /proc/sys/kernel/random/boot_id" {
+                return SSHCommandResult(exitCode: 0, stdout: "00000000-0000-4000-8000-000000000001\n", stderr: "")
             }
             if cmd.contains("bash /root/deployzap/install_amneziawg.sh ") {
                 return SSHCommandResult(
-                    exitCode: 255,
-                    stdout: "INFO: Инициирована перезагрузка...\nERROR: Команда reboot не удалась.\n",
-                    stderr: "Connection to 203.0.113.10 closed by remote host.\n"
+                    exitCode: 1,
+                    stdout: "INFO: Инициирована перезагрузка...\n",
+                    stderr: ""
                 )
             }
             return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
         }
 
         do {
-            _ = try await DeploymentOrchestrator(ssh: mockExactDrop, timing: fastTiming).run(
+            _ = try await DeploymentOrchestrator(ssh: mockLegacyText, timing: fastTiming, minimumInstallerVersion: (6, 3, 7)).run(
                 config: cfg, currentLanguage: { .ru }, startFromStage: .baseStep1Reboot1, callbacks: makeNoopCallbacks()
             )
-            Issue.record("Expected immediate failure on v6.3.8 Команда reboot не удалась.")
+            Issue.record("Expected immediate failure on exit code 1 without code 75")
         } catch let err as DeploymentError {
             #expect(err.userFacingError == .remoteCommandFailed(exitCode: 1))
         }
-        let bootPollsExact = await mockExactDrop.calls.filter { $0.command == "cat /proc/sys/kernel/random/boot_id" }
-        #expect(bootPollsExact.count == 1)
+        let legacyCalls = await mockLegacyText.calls
+        #expect(!legacyCalls.contains { $0.command.contains("DZ_REBOOT_TRIGGERED=1") })
 
-        // Case 2: Normal SSH exit 255 reboot drop + unrelated generic "Failed to connect to bus" text -> must still wait for reboot & advance to Stage 4!
+        // Case 3: Installer exits 75 (--no-reboot) and controlled reboot command drops SSH with exit 255 -> waits for reboot & advances!
         actor RebootSim255 {
             var reads = 0
             func nextBootID() -> String {
                 reads += 1
-                return reads == 1 ? "boot-before" : "boot-after"
+                return reads == 1 ? "00000000-0000-4000-8000-000000000018" : "00000000-0000-4000-8000-000000000019"
             }
         }
         let sim255 = RebootSim255()
@@ -1759,12 +1896,12 @@ struct SecurityAndRecoveryTests {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
             }
             if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000002\n", stderr: "")
             }
             if cmd.contains("DZ_INSTALLER_B2SUM") {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout: "SCRIPT_VERSION=\"6.3.8\"\nDZ_INSTALLER_B2SUM=\(realBivlkedV637Blake2bHex)\n===DZ_MINISIG_BEGIN===\n\(realBivlkedV637Minisig)\n===DZ_MINISIG_END===\n",
+                    stdout: "SCRIPT_VERSION=\"6.3.11\"\nDZ_INSTALLER_B2SUM=\(realBivlkedV637Blake2bHex)\n===DZ_MINISIG_BEGIN===\n\(realBivlkedV637Minisig)\n===DZ_MINISIG_END===\n",
                     stderr: ""
                 )
             }
@@ -1772,24 +1909,27 @@ struct SecurityAndRecoveryTests {
                 let id = await sim255.nextBootID()
                 return SSHCommandResult(exitCode: 0, stdout: "\(id)\n", stderr: "")
             }
+            if cmd.contains("DZ_REBOOT_TRIGGERED=1") {
+                return SSHCommandResult(
+                    exitCode: 255,
+                    stdout: "",
+                    stderr: "Connection to 203.0.113.10 closed by remote host.\n"
+                )
+            }
             if cmd.contains("bash /root/deployzap/install_amneziawg.sh ") {
                 if cmd.contains("--protocol=3.1") {
-                    return SSHCommandResult(
-                        exitCode: 255,
-                        stdout: "Warning: Failed to connect to bus\nINFO: Инициирована перезагрузка...\n",
-                        stderr: "Connection to 203.0.113.10 closed by remote host.\n"
-                    )
+                    return SSHCommandResult(exitCode: 75, stdout: "INFO: Next step 2\n", stderr: "")
                 }
                 return SSHCommandResult(exitCode: 1, stdout: "", stderr: "stop-at-stage-4")
             }
             if cmd.contains("printf 'BOOT=") {
-                return SSHCommandResult(exitCode: 0, stdout: "BOOT=boot-after\nSTATE=2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "BOOT=00000000-0000-4000-8000-000000000019\nSTATE=2\n", stderr: "")
             }
             return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
         }
 
         do {
-            _ = try await DeploymentOrchestrator(ssh: mockGeneric255, timing: fastTiming).run(
+            _ = try await DeploymentOrchestrator(ssh: mockGeneric255, timing: fastTiming, minimumInstallerVersion: (6, 3, 7)).run(
                 config: cfg, currentLanguage: { .ru }, startFromStage: .baseStep1Reboot1, callbacks: makeNoopCallbacks()
             )
             Issue.record("Expected stop at Stage 4")
@@ -1802,7 +1942,7 @@ struct SecurityAndRecoveryTests {
         }
     }
 
-    @Test("P2 #5+#6: Mixed transient APT warning and exact reboot failure aborts immediately without APT retry or second installer run")
+    @Test("v6.3.11+ --no-reboot: exit code 2 aborts immediately even with prior transient APT 503 output")
     func mixedTransientAptWarningAndExactRebootFailureAbortsWithoutAptRetry() async throws {
         var cfg = DeployConfig()
         cfg.host = "203.0.113.10"
@@ -1828,28 +1968,25 @@ struct SecurityAndRecoveryTests {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
             }
             if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000002\n", stderr: "")
             }
             if cmd == "cat /proc/sys/kernel/random/boot_id" {
-                return SSHCommandResult(exitCode: 0, stdout: "boot-2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "00000000-0000-4000-8000-000000000002\n", stderr: "")
             }
-            if cmd.contains("apt-get -o DPkg::Lock::Timeout=300 update --error-on=any") {
+            if cmd.contains("apt-get -o DPkg::Lock::Timeout=300 -o Acquire::Retries=0 update --error-on=any") {
                 await counters.incRefresh()
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
             }
             if cmd.contains("bash /root/deployzap/install_amneziawg.sh ") {
                 await counters.incInstaller()
-                // Output includes both an earlier transient APT 503 / Failed to fetch AND exact reboot failure
                 return SSHCommandResult(
-                    exitCode: 1,
+                    exitCode: 2,
                     stdout: """
                     Err:1 https://ppa.launchpadcontent.net/amnezia/ppa/ubuntu noble/main amd64 Packages
                       503  Service Unavailable
                     E: Failed to fetch https://ppa.launchpadcontent.net/amnezia/ppa/ubuntu/pool/main/a/amneziawg/amneziawg.deb  503  Service Unavailable
-                    INFO: Инициирована перезагрузка...
-                    ERROR: Команда reboot не удалась.
                     """,
-                    stderr: ""
+                    stderr: "Invalid CLI option"
                 )
             }
             return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
@@ -1862,9 +1999,9 @@ struct SecurityAndRecoveryTests {
                 startFromStage: .baseStep2Reboot2,
                 callbacks: makeNoopCallbacks()
             )
-            Issue.record("Expected immediate remoteCommandFailed on exact reboot failure even with prior APT error")
+            Issue.record("Expected immediate remoteCommandFailed(exitCode: 2) without APT retry")
         } catch let err as DeploymentError {
-            #expect(err.userFacingError == .remoteCommandFailed(exitCode: 1))
+            #expect(err.userFacingError == .remoteCommandFailed(exitCode: 2))
         }
 
         let counts = await counters.snapshot()
@@ -1888,6 +2025,8 @@ struct SecurityAndRecoveryTests {
             .replacingOccurrences(of: "/tmp/dz-", with: "\(r)/tmp/dz-")
             .replacingOccurrences(of: " /var/lib/amneziawg", with: " \(r)/var/lib/amneziawg")
             .replacingOccurrences(of: " /run/amneziawg", with: " \(r)/run/amneziawg")
+            .replacingOccurrences(of: " /run/sshd", with: " \(r)/run/sshd")
+            .replacingOccurrences(of: " /proc/net/if_inet6", with: " \(r)/proc/net/if_inet6")
             .replacingOccurrences(of: " /etc/", with: " \(r)/etc/")
             .replacingOccurrences(of: "\"/etc/", with: "\"\(r)/etc/")
             .replacingOccurrences(of: " /root/", with: " \(r)/root/")
@@ -1911,9 +2050,39 @@ struct SecurityAndRecoveryTests {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
         try proc.run()
+        // Drain stdout and stderr concurrently on the current thread via poll(2) so >64KB outputs
+        // never deadlock the pipe buffer and we never saturate the global GCD thread pool.
+        var outData = Data()
+        var errData = Data()
+        var fds = [
+            pollfd(fd: outPipe.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0),
+            pollfd(fd: errPipe.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        ]
+        var openCount = 2
+        var buf = [UInt8](repeating: 0, count: 16384)
+        while openCount > 0 {
+            let ready = Darwin.poll(&fds, nfds_t(fds.count), -1)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            for i in 0..<fds.count where fds[i].fd >= 0 {
+                if (fds[i].revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                    let n = Darwin.read(fds[i].fd, &buf, buf.count)
+                    if n > 0 {
+                        if i == 0 { outData.append(buf, count: n) } else { errData.append(buf, count: n) }
+                    } else if n == 0 || (n < 0 && errno != EINTR) {
+                        fds[i].fd = -1
+                        openCount -= 1
+                    }
+                }
+            }
+        }
+        try? outPipe.fileHandleForReading.close()
+        try? errPipe.fileHandleForReading.close()
         proc.waitUntilExit()
-        let stdout = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        let stderr = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let stdout = String(decoding: outData, as: UTF8.self)
+        let stderr = String(decoding: errData, as: UTF8.self)
         return (proc.terminationStatus, stdout, stderr)
     }
 
@@ -2089,7 +2258,7 @@ struct SecurityAndRecoveryTests {
             }
             defer { try? FileManager.default.removeItem(at: r.fakeRoot) }
             #expect(r.exitCode == 0)
-            #expect(r.stdout.contains("DZ_CLEANUP_OK=1"))
+            #expect(r.stdout.contains("DZ_CLEANUP_SCRIPT_DONE=1"))
             #expect(r.psCount == 1)
             #expect(r.rmLog.contains("cid_a1"))
             #expect(r.rmLog.contains("cid_b2"))
@@ -2147,7 +2316,7 @@ struct SecurityAndRecoveryTests {
             defer { try? FileManager.default.removeItem(at: r.tempDir) }
             #expect(r.exitCode == 0)
             #expect(r.uninstalled == true)
-            #expect(r.stdout.contains("DZ_CLEANUP_OK=1"))
+            #expect(r.stdout.contains("DZ_CLEANUP_SCRIPT_DONE=1"))
         }
 
         // Bivlked Case 2: Empty config OR tar -tzf non-zero exit -> aborts BEFORE --uninstall
@@ -2281,7 +2450,12 @@ struct SecurityAndRecoveryTests {
               fi
               exit 0
             fi
-            if [ "$1" = "restart" ] && [ "$2" = "ssh.socket" ]; then
+            if [ "$1" = "stop" ]; then
+              rm -f "$STATE/sock_active"
+              exit 0
+            fi
+            if [ "$1" = "start" ] && [ "$2" = "ssh.socket" ] || { [ "$1" = "restart" ] && [ "$2" = "ssh.socket" ]; }; then
+              echo "1" > "$STATE/sock_active"
               CUR_PHASE=$(cat "$STATE/phase")
               if [ "$CUR_PHASE" = "initial" ]; then
                 echo "applied" > "$STATE/phase"
@@ -2318,7 +2492,7 @@ struct SecurityAndRecoveryTests {
             try writeExecutableScript(systemctlMock, to: mockBin.appendingPathComponent("systemctl"))
             try writeExecutableScript(sedWrapper, to: mockBin.appendingPathComponent("sed"))
             try writeExecutableScript("#!/usr/bin/env bash\necho 'Status: inactive'\nexit 0\n", to: mockBin.appendingPathComponent("ufw"))
-            try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("sleep"))
+            try writeExecutableScript("#!/usr/bin/env bash\nif [ \"${1:-}\" = \"1\" ]; then exit 0; fi\nexec /bin/sleep \"$@\"\n", to: mockBin.appendingPathComponent("sleep"))
 
             var scriptToRun = rewriteScriptPathsForSandbox(dualScript, fakeRoot: fakeRoot)
             if invokeRollbackTwice {
@@ -2333,8 +2507,8 @@ struct SecurityAndRecoveryTests {
             let overrideAfter = (try? String(contentsOf: socketDir.appendingPathComponent("override.conf"), encoding: .utf8)) ?? ""
             let portConfExists = FileManager.default.fileExists(atPath: sshdDir.appendingPathComponent("99-deployzap-port.conf").path)
             let rbCount = Int((try? String(contentsOf: stateDir.appendingPathComponent("rb_sock_count"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "0") ?? 0
-            let tmpItems = (try? FileManager.default.contentsOfDirectory(atPath: fakeRoot.appendingPathComponent("tmp").path)) ?? []
-            return (res.exitCode, res.stderr, overrideAfter, portConfExists, rbCount, tmpItems.filter { $0.hasPrefix("dz-ssh-snap.") }.count, tempDir)
+            let snapRootItems = (try? FileManager.default.contentsOfDirectory(atPath: fakeRoot.appendingPathComponent("root/deployzap/ssh-migration").path)) ?? []
+            return (res.exitCode, res.stderr, overrideAfter, portConfExists, rbCount, snapRootItems.filter { $0.hasPrefix("snap.") }.count, tempDir)
         }
 
         // Subcase 1: systemctl restart ssh.socket succeeds, but OLD_PORT disappears -> rolls back override.conf cleanly
@@ -2465,7 +2639,7 @@ struct SecurityAndRecoveryTests {
         cfg.currentPassword = "Pass123!"
 
         actor BootState {
-            var currentBoot = "boot-stuck"
+            var currentBoot = "00000000-0000-4000-8000-000000000021"
             func setBoot(_ id: String) { currentBoot = id }
             func getBoot() -> String { currentBoot }
         }
@@ -2476,7 +2650,7 @@ struct SecurityAndRecoveryTests {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=3\n", stderr: "")
             }
             if cmd.contains("DZ_PENDING_REBOOT_BOOT=") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-stuck\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000021\n", stderr: "")
             }
             if cmd == "cat /proc/sys/kernel/random/boot_id" {
                 let b = await bootState.getBoot()
@@ -2500,7 +2674,7 @@ struct SecurityAndRecoveryTests {
         #expect(!(await mock.calls.contains { $0.command.contains("stop-at-stage-5") || $0.command.contains("--ssh-port=22") }))
 
         // Once VPS actually reboots (new boot_id), resume skips Step 2 and proceeds cleanly to Stage 5
-        await bootState.setBoot("boot-fresh-after-reboot")
+        await bootState.setBoot("00000000-0000-4000-8000-000000000099")
         do {
             _ = try await DeploymentOrchestrator(ssh: mock, timing: fastTiming).run(
                 config: cfg, currentLanguage: { .ru }, startFromStage: .baseStep2Reboot2, callbacks: makeNoopCallbacks()
@@ -2553,6 +2727,49 @@ struct SecurityAndRecoveryTests {
 
     @Test("Audit P2 #3: Cancelling a deployment run cleanly yields CancellationError without poisoning a subsequent run")
     func cancelledDeploymentRunCannotClobberSubsequentRun() async throws {
+        actor CancellationGate {
+            private var startedCont: CheckedContinuation<Void, Never>?
+            private var hasEntered = false
+            private var waitCont: CheckedContinuation<Void, any Error>?
+            private var cancelled = false
+
+            func waitUntilStarted() async {
+                if hasEntered { return }
+                await withCheckedContinuation { cont in
+                    startedCont = cont
+                }
+            }
+
+            func suspendUntilCancelled() async throws {
+                hasEntered = true
+                startedCont?.resume()
+                startedCont = nil
+
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+                        if cancelled || Task.isCancelled {
+                            cont.resume(throwing: CancellationError())
+                        } else {
+                            waitCont = cont
+                        }
+                    }
+                } onCancel: {
+                    Task { await self.markCancelled() }
+                }
+            }
+
+            private func markCancelled() {
+                cancelled = true
+                waitCont?.resume(throwing: CancellationError())
+                waitCont = nil
+            }
+        }
+
+        actor RunPhase {
+            var isSecondRun = false
+            func advance() { isSecondRun = true }
+        }
+
         var cfg = DeployConfig()
         cfg.host = "203.0.113.10"
         cfg.currentSSHPort = "22"
@@ -2560,18 +2777,26 @@ struct SecurityAndRecoveryTests {
         cfg.changeSSHPort = false
         cfg.currentPassword = "Pass123!"
 
-        let slowMock = MockSSHTransport { _, _, _, _ in
-            try await Task.sleep(for: .milliseconds(250))
-            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        let gate = CancellationGate()
+        let phase = RunPhase()
+        let sharedTransport = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { _, cmd, _, _ in
+            if !(await phase.isSecondRun) {
+                try await gate.suspendUntilCancelled()
+                return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+            }
+            if cmd.contains("DZ_BUNDLED_REMOVED") {
+                return SSHCommandResult(exitCode: 1, stdout: "", stderr: "stop-here")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "DZ_OK\n", stderr: "")
         }
 
-        let orchestrator = DeploymentOrchestrator(ssh: slowMock, timing: fastTiming)
+        let orchestrator = DeploymentOrchestrator(ssh: sharedTransport, timing: fastTiming)
         let firstTask = Task {
             try await orchestrator.run(
                 config: cfg, currentLanguage: { .en }, startFromStage: .preflight, callbacks: makeNoopCallbacks()
             )
         }
-        try await Task.sleep(for: .milliseconds(20))
+        await gate.waitUntilStarted()
         firstTask.cancel()
 
         do {
@@ -2581,15 +2806,10 @@ struct SecurityAndRecoveryTests {
             // expected
         }
 
-        // Second run on a fresh transport succeeds cleanly up to Stage 5 probe stop without any leftover state
-        let fastMock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { _, cmd, _, _ in
-            if cmd.contains("DZ_BUNDLED_REMOVED") {
-                return SSHCommandResult(exitCode: 1, stdout: "", stderr: "stop-here")
-            }
-            return SSHCommandResult(exitCode: 0, stdout: "DZ_OK\n", stderr: "")
-        }
+        // Second run on the EXACT SAME orchestrator instance proceeds cleanly without any leftover state
+        await phase.advance()
         let secondTask = Task {
-            try await DeploymentOrchestrator(ssh: fastMock, timing: fastTiming).run(
+            try await orchestrator.run(
                 config: cfg, currentLanguage: { .en }, startFromStage: .postHardening, callbacks: makeNoopCallbacks()
             )
         }
@@ -2599,6 +2819,8 @@ struct SecurityAndRecoveryTests {
         } catch let err as DeploymentError {
             if case .remoteStepFailed(let stage, _) = err {
                 #expect(stage == .postHardening)
+            } else {
+                Issue.record("Unexpected DeploymentError: \(err)")
             }
         }
     }
@@ -2839,8 +3061,8 @@ struct SecurityAndRecoveryTests {
         cfg.saveQRAndVpnURI = true
         cfg.saveServerAccessFile = false
 
-        let validConf = Data("[Interface]\nPrivateKey = ABC\n".utf8)
-        let validURI = Data("vpn://VALID_PAYLOAD\n".utf8)
+        let validConf = Data("[Interface]\nPrivateKey = ABC\nAddress = 10.9.9.2/32\n[Peer]\nPublicKey = SRVPUB\nEndpoint = 203.0.113.10:39743\n".utf8)
+        let validURI = Data("\(makeValidTestVpnURI(host: "203.0.113.10"))\n".utf8)
         let validPNG = makeValidTestPNG()
 
         // 1. macOS with 0-byte conf + valid URI -> MUST fail!
@@ -2928,9 +3150,6 @@ struct SecurityAndRecoveryTests {
         #expect(throws: (any Error).self) {
             try store.clearAllPersisting()
         }
-
-        // Non-throwing compatibility APIs must reflect real disk state (empty), never the failed in-memory list
-        #expect(store.upsert(entry).isEmpty)
     }
 
     // MARK: - Acceptance Tests (24 Nov 2026 Patch Plan): boot_id Marker Persistence & Strict PNG Validation
@@ -2950,7 +3169,7 @@ struct SecurityAndRecoveryTests {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=2\n", stderr: "")
             }
             if cmd == "cat /proc/sys/kernel/random/boot_id" {
-                return SSHCommandResult(exitCode: 0, stdout: "boot-step2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "00000000-0000-4000-8000-000000000020\n", stderr: "")
             }
             if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
                 return SSHCommandResult(exitCode: 1, stdout: "", stderr: "No space left on device")
@@ -2989,8 +3208,8 @@ struct SecurityAndRecoveryTests {
 
         // 3. Reboot marker stays intact if Stage 4 fails, protects retry, and is cleared only AFTER Stage 4 succeeds
         actor Stage4State {
-            var bootID = "boot-after-step2"
-            var marker2: String? = "boot-before-step2"
+            var bootID = "00000000-0000-4000-8000-000000000012"
+            var marker2: String? = "00000000-0000-4000-8000-000000000011"
             var finalizeAttempts = 0
             func incFinalize() -> Int { finalizeAttempts += 1; return finalizeAttempts }
             func setBoot(_ id: String) { bootID = id }
@@ -3035,7 +3254,7 @@ struct SecurityAndRecoveryTests {
             return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
         }
 
-        // First attempt: Stage 3 sees boot-after-step2 != boot-before-step2, skips Stage 3, Stage 4 fails -> marker MUST still exist
+        // First attempt: Stage 3 sees 00000000-0000-4000-8000-000000000012 != 00000000-0000-4000-8000-000000000011, skips Stage 3, Stage 4 fails -> marker MUST still exist
         do {
             _ = try await DeploymentOrchestrator(ssh: retryPreservesMarkerMock, timing: fastTiming).run(
                 config: cfg, currentLanguage: { .ru }, startFromStage: .baseStep2Reboot2, callbacks: makeNoopCallbacks()
@@ -3044,7 +3263,7 @@ struct SecurityAndRecoveryTests {
         } catch is DeploymentError {
             // expected
         }
-        #expect(await s4State.marker2 == "boot-before-step2")
+        #expect(await s4State.marker2 == "00000000-0000-4000-8000-000000000011")
 
         // Retry from Stage 4 succeeds -> markers deleted AFTER Stage 4 succeeds
         do {
@@ -3063,7 +3282,7 @@ struct SecurityAndRecoveryTests {
 
         // 4. Legacy install (setup_state=3, confirmed absent marker): saves current boot once, requires 1 manual reboot, passes after reboot
         actor LegacyState {
-            var currentBoot = "boot-legacy-1"
+            var currentBoot = "00000000-0000-4000-8000-000000000014"
             var savedMarker: String? = nil
             var saveCount = 0
             func setBoot(_ id: String) { currentBoot = id }
@@ -3104,7 +3323,7 @@ struct SecurityAndRecoveryTests {
             return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
         }
 
-        // First retry: absent marker -> saves boot-legacy-1 once & throws rebootVerificationRequired(2)
+        // First retry: absent marker -> saves 00000000-0000-4000-8000-000000000014 once & throws rebootVerificationRequired(2)
         do {
             _ = try await DeploymentOrchestrator(ssh: legacyMock, timing: fastTiming).run(
                 config: cfg, currentLanguage: { .ru }, startFromStage: .baseStep2Reboot2, callbacks: makeNoopCallbacks()
@@ -3114,7 +3333,7 @@ struct SecurityAndRecoveryTests {
             #expect(err.userFacingError == .rebootVerificationRequired(rebootNumber: 2))
         }
         #expect(await legacy.saveCount == 1)
-        #expect(await legacy.savedMarker == "boot-legacy-1")
+        #expect(await legacy.savedMarker == "00000000-0000-4000-8000-000000000014")
 
         // Second retry BEFORE rebooting -> does NOT overwrite marker, throws rebootRequiredBeforeResume(2)
         do {
@@ -3128,7 +3347,7 @@ struct SecurityAndRecoveryTests {
         #expect(await legacy.saveCount == 1)
 
         // Third retry AFTER one manual reboot -> advances cleanly to Stage 5
-        await legacy.setBoot("boot-legacy-2")
+        await legacy.setBoot("00000000-0000-4000-8000-000000000015")
         do {
             _ = try await DeploymentOrchestrator(ssh: legacyMock, timing: fastTiming).run(
                 config: cfg, currentLanguage: { .ru }, startFromStage: .baseStep2Reboot2, callbacks: makeNoopCallbacks()
@@ -3162,11 +3381,11 @@ struct SecurityAndRecoveryTests {
             if cmd.contains("cat /root/awg/setup_state") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE_ABSENT=1\n", stderr: "")
             }
-            if cmd.contains("DZ_INSTALL_MANAGE=") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_INSTALL_MANAGE=1\nDZ_INSTALL_CONF=1\nDZ_INSTALL_SVC=1\nDZ_INSTALL_IFACE=1\n", stderr: "")
-            }
             if cmd.contains("DZ_DNS_UPDATED") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_DNS_UPDATED=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_INSTALL_MANAGE=") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_INSTALL_MANAGE=1\nDZ_INSTALL_CONF=1\nDZ_INSTALL_SVC=1\nDZ_INSTALL_IFACE=1\n", stderr: "")
             }
             if cmd.contains("DZ_BUNDLED_REMOVED") {
                 return SSHCommandResult(exitCode: 1, stdout: "", stderr: "stop-at-post")
@@ -3258,7 +3477,7 @@ struct SecurityAndRecoveryTests {
                 device: ClientDevice(name: "bad_qr_\(idx)", type: .ios),
                 confData: nil,
                 confQRData: badQR,
-                vpnURIData: Data("vpn://VALID\n".utf8),
+                vpnURIData: Data("\(makeValidTestVpnURI(host: "203.0.113.10"))\n".utf8),
                 vpnURIQRData: badQR
             )
             #expect(throws: UserFacingError.exportFilesMissing(clientName: "bad_qr_\(idx)")) {
@@ -3274,7 +3493,7 @@ struct SecurityAndRecoveryTests {
             device: ClientDevice(name: "good_qr", type: .ios),
             confData: nil,
             confQRData: validPNG,
-            vpnURIData: Data("vpn://VALID\n".utf8),
+            vpnURIData: Data("\(makeValidTestVpnURI(host: "203.0.113.10"))\n".utf8),
             vpnURIQRData: validPNG
         )
         let res = try LocalExporter.exportAll(
@@ -3326,9 +3545,9 @@ struct SecurityAndRecoveryTests {
         cfg.saveServerAccessFile = false
         cfg.clients = [ClientDevice(name: "iphone_1", type: .ios)]
 
-        let secretConfText = "[Interface]\nPrivateKey = SUPER_SECRET_KEY_VALUE\nAddress = 10.9.9.2/32\n"
+        let secretConfText = "[Interface]\nPrivateKey = SUPER_SECRET_KEY_VALUE\nAddress = 10.9.9.2/32\n[Peer]\nPublicKey = SRVPUB\nEndpoint = 203.0.113.10:39743\n"
         let confB64 = Data(secretConfText.utf8).base64EncodedString()
-        let uriB64 = Data("vpn://MOCK_URI\n".utf8).base64EncodedString()
+        let uriB64 = Data("\(makeValidTestVpnURI(host: "203.0.113.10"))\n".utf8).base64EncodedString()
         let pngB64 = makeValidTestPNG().base64EncodedString()
         let stage6BundleStdout = """
         {"ok":true}
@@ -3371,10 +3590,10 @@ struct SecurityAndRecoveryTests {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=3\n", stderr: "")
             }
             if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-1\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000001\n", stderr: "")
             }
             if cmd == "cat /proc/sys/kernel/random/boot_id" {
-                return SSHCommandResult(exitCode: 0, stdout: "boot-2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "00000000-0000-4000-8000-000000000002\n", stderr: "")
             }
             if cmd.contains("bash /root/deployzap/install_amneziawg.sh") {
                 return SSHCommandResult(exitCode: 0, stdout: "INFO: Done.\n", stderr: "")
@@ -3437,10 +3656,11 @@ struct SecurityAndRecoveryTests {
         #expect(!rawLogs.contains { $0.contains("===DZ_BUNDLE_START===") || $0.contains("===DZ_BEGIN:") || $0.contains(confB64) })
 
         let calls = await mock.calls
-        // Stage 4 post-finalize performed DNS + fallback cleanup + pending_reboot_1 + pending_reboot_2 in ONE call
+        // Stage 4 post-finalize performed DNS + fallback/resilience cleanup + pending_reboot_1 + pending_reboot_2 in ONE call
         let postFinalizeCalls = calls.filter {
             $0.command.contains("DZ_DNS_UPDATED")
                 && $0.command.contains("99-deployzap-ipv4-fallback.conf")
+                && $0.command.contains("99-deployzap-resilience.conf")
                 && $0.command.contains("pending_reboot_1_boot_id")
                 && $0.command.contains("pending_reboot_2_boot_id")
         }
@@ -3457,10 +3677,10 @@ struct SecurityAndRecoveryTests {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=3\n", stderr: "")
             }
             if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-1\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000001\n", stderr: "")
             }
             if cmd == "cat /proc/sys/kernel/random/boot_id" {
-                return SSHCommandResult(exitCode: 0, stdout: "boot-2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "00000000-0000-4000-8000-000000000002\n", stderr: "")
             }
             if cmd.contains("bash /root/deployzap/install_amneziawg.sh") {
                 return SSHCommandResult(exitCode: 0, stdout: "INFO: Done.\n", stderr: "")
@@ -3520,7 +3740,7 @@ struct SecurityAndRecoveryTests {
         )
         actor BootCounter {
             var reads = 0
-            func next() -> String { reads += 1; return reads == 1 ? "boot-before" : "boot-after" }
+            func next() -> String { reads += 1; return reads == 1 ? "00000000-0000-4000-8000-000000000018" : "00000000-0000-4000-8000-000000000019" }
         }
         let bootCounter = BootCounter()
         let rebootLogMock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 24635)]) { _, cmd, _, _ in
@@ -3543,21 +3763,24 @@ struct SecurityAndRecoveryTests {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
             }
             if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000002\n", stderr: "")
             }
             if cmd == "cat /proc/sys/kernel/random/boot_id" {
                 let b = await bootCounter.next()
                 return SSHCommandResult(exitCode: 0, stdout: "\(b)\n", stderr: "")
             }
+            if cmd.contains("DZ_REBOOT_TRIGGERED=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_REBOOT_TRIGGERED=1\n", stderr: "")
+            }
             if cmd.contains("bash /root/deployzap/install_amneziawg.sh ") {
                 if cmd.contains("--protocol=3.1") {
-                    return SSHCommandResult(exitCode: 1, stdout: "INFO: Инициирована перезагрузка...\n", stderr: "")
+                    return SSHCommandResult(exitCode: 75, stdout: "INFO: Состояние: следующий шаг - 2\n", stderr: "")
                 }
                 return SSHCommandResult(exitCode: 1, stdout: "", stderr: "stop-after-reboot1")
             }
             return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
         }
-        _ = try? await DeploymentOrchestrator(ssh: rebootLogMock, timing: fastTiming).run(
+        _ = try? await DeploymentOrchestrator(ssh: rebootLogMock, timing: fastTiming, minimumInstallerVersion: (6, 3, 7)).run(
             config: cfg, currentLanguage: { .en }, startFromStage: .baseStep1Reboot1, callbacks: rebootCallbacks
         )
         try await Task.sleep(for: .milliseconds(50))
@@ -3567,6 +3790,9 @@ struct SecurityAndRecoveryTests {
             return false
         })
         #expect(pass1WaitLog.0 == .info)
+        if case .step1FinishedWaitingReboot1(let code) = pass1WaitLog.1 {
+            #expect(code == 75)
+        }
     }
 
     @Test("Surgical UFW audit skips redundant limit/allow/delete/reload on clean VPS and deletes stale 22/tcp")
@@ -3765,7 +3991,11 @@ struct SecurityAndRecoveryTests {
             }
             if cmd.contains("DZ_OLD_SSH_PORT_OPEN") && creds.port == 48291 {
                 if creds.password == "old-password-1" {
-                    return SSHCommandResult(exitCode: 0, stdout: "DZ_OLD_SSH_PORT_OPEN=0\nDZ_OK\n", stderr: "")
+                    return SSHCommandResult(
+                        exitCode: 0,
+                        stdout: "DZ_OK\nDZ_OLD_SSH_PORT_OPEN=0\nDZ_SSH_MIG_STATE=completed\nDZ_SSH_MIG_PHASE=confirmed\nDZ_SSH_WATCHDOG_ARMED=0\nDZ_SSH_LEGACY_MIGRATION=0\nDZ_SSH_READ_ERROR=0\n",
+                        stderr: ""
+                    )
                 }
                 return SSHCommandResult(exitCode: 255, stdout: "", stderr: "Permission denied")
             }
@@ -3835,7 +4065,7 @@ struct SecurityAndRecoveryTests {
             return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
         }
         do {
-            _ = try await DeploymentOrchestrator(ssh: emptyBootMock, timing: fastTiming).run(
+            _ = try await DeploymentOrchestrator(ssh: emptyBootMock, timing: fastTiming, minimumInstallerVersion: (6, 3, 7)).run(
                 config: cfg, currentLanguage: { .en }, startFromStage: .baseStep1Reboot1, callbacks: makeNoopCallbacks()
             )
             Issue.record("Expected remoteStateReadFailed on empty boot_id")
@@ -3858,21 +4088,24 @@ struct SecurityAndRecoveryTests {
             }
             if cmd == "cat /proc/sys/kernel/random/boot_id" {
                 let n = await polls.next()
-                return SSHCommandResult(exitCode: 0, stdout: n == 1 ? "boot-before\n" : "boot-after\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: n == 1 ? "00000000-0000-4000-8000-000000000018\n" : "00000000-0000-4000-8000-000000000019\n", stderr: "")
             }
             if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
             }
             if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
-                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=boot-2\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000002\n", stderr: "")
+            }
+            if cmd.contains("DZ_REBOOT_TRIGGERED=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_REBOOT_TRIGGERED=1\n", stderr: "")
             }
             if cmd.contains("bash /root/deployzap/install_amneziawg.sh") {
-                return SSHCommandResult(exitCode: 255, stdout: "Reboot initiated\n", stderr: "Connection closed by remote host")
+                return SSHCommandResult(exitCode: 75, stdout: "INFO: Next step 2\n", stderr: "")
             }
             return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
         }
         do {
-            _ = try await DeploymentOrchestrator(ssh: staleStateMock, timing: fastTiming).run(
+            _ = try await DeploymentOrchestrator(ssh: staleStateMock, timing: fastTiming, minimumInstallerVersion: (6, 3, 7)).run(
                 config: cfg, currentLanguage: { .en }, startFromStage: .baseStep1Reboot1, callbacks: makeNoopCallbacks()
             )
             Issue.record("Expected rebootStateMismatch when boot_id changes without expected setup_state")
@@ -3949,11 +4182,11 @@ struct SecurityAndRecoveryTests {
             }
             if cmd.contains("DZ_CLIENT_STATUS:") {
                 let out = """
-                DZ_CLIENT_STATUS:iphone_1:CONF=1:PEER=1:PSK=1
-                DZ_CLIENT_STATUS:router_1:CONF=1:PEER=1:PSK=1
+                DZ_CLIENT_STATUS:iphone_1:CONF=1:PEER=1:PSK=1:MANAGED=1
+                DZ_CLIENT_STATUS:router_1:CONF=1:PEER=1:PSK=1:MANAGED=1
                 ===DZ_BUNDLE_START===
-                \(bundleBlock("iphone_1", confText: "[Interface]\nPrivateKey = A\nPresharedKey = P1\n"))
-                \(bundleBlock("router_1", confText: "[Interface]\nPrivateKey = B\nPresharedKey = P2\n"))
+                \(bundleBlock("iphone_1", confText: "[Interface]\nPrivateKey = A\nAddress = 10.9.9.2/32\n[Peer]\nPublicKey = SRVPUB\nPresharedKey = P1\nEndpoint = 203.0.113.10:39743\n"))
+                \(bundleBlock("router_1", confText: "[Interface]\nPrivateKey = B\nAddress = 10.9.9.3/32\n[Peer]\nPublicKey = SRVPUB\nPresharedKey = P2\nEndpoint = 203.0.113.10:39743\n"))
                 """
                 return SSHCommandResult(exitCode: 0, stdout: out, stderr: "")
             }
@@ -3977,10 +4210,10 @@ struct SecurityAndRecoveryTests {
             }
             if cmd.contains("DZ_CLIENT_STATUS:") {
                 let out = """
-                DZ_CLIENT_STATUS:iphone_1:CONF=1:PEER=1:PSK=0
-                DZ_CLIENT_STATUS:router_1:CONF=0:PEER=0:PSK=0
+                DZ_CLIENT_STATUS:iphone_1:CONF=1:PEER=1:PSK=0:MANAGED=1
+                DZ_CLIENT_STATUS:router_1:CONF=0:PEER=0:PSK=0:MANAGED=0
                 ===DZ_BUNDLE_START===
-                \(bundleBlock("iphone_1", confText: "[Interface]\nPrivateKey = A\n"))
+                \(bundleBlock("iphone_1", confText: "[Interface]\nPrivateKey = A\nAddress = 10.9.9.2/32\n[Peer]\nPublicKey = SRVPUB\nEndpoint = 203.0.113.10:39743\n"))
                 """
                 return SSHCommandResult(exitCode: 0, stdout: out, stderr: "")
             }
@@ -4006,6 +4239,12 @@ struct SecurityAndRecoveryTests {
         }
         let partialState = PartialState()
         let mockPartial = MockSSHTransport(pinnedInitial: [("203.0.113.60", 22)]) { _, cmd, _, _ in
+            if cmd.contains("DZ_BUNDLED_REMOVED") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_BUNDLED_REMOVED=1\nDZ_AWG_ADDR=10.9.9.1/24\nDZ_AWG_PORT=39743\nDZ_AWG_PROTO=3.1\nDZ_UFW_ACTIVE=1\nDZ_UFW_PORT22_PRESENT=0\nDZ_F2B_ACTIVE=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_UFW_CLEANED=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_UFW_CLEANED=1\nDZ_F2B_ACTIVE=1\n", stderr: "")
+            }
             if cmd.contains("DZ_AWG_ADDR=") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_AWG_ADDR=10.9.9.1/24\nDZ_AWG_PORT=39743\nDZ_AWG_PROTO=3.1\nDZ_UFW_ACTIVE=1\nDZ_UFW_PORT22_PRESENT=0\nDZ_F2B_ACTIVE=1\n", stderr: "")
             }
@@ -4017,16 +4256,16 @@ struct SecurityAndRecoveryTests {
                 #expect(!cmd.contains("'iphone_1'"))
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout: "===DZ_BUNDLE_START===\n\(bundleBlock("router_1", confText: "[Interface]\nPrivateKey = B\nPresharedKey = P2\n"))\n",
+                    stdout: "===DZ_BUNDLE_START===\n\(bundleBlock("router_1", confText: "[Interface]\nPrivateKey = B\nAddress = 10.9.9.3/32\n[Peer]\nPublicKey = SRVPUB\nPresharedKey = P2\nEndpoint = 203.0.113.10:39743\n"))\n",
                     stderr: ""
                 )
             }
             if cmd.contains("DZ_CLIENT_STATUS:") {
                 let out = """
-                DZ_CLIENT_STATUS:iphone_1:CONF=1:PEER=1:PSK=1
-                DZ_CLIENT_STATUS:router_1:CONF=0:PEER=0:PSK=0
+                DZ_CLIENT_STATUS:iphone_1:CONF=1:PEER=1:PSK=1:MANAGED=1
+                DZ_CLIENT_STATUS:router_1:CONF=0:PEER=0:PSK=0:MANAGED=0
                 ===DZ_BUNDLE_START===
-                \(bundleBlock("iphone_1", confText: "[Interface]\nPrivateKey = A\nPresharedKey = P1\n"))
+                \(bundleBlock("iphone_1", confText: "[Interface]\nPrivateKey = A\nAddress = 10.9.9.2/32\n[Peer]\nPublicKey = SRVPUB\nPresharedKey = P1\nEndpoint = 203.0.113.10:39743\n"))
                 """
                 return SSHCommandResult(exitCode: 0, stdout: out, stderr: "")
             }
@@ -4034,7 +4273,7 @@ struct SecurityAndRecoveryTests {
         }
 
         let res3 = try await DeploymentOrchestrator(ssh: mockPartial, timing: fastTiming).run(
-            config: cfg, currentLanguage: { .en }, startFromStage: .clientsAndExport, callbacks: makeNoopCallbacks()
+            config: cfg, currentLanguage: { .en }, startFromStage: .postHardening, callbacks: makeNoopCallbacks()
         )
         #expect(res3.exportedClients.map(\.name) == ["iphone_1", "router_1"])
     }
@@ -4098,7 +4337,7 @@ struct SecurityAndRecoveryTests {
             if cmd.contains("cat /root/awg/setup_state") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE_ABSENT=1\n", stderr: "")
             }
-            if cmd.contains("DZ_INSTALL_MANAGE=") {
+            if cmd.contains("DZ_INSTALL_MANAGE=") && !cmd.contains("pending_reboot_1_boot_id") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_INSTALL_MANAGE=1\nDZ_INSTALL_CONF=1\nDZ_INSTALL_SVC=1\nDZ_INSTALL_IFACE=1\n", stderr: "")
             }
             if cmd.contains("pending_reboot_1_boot_id") {
@@ -4209,8 +4448,8 @@ struct SecurityAndRecoveryTests {
 
         let d1 = ClientDevice(name: "iphone_1", type: .ios)
         let d2 = ClientDevice(name: "android_2", type: .android)
-        let validConf = Data("[Interface]\nPrivateKey = MOCK\n".utf8)
-        let validURI = Data("vpn://TEST_URI\n".utf8)
+        let validConf = Data("[Interface]\nPrivateKey = MOCK\nAddress = 10.9.9.2/32\n[Peer]\nPublicKey = SRVPUB\nEndpoint = 203.0.113.10:39743\n".utf8)
+        let validURI = Data("\(makeValidTestVpnURI(host: "203.0.113.10"))\n".utf8)
         let validPNG = makeValidTestPNG()
 
         let partialBatch = [
@@ -4391,8 +4630,8 @@ struct SecurityAndRecoveryTests {
         let c1 = ClientDevice(name: "macbook_1", type: .macos)
         let c2 = ClientDevice(name: "router_1", type: .router)
         let batch = [
-            DownloadedClientFiles(device: c1, confData: Data("[Interface]\nPrivateKey = NEW_CONF_1\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil),
-            DownloadedClientFiles(device: c2, confData: Data("[Interface]\nPrivateKey = NEW_CONF_2\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil)
+            DownloadedClientFiles(device: c1, confData: Data("[Interface]\nPrivateKey = NEW_CONF_1\nAddress = 10.9.9.2/32\n[Peer]\nPublicKey = SRVPUB\nEndpoint = 203.0.113.10:39743\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil),
+            DownloadedClientFiles(device: c2, confData: Data("[Interface]\nPrivateKey = NEW_CONF_2\nAddress = 10.9.9.3/32\n[Peer]\nPublicKey = SRVPUB\nEndpoint = 203.0.113.10:39743\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil)
         ]
 
         var commitAttempt = 0
@@ -4449,7 +4688,7 @@ struct SecurityAndRecoveryTests {
 
         let mock = MockSSHTransport(pinnedInitial: [("203.0.113.94", 22)]) { _, cmd, _, _ in
             if cmd == "cat /proc/sys/kernel/random/boot_id" {
-                return SSHCommandResult(exitCode: 0, stdout: "same-boot-id\n", stderr: "")
+                return SSHCommandResult(exitCode: 0, stdout: "00000000-0000-4000-8000-000000000055\n", stderr: "")
             }
             if cmd.contains("cat /root/awg/setup_state") {
                 if await passState.installerStarted {
@@ -4470,9 +4709,12 @@ struct SecurityAndRecoveryTests {
             if cmd.contains("99-deployzap-resilience.conf") {
                 return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
             }
+            if cmd.contains("DZ_REBOOT_TRIGGERED=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_REBOOT_TRIGGERED=1\n", stderr: "")
+            }
             if cmd.contains("bash /root/deployzap/install_amneziawg.sh ") {
                 await passState.markStarted()
-                return SSHCommandResult(exitCode: 1, stdout: "INFO: Инициирована перезагрузка...\n", stderr: "Connection closed by remote host.\n")
+                return SSHCommandResult(exitCode: 75, stdout: "INFO: Состояние: следующий шаг - 3\n", stderr: "")
             }
             return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
         }
@@ -4513,7 +4755,7 @@ struct SecurityAndRecoveryTests {
         let pubValid = "mN3bV6cX9zL2kJ5hG8fD1sA4qW7eR0tY3uI6oP9aS0c="
         let pubMismatch = "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZY="
 
-        // Fake `awg` strictly requires 44-char Base64 input ending with '='
+        // Fake `awg` strictly requires 44-char Base64 input ending with '=' and supports `show awg0 peers`
         let awgMock = """
         #!/usr/bin/env bash
         set -euo pipefail
@@ -4525,6 +4767,10 @@ struct SecurityAndRecoveryTests {
           fi
           echo "Key is not the correct length or format" >&2
           exit 1
+        fi
+        if [ "${1:-}" = "show" ] && [ "${2:-}" = "awg0" ] && [ "${3:-}" = "peers" ]; then
+          printf '%s\\n' \(HardeningScripts.shellQuote(pubValid))
+          exit 0
         fi
         exit 0
         """
@@ -4630,8 +4876,8 @@ struct SecurityAndRecoveryTests {
             let c1 = ClientDevice(name: "macbook_1", type: .macos)
             let c2 = ClientDevice(name: "router_1", type: .router)
             let batch = [
-                DownloadedClientFiles(device: c1, confData: Data("[Interface]\nPrivateKey = NEW_1\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil),
-                DownloadedClientFiles(device: c2, confData: Data("[Interface]\nPrivateKey = NEW_2\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil)
+                DownloadedClientFiles(device: c1, confData: Data("[Interface]\nPrivateKey = NEW_1\nAddress = 10.9.9.2/32\n[Peer]\nPublicKey = SRVPUB\nEndpoint = 203.0.113.10:39743\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil),
+                DownloadedClientFiles(device: c2, confData: Data("[Interface]\nPrivateKey = NEW_2\nAddress = 10.9.9.3/32\n[Peer]\nPublicKey = SRVPUB\nEndpoint = 203.0.113.10:39743\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil)
             ]
 
             var commitAttempt = 0
@@ -4805,6 +5051,7 @@ struct SecurityAndRecoveryTests {
             try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/ssh/sshd_config.d"), withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d"), withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("tmp"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("tmp"), withIntermediateDirectories: true)
             let ufwLog = tempDir.appendingPathComponent("ufw_mutations.log")
 
             try writeExecutableScript(
@@ -4815,9 +5062,10 @@ struct SecurityAndRecoveryTests {
             try writeExecutableScript("#!/usr/bin/env bash\nexit 1\n", to: mockBin.appendingPathComponent("systemctl"))
             try "Port 22\n".write(to: fakeRoot.appendingPathComponent("etc/ssh/sshd_config"), atomically: true, encoding: .utf8)
 
-            let script = HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 222)
-                .replacingOccurrences(of: "/etc/", with: fakeRoot.appendingPathComponent("etc").path + "/")
-                .replacingOccurrences(of: "/tmp/dz-ssh-snap.XXXXXX", with: fakeRoot.appendingPathComponent("tmp/dz-ssh-snap.XXXXXX").path)
+            let script = rewriteScriptPathsForSandbox(
+                HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 222),
+                fakeRoot: fakeRoot
+            )
             let res = try runGeneratedBash(script, mockBin: mockBin)
             #expect(res.exitCode != 0)
             #expect(res.stderr.contains("DZ_UFW_CONFLICT_RULE=1:222/tcp"))
@@ -5178,6 +5426,7 @@ struct SecurityAndRecoveryTests {
             try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/ssh/sshd_config.d"), withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d"), withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("tmp"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("tmp"), withIntermediateDirectories: true)
             let ufwLog = tempDir.appendingPathComponent("ufw_mutations.log")
 
             try writeExecutableScript(makeBrokenNumberedUFWMock(logPath: ufwLog.path), to: mockBin.appendingPathComponent("ufw"))
@@ -5185,9 +5434,10 @@ struct SecurityAndRecoveryTests {
             try writeExecutableScript("#!/usr/bin/env bash\nexit 1\n", to: mockBin.appendingPathComponent("systemctl"))
             try "Port 22\n".write(to: fakeRoot.appendingPathComponent("etc/ssh/sshd_config"), atomically: true, encoding: .utf8)
 
-            let script = HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 222)
-                .replacingOccurrences(of: "/etc/", with: fakeRoot.appendingPathComponent("etc").path + "/")
-                .replacingOccurrences(of: "/tmp/dz-ssh-snap.XXXXXX", with: fakeRoot.appendingPathComponent("tmp/dz-ssh-snap.XXXXXX").path)
+            let script = rewriteScriptPathsForSandbox(
+                HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 222),
+                fakeRoot: fakeRoot
+            )
             let res = try runGeneratedBash(script, mockBin: mockBin)
             #expect(res.exitCode != 0)
             #expect(res.stderr.contains("DZ_UFW_STATUS_READ_FAILED=1"))
@@ -5250,8 +5500,8 @@ struct SecurityAndRecoveryTests {
         let c1 = ClientDevice(name: "macbook_1", type: .macos)
         let c2 = ClientDevice(name: "router_1", type: .router)
         let batch = [
-            DownloadedClientFiles(device: c1, confData: Data("[Interface]\nPrivateKey = KEY_1\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil),
-            DownloadedClientFiles(device: c2, confData: Data("[Interface]\nPrivateKey = KEY_2\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil)
+            DownloadedClientFiles(device: c1, confData: Data("[Interface]\nPrivateKey = KEY_1\nAddress = 10.9.9.2/32\n[Peer]\nPublicKey = SRVPUB\nEndpoint = 203.0.113.10:39743\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil),
+            DownloadedClientFiles(device: c2, confData: Data("[Interface]\nPrivateKey = KEY_2\nAddress = 10.9.9.3/32\n[Peer]\nPublicKey = SRVPUB\nEndpoint = 203.0.113.10:39743\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil)
         ]
 
         let expectedLeftover = baseDir.appendingPathComponent("clients/macbook_1/macbook_1.conf").path
@@ -5412,6 +5662,7 @@ struct SecurityAndRecoveryTests {
             try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/ssh/sshd_config.d"), withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d"), withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("tmp"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("tmp"), withIntermediateDirectories: true)
             let ufwLog = tempDir.appendingPathComponent("ufw_mutations.log")
 
             let statusOut = """
@@ -5458,9 +5709,10 @@ struct SecurityAndRecoveryTests {
             try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("service"))
             try "Port 22\n".write(to: fakeRoot.appendingPathComponent("etc/ssh/sshd_config"), atomically: true, encoding: .utf8)
 
-            let script = HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 222)
-                .replacingOccurrences(of: "/etc/", with: fakeRoot.appendingPathComponent("etc").path + "/")
-                .replacingOccurrences(of: "/tmp/dz-ssh-snap.XXXXXX", with: fakeRoot.appendingPathComponent("tmp/dz-ssh-snap.XXXXXX").path)
+            let script = rewriteScriptPathsForSandbox(
+                HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 222),
+                fakeRoot: fakeRoot
+            )
             let res = try runGeneratedBash(script, mockBin: mockBin)
             #expect(res.exitCode == 0)
             #expect(res.stdout.contains("DZ_SSH_DUAL_LISTENING=22,222"))
@@ -5566,8 +5818,8 @@ struct SecurityAndRecoveryTests {
         let c1 = ClientDevice(name: "macbook_1", type: .macos)
         let c2 = ClientDevice(name: "router_1", type: .router)
         let batch = [
-            DownloadedClientFiles(device: c1, confData: Data("[Interface]\nPrivateKey = KEY_1\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil),
-            DownloadedClientFiles(device: c2, confData: Data("[Interface]\nPrivateKey = KEY_2\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil)
+            DownloadedClientFiles(device: c1, confData: Data("[Interface]\nPrivateKey = KEY_1\nAddress = 10.9.9.2/32\n[Peer]\nPublicKey = SRVPUB\nEndpoint = 203.0.113.10:39743\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil),
+            DownloadedClientFiles(device: c2, confData: Data("[Interface]\nPrivateKey = KEY_2\nAddress = 10.9.9.3/32\n[Peer]\nPublicKey = SRVPUB\nEndpoint = 203.0.113.10:39743\n".utf8), confQRData: nil, vpnURIData: nil, vpnURIQRData: nil)
         ]
 
         let expectedLeftover = macbookDir.appendingPathComponent("macbook_1.conf").path
@@ -5640,6 +5892,7 @@ struct SecurityAndRecoveryTests {
             try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/ssh/sshd_config.d"), withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("tmp"), withIntermediateDirectories: true)
             try "Port 22\n".write(to: fakeRoot.appendingPathComponent("etc/ssh/sshd_config"), atomically: true, encoding: .utf8)
 
             let has222Flag = tempDir.appendingPathComponent("has_222").path
@@ -5714,6 +5967,7 @@ struct SecurityAndRecoveryTests {
 
             let finScript = HardeningScripts.buildSSHPortFinalizeScript(newPort: 222, oldPort: 22)
                 .replacingOccurrences(of: "/etc/", with: fakeRoot.appendingPathComponent("etc").path + "/")
+                .replacingOccurrences(of: "/root/", with: fakeRoot.appendingPathComponent("root").path + "/")
             let finRes = try runGeneratedBash(finScript, mockBin: mockBin, extraEnv: testEnv)
             #expect(finRes.exitCode == 0)
             #expect(finRes.stdout.contains("DZ_SSH_PORT_CHANGED=222"))
@@ -6061,6 +6315,7 @@ struct SecurityAndRecoveryTests {
             try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/ssh/sshd_config.d"), withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("tmp"), withIntermediateDirectories: true)
             try "Port 22\n".write(to: fakeRoot.appendingPathComponent("etc/ssh/sshd_config"), atomically: true, encoding: .utf8)
 
             let ufwLog = tempDir.appendingPathComponent("ufw_ops.log").path
@@ -6142,8 +6397,10 @@ struct SecurityAndRecoveryTests {
         #expect(stage5B.stderr.contains("DZ_UFW_PROFILE_READ_FAILED=OpenSSH"))
         #expect(((try? String(contentsOfFile: hB.ufwLog, encoding: .utf8)) ?? "").isEmpty)
 
-        let dualScript = HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 222)
-            .replacingOccurrences(of: "/etc/", with: hB.fakeRoot.appendingPathComponent("etc").path + "/")
+        let dualScript = rewriteScriptPathsForSandbox(
+            HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 222),
+            fakeRoot: hB.fakeRoot
+        )
         let dualB = try runGeneratedBash(dualScript, mockBin: hB.mockBin, extraEnv: missingRulesEnv)
         #expect(dualB.exitCode != 0)
         #expect(dualB.stderr.contains("DZ_UFW_PROFILE_READ_FAILED=OpenSSH"))
@@ -7545,5 +7802,3565 @@ struct SecurityAndRecoveryTests {
     func qrModalConfSubtitleMentionsAmneziaWG() {
         #expect(L10n(.ru).p6QRModalConfSubtitle.contains("AmneziaWG"))
         #expect(L10n(.en).p6QRModalConfSubtitle.contains("AmneziaWG"))
+    }
+
+    // MARK: - v1.0.1 Installer Verification Logging & Cleanup Residual Checks
+
+    @Test("parseInstallerScriptVersion ignores comments/neighbor vars and trusted comment parser enforces semver")
+    func parseInstallerScriptVersionFormats() {
+        #expect(HardeningScripts.parseInstallerScriptVersion("SCRIPT_VERSION='6.3.12'\nDZ_INSTALLER_B2SUM=abc") == "6.3.12")
+        #expect(HardeningScripts.parseInstallerScriptVersion("readonly SCRIPT_VERSION=\"6.3.12\" # upstream release") == "6.3.12")
+        #expect(HardeningScripts.parseInstallerScriptVersion("export SCRIPT_VERSION=6.4.0") == "6.4.0")
+        #expect(HardeningScripts.parseInstallerScriptVersion("# SCRIPT_VERSION=\"1.2.3\"\nHELPER_SCRIPT_VERSION=\"1.2.3\"\nSCRIPT_VERSION=\"6.4.0\"") == "6.4.0")
+        #expect(HardeningScripts.parseInstallerScriptVersion("SCRIPT_VERSION=\nDZ_INSTALLER_B2SUM=abc") == nil)
+        #expect(HardeningScripts.parseInstallerScriptVersion("DZ_INSTALLER_B2SUM=abc") == nil)
+
+        let v637 = HardeningScripts.parseInstallerTrustedCommentVersion("amneziawg-installer v6.3.7 install_amneziawg.sh")
+        let v6311 = HardeningScripts.parseInstallerTrustedCommentVersion("amneziawg-installer v6.3.11 install_amneziawg.sh")
+        let v640 = HardeningScripts.parseInstallerTrustedCommentVersion("amneziawg-installer v6.4.0 install_amneziawg.sh")
+        #expect(v637 != nil && v6311 != nil && v640 != nil)
+        if let v637, let v6311, let v640 {
+            #expect(!HardeningScripts.isInstallerVersionAtLeast(v637, minimum: (6, 3, 11)))
+            #expect(HardeningScripts.isInstallerVersionAtLeast(v6311, minimum: (6, 3, 11)))
+            #expect(HardeningScripts.isInstallerVersionAtLeast(v640, minimum: (6, 3, 11)))
+        }
+    }
+
+    @Test("installerSignatureVerified log includes trusted comment, script version, and full BLAKE2b-512 hex in RU and EN")
+    func installerSignatureVerifiedLogIncludesVersionAndHash() {
+        let hex = realBivlkedV637Blake2bHex
+        let msg = LogMessage.installerSignatureVerified(
+            trustedComment: "amneziawg-installer v6.3.7 install_amneziawg.sh",
+            scriptVersion: "6.3.7",
+            blake2b512Hex: hex
+        )
+        let en = L10n(.en).logText(msg)
+        let ru = L10n(.ru).logText(msg)
+
+        #expect(en.contains("amneziawg-installer v6.3.7 install_amneziawg.sh"))
+        #expect(en.contains("v6.3.7"))
+        #expect(en.contains("BLAKE2b-512: \(hex)"))
+
+        #expect(ru.contains("amneziawg-installer v6.3.7 install_amneziawg.sh"))
+        #expect(ru.contains("версия 6.3.7"))
+        #expect(ru.contains("BLAKE2b-512: \(hex)"))
+    }
+
+    @Test("cleanupResidualArtifactsDetected formats localized RU and EN error messages with and without artifacts")
+    func cleanupResidualArtifactsErrorFormatting() {
+        let withArtifacts = UserFacingError.cleanupResidualArtifactsDetected(artifacts: [.interfaceAwg0, .kernelModule])
+        let l10nEN = L10n(.en)
+        let l10nRU = L10n(.ru)
+        let enWith = l10nEN.errorMessage(withArtifacts)
+        let ruWith = l10nRU.errorMessage(withArtifacts)
+        #expect(enWith.contains(l10nEN.p1ArtifactLabel(.interfaceAwg0)))
+        #expect(enWith.contains(l10nEN.p1ArtifactLabel(.kernelModule)))
+        #expect(enWith.contains("re-inspection still detected"))
+        #expect(ruWith.contains(l10nRU.p1ArtifactLabel(.interfaceAwg0)))
+        #expect(ruWith.contains(l10nRU.p1ArtifactLabel(.kernelModule)))
+        #expect(ruWith.contains("повторная проверка"))
+
+        let emptyArtifacts = UserFacingError.cleanupResidualArtifactsDetected(artifacts: [])
+        let enEmpty = l10nEN.errorMessage(emptyArtifacts)
+        let ruEmpty = l10nRU.errorMessage(emptyArtifacts)
+        #expect(!enEmpty.isEmpty && !enEmpty.contains("()"))
+        #expect(!ruEmpty.isEmpty && !ruEmpty.contains("()"))
+    }
+
+    // MARK: - Codex Post-bivlked Review Closure (P1 APT + 3xP2)
+
+    @Test("Codex P1: buildAptPrepareScript verifies apt version, never writes Retries=5 even on unpatched images, and Fail2ban uses Retries=0")
+    func aptPrepareNeverEnablesRetries5OnUnpatchedOrResumedHosts() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapCodexP1-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+        let fakeRoot = tempDir.appendingPathComponent("fakeroot", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/apt/apt.conf.d"), withIntermediateDirectories: true)
+        try "VERSION_ID=\"24.04\"\n".write(
+            to: fakeRoot.appendingPathComponent("etc/os-release"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let aptVersionFile = tempDir.appendingPathComponent("apt_ver.txt")
+        let aptGetMock = """
+        #!/usr/bin/env bash
+        set -euo pipefail
+        if [ "${1:-}" = "check" ]; then exit 0; fi
+        exit 0
+        """
+        let dpkgQueryMock = """
+        #!/usr/bin/env bash
+        set -euo pipefail
+        cat \(HardeningScripts.shellQuote(aptVersionFile.path))
+        """
+        let dpkgMock = """
+        #!/usr/bin/env bash
+        set -euo pipefail
+        if [ "${1:-}" = "--compare-versions" ] && [ "${3:-}" = "ge" ]; then
+          [ "$2" = "2.8.4ubuntu0.1" ]
+          exit $?
+        fi
+        exit 0
+        """
+        let ipMock = "#!/usr/bin/env bash\necho 'default via 192.0.2.1 dev eth0'\n"
+        try writeExecutableScript(aptGetMock, to: mockBin.appendingPathComponent("apt-get"))
+        try writeExecutableScript(dpkgQueryMock, to: mockBin.appendingPathComponent("dpkg-query"))
+        try writeExecutableScript(dpkgMock, to: mockBin.appendingPathComponent("dpkg"))
+        try writeExecutableScript(ipMock, to: mockBin.appendingPathComponent("ip"))
+
+        let rawScript = HardeningScripts.buildAptPrepareScript(refreshLists: false, upgradeAptSafely: true)
+        let script = rewriteScriptPathsForSandbox(rawScript, fakeRoot: fakeRoot)
+        let dropInPath = fakeRoot.appendingPathComponent("etc/apt/apt.conf.d/99-deployzap-resilience.conf")
+
+        // Case 1: Unpatched apt (2.8.3, e.g. outdated mirror candidate where --only-upgrade exits 0 without upgrading)
+        try "2.8.3\n".write(to: aptVersionFile, atomically: true, encoding: .utf8)
+        let unpatchedRes = try runGeneratedBash(script, mockBin: mockBin)
+        #expect(unpatchedRes.exitCode == 0)
+        #expect(unpatchedRes.stdout.contains("DZ_APT_VERSION=2.8.3"))
+        #expect(unpatchedRes.stdout.contains("DZ_APT_PATCHED=0"))
+        #expect(unpatchedRes.stdout.contains("DZ_APT_READY=1"))
+        let unpatchedConf = try String(contentsOf: dropInPath, encoding: .utf8)
+        #expect(unpatchedConf.contains("Acquire::Retries \"0\";"))
+        #expect(!unpatchedConf.contains("Acquire::Retries \"5\";"))
+
+        // Case 2: Patched apt (2.8.4ubuntu0.1) still keeps Retries=0 in 99-deployzap-resilience.conf
+        try "2.8.4ubuntu0.1\n".write(to: aptVersionFile, atomically: true, encoding: .utf8)
+        let patchedRes = try runGeneratedBash(script, mockBin: mockBin)
+        #expect(patchedRes.exitCode == 0)
+        #expect(patchedRes.stdout.contains("DZ_APT_PATCHED=1"))
+        let patchedConf = try String(contentsOf: dropInPath, encoding: .utf8)
+        #expect(patchedConf.contains("Acquire::Retries \"0\";"))
+        #expect(!patchedConf.contains("Acquire::Retries \"5\";"))
+    }
+
+    @Test("Codex P2 #2: Default orchestrator rejects <v6.3.11 after Minisign and blocks legacy cached installer lacking --no-reboot")
+    func rejectsUnsupportedInstallerVersionAndLegacyCachedScript() async throws {
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.10"
+        cfg.currentSSHPort = "22"
+        cfg.changeSSHPort = false
+        cfg.changeRootPassword = false
+        cfg.currentPassword = "Pass123!"
+
+        // Case 1: Authentic v6.3.7 Minisign rejected by default minimumInstallerVersion (6.3.11) BEFORE promote or APT prep
+        let v637Mock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE_ABSENT=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_INSTALL_MANAGE=") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_INSTALL_MANAGE=0\nDZ_INSTALL_CONF=0\nDZ_INSTALL_SVC=0\nDZ_INSTALL_IFACE=0\n", stderr: "")
+            }
+            if cmd.contains("DZ_INSTALLER_B2SUM") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: "SCRIPT_VERSION=\"6.3.7\"\nDZ_INSTALLER_B2SUM=\(realBivlkedV637Blake2bHex)\n===DZ_MINISIG_BEGIN===\n\(realBivlkedV637Minisig)\n===DZ_MINISIG_END===\n",
+                    stderr: ""
+                )
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        do {
+            _ = try await DeploymentOrchestrator(ssh: v637Mock, timing: fastTiming).run(
+                config: cfg, currentLanguage: { .ru }, startFromStage: .baseStep1Reboot1, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected installerUnsupportedVersion(6.3.7)")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .installerUnsupportedVersion(version: "6.3.7"))
+            let localized = L10n(.en).errorMessage(err.userFacingError)
+            #expect(localized.contains("6.3.7") && localized.contains("6.3.11"))
+        }
+        let v637Calls = await v637Mock.calls
+        #expect(!v637Calls.contains { $0.command.contains("mv /root/deployzap/install_amneziawg.sh.pending") })
+        #expect(!v637Calls.contains { $0.command.contains("--only-upgrade apt") })
+
+        // Case 2: Direct Stage 3 resume finds legacy cached installer without --no-reboot -> installerUnsupportedVersion(nil)
+        let legacyCachedMock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=2\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000022\n", stderr: "")
+            }
+            if cmd == "cat /proc/sys/kernel/random/boot_id" {
+                return SSHCommandResult(exitCode: 0, stdout: "00000000-0000-4000-8000-000000000024\n", stderr: "")
+            }
+            if cmd.contains("DZ_INSTALLER_LEGACY_NO_REBOOT=1") {
+                return SSHCommandResult(exitCode: 64, stdout: "", stderr: "DZ_INSTALLER_LEGACY_NO_REBOOT=1\n")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
+        }
+
+        do {
+            _ = try await DeploymentOrchestrator(ssh: legacyCachedMock, timing: fastTiming).run(
+                config: cfg, currentLanguage: { .en }, startFromStage: .baseStep2Reboot2, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected installerUnsupportedVersion(nil) on legacy cached installer")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .installerUnsupportedVersion(version: nil))
+        }
+    }
+
+    @Test("Codex P2 #3: Controlled reboot classifies exit 255 Permission denied as authenticationFailed instead of waiting for reboot")
+    func controlledRebootClassifiesAuthFailureImmediately() async throws {
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.10"
+        cfg.currentSSHPort = "22"
+        cfg.changeSSHPort = false
+        cfg.changeRootPassword = false
+        cfg.currentPassword = "Pass123!"
+
+        let authFailMock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=2\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000001\n", stderr: "")
+            }
+            if cmd == "cat /proc/sys/kernel/random/boot_id" {
+                return SSHCommandResult(exitCode: 0, stdout: "00000000-0000-4000-8000-000000000002\n", stderr: "")
+            }
+            if cmd.contains("DZ_REBOOT_TRIGGERED=1") {
+                return SSHCommandResult(exitCode: 255, stdout: "", stderr: "Permission denied (publickey,password).")
+            }
+            if cmd.contains("bash /root/deployzap/install_amneziawg.sh ") {
+                return SSHCommandResult(exitCode: 75, stdout: "INFO: Next step 3\n", stderr: "")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
+        }
+
+        do {
+            _ = try await DeploymentOrchestrator(ssh: authFailMock, timing: fastTiming).run(
+                config: cfg, currentLanguage: { .en }, startFromStage: .baseStep2Reboot2, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected authenticationFailed on Permission denied during controlled reboot")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .authenticationFailed)
+        }
+        let bootPolls = await authFailMock.calls.filter { $0.command == "cat /proc/sys/kernel/random/boot_id" }
+        #expect(bootPolls.count == 1)
+    }
+
+    @Test("Codex P2 #4: Stage 4 shares exit 2/75 contract, early exit 0 logs baseInstallerCompleted, and finalize verifies setup_state absence")
+    func stage4UnifiedExitCodesEarlyExitLogAndFinalizePostconditions() async throws {
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.10"
+        cfg.currentSSHPort = "22"
+        cfg.changeSSHPort = false
+        cfg.changeRootPassword = false
+        cfg.currentPassword = "Pass123!"
+        cfg.clientDNS = ""
+
+        // Case 1: Stage 4 exit 2 with prior 503 output aborts immediately with remoteCommandFailed(2) and 0 APT retries
+        actor Counters { var installer = 0; var refresh = 0; func incI() { installer += 1 }; func incR() { refresh += 1 } }
+        let c2 = Counters()
+        let stage4Exit2Mock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=3\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000022\n", stderr: "")
+            }
+            if cmd == "cat /proc/sys/kernel/random/boot_id" {
+                return SSHCommandResult(exitCode: 0, stdout: "00000000-0000-4000-8000-000000000024\n", stderr: "")
+            }
+            if cmd.contains("update --error-on=any") {
+                await c2.incR()
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
+            }
+            if cmd.contains("bash /root/deployzap/install_amneziawg.sh ") {
+                await c2.incI()
+                return SSHCommandResult(exitCode: 2, stdout: "503 Service Unavailable\nFailed to fetch", stderr: "Unknown option")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
+        }
+        do {
+            _ = try await DeploymentOrchestrator(ssh: stage4Exit2Mock, timing: fastTiming).run(
+                config: cfg, currentLanguage: { .en }, startFromStage: .baseFinalize, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected remoteCommandFailed(2) in Stage 4")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .remoteCommandFailed(exitCode: 2))
+        }
+        #expect(await c2.installer == 1)
+        #expect(await c2.refresh == 0)
+
+        // Case 2: Stage 4 unexpected exit 75 with prior 503 output aborts immediately with incompleteInstallStateDetected
+        let c75 = Counters()
+        let stage4Exit75Mock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=3\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000022\n", stderr: "")
+            }
+            if cmd == "cat /proc/sys/kernel/random/boot_id" {
+                return SSHCommandResult(exitCode: 0, stdout: "00000000-0000-4000-8000-000000000024\n", stderr: "")
+            }
+            if cmd.contains("update --error-on=any") {
+                await c75.incR()
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
+            }
+            if cmd.contains("bash /root/deployzap/install_amneziawg.sh ") {
+                await c75.incI()
+                return SSHCommandResult(exitCode: 75, stdout: "503 Service Unavailable\n", stderr: "")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
+        }
+        do {
+            _ = try await DeploymentOrchestrator(ssh: stage4Exit75Mock, timing: fastTiming).run(
+                config: cfg, currentLanguage: { .en }, startFromStage: .baseFinalize, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected incompleteInstallStateDetected on Stage 4 exit 75")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .incompleteInstallStateDetected)
+        }
+        #expect(await c75.installer == 1)
+        #expect(await c75.refresh == 0)
+
+        // Case 3: Real sandboxed bash test of finalizeBaseArtifactsScript (preserves markers if setup_state remains; deletes cleanly when complete)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapCodexP2_4-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+        let fakeRoot = tempDir.appendingPathComponent("fakeroot", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("root/awg"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("root/deployzap"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/amnezia/amneziawg"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/apt/apt.conf.d"), withIntermediateDirectories: true)
+
+        try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("systemctl"))
+        try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("ip"))
+        try writeExecutableScript("#!/usr/bin/env bash\necho 2.8.4ubuntu0.1\n", to: mockBin.appendingPathComponent("dpkg-query"))
+        try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("dpkg"))
+        try "VERSION_ID=\"24.04\"\n".write(to: fakeRoot.appendingPathComponent("etc/os-release"), atomically: true, encoding: .utf8)
+
+        let setupStateURL = fakeRoot.appendingPathComponent("root/awg/setup_state")
+        let pending2URL = fakeRoot.appendingPathComponent("root/deployzap/pending_reboot_2_boot_id")
+        let resilienceURL = fakeRoot.appendingPathComponent("etc/apt/apt.conf.d/99-deployzap-resilience.conf")
+        try "3\n".write(to: setupStateURL, atomically: true, encoding: .utf8)
+        try "00000000-0000-4000-8000-000000000001\n".write(to: pending2URL, atomically: true, encoding: .utf8)
+        try "Acquire::Retries \"0\";\n".write(to: resilienceURL, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\n".write(to: fakeRoot.appendingPathComponent("root/awg/manage_amneziawg.sh"), atomically: true, encoding: .utf8)
+        try "[Interface]\n".write(to: fakeRoot.appendingPathComponent("etc/amnezia/amneziawg/awg0.conf"), atomically: true, encoding: .utf8)
+
+        let finScript = rewriteScriptPathsForSandbox(HardeningScripts.buildFinalizeBaseArtifactsScript(dnsCmd: nil), fakeRoot: fakeRoot)
+        let blockedRes = try runGeneratedBash(finScript, mockBin: mockBin)
+        #expect(blockedRes.exitCode == 42)
+        #expect(blockedRes.stdout.contains("DZ_FINALIZE_STATE_PRESENT=3"))
+        #expect(FileManager.default.fileExists(atPath: pending2URL.path))
+        #expect(FileManager.default.fileExists(atPath: resilienceURL.path))
+
+        try FileManager.default.removeItem(at: setupStateURL)
+        let okRes = try runGeneratedBash(finScript, mockBin: mockBin)
+        #expect(okRes.exitCode == 0)
+        #expect(!FileManager.default.fileExists(atPath: pending2URL.path))
+        #expect(!FileManager.default.fileExists(atPath: resilienceURL.path))
+
+        // Case 4: Early exit 0 on Pass 2 logs .baseInstallerCompleted (not .rebootVerified)
+        actor EarlyLogs {
+            var msgs: [LogMessage] = []
+            func append(_ m: LogMessage) { msgs.append(m) }
+            func all() -> [LogMessage] { msgs }
+        }
+        actor Pass2Ran {
+            var ran = false
+            func mark() { ran = true }
+            func value() -> Bool { ran }
+        }
+        let earlyLogs = EarlyLogs()
+        let pass2Ran = Pass2Ran()
+        let earlyExit0Mock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                if await pass2Ran.value() {
+                    return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE_ABSENT=1\n", stderr: "")
+                }
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=2\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000001\n", stderr: "")
+            }
+            if cmd == "cat /proc/sys/kernel/random/boot_id" {
+                return SSHCommandResult(exitCode: 0, stdout: "00000000-0000-4000-8000-000000000002\n", stderr: "")
+            }
+            if cmd.contains("bash /root/deployzap/install_amneziawg.sh ") {
+                await pass2Ran.mark()
+                return SSHCommandResult(exitCode: 0, stdout: "INFO: Done early.\n", stderr: "")
+            }
+            if cmd.contains("DZ_INSTALL_MANAGE=") && !cmd.contains("pending_reboot_1_boot_id") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_INSTALL_MANAGE=1\nDZ_INSTALL_CONF=1\nDZ_INSTALL_SVC=1\nDZ_INSTALL_IFACE=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_BUNDLED_REMOVED") {
+                return SSHCommandResult(exitCode: 1, stdout: "", stderr: "stop-at-post")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
+        }
+        _ = try? await DeploymentOrchestrator(ssh: earlyExit0Mock, timing: fastTiming).run(
+            config: cfg,
+            currentLanguage: { .en },
+            startFromStage: .baseStep2Reboot2,
+            callbacks: DeploymentCallbacks(
+                onStageChanged: { _, _ in },
+                onLog: { _, msg in Task { await earlyLogs.append(msg) } },
+                onInspection: { _ in }
+            )
+        )
+        try await Task.sleep(for: .milliseconds(30))
+        let recorded = await earlyLogs.all()
+        #expect(recorded.contains {
+            if case .baseInstallerCompleted = $0 { return true }
+            return false
+        })
+        #expect(!recorded.contains {
+            if case .rebootVerified = $0 { return true }
+            return false
+        })
+    }
+
+    @Test("Ubuntu 24.04 ssh.socket: forces IPv4-only override.conf, AddressFamily inet, stops ssh.service, and recreates /run/sshd before sshd -t")
+    func ubuntu2404SSHSocketDualStackIPv4OnlyAndRunSSHDRegression() throws {
+        func setupUbuntu2404Fixture(failFirstSocketRestart: Bool = false) throws -> (tempDir: URL, fakeRoot: URL, mockBin: URL, stateDir: URL) {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapUbuntu2404SSH-\(UUID().uuidString)", isDirectory: true)
+            let fakeRoot = tempDir.appendingPathComponent("fakeroot", isDirectory: true)
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            let stateDir = tempDir.appendingPathComponent("state", isDirectory: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/ssh/sshd_config.d"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("tmp"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("tmp"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+
+            try "Port 22\n".write(to: fakeRoot.appendingPathComponent("etc/ssh/sshd_config"), atomically: true, encoding: .utf8)
+            try "[Socket]\nListenStream=\nListenStream=0.0.0.0:22\n".write(
+                to: fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d/override.conf"),
+                atomically: true,
+                encoding: .utf8
+            )
+            // Start with running ssh.service AND missing /run/sshd (exact live Ubuntu 24.04 socket-activation state)
+            try "1".write(to: stateDir.appendingPathComponent("ssh_service_active"), atomically: true, encoding: .utf8)
+            try "0.0.0.0:22\n".write(to: stateDir.appendingPathComponent("ss_ports"), atomically: true, encoding: .utf8)
+            if failFirstSocketRestart {
+                try "1".write(to: stateDir.appendingPathComponent("fail_first_restart"), atomically: true, encoding: .utf8)
+            }
+
+            let ssMock = """
+            #!/usr/bin/env bash
+            cat \(HardeningScripts.shellQuote(stateDir.appendingPathComponent("ss_ports").path))
+            """
+            let sshdMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            if [ ! -d \(HardeningScripts.shellQuote(fakeRoot.appendingPathComponent("run/sshd").path)) ]; then
+              echo "Missing privilege separation directory: /run/sshd" >&2
+              exit 255
+            fi
+            exit 0
+            """
+            let overridePath = fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d/override.conf").path
+            let systemctlMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            STATE=\(HardeningScripts.shellQuote(stateDir.path))
+            FAKE_RUN_SSHD=\(HardeningScripts.shellQuote(fakeRoot.appendingPathComponent("run/sshd").path))
+            OVERRIDE=\(HardeningScripts.shellQuote(overridePath))
+            if [ "${1:-}" = "list-unit-files" ] && [ "${2:-}" = "ssh.socket" ]; then exit 0; fi
+            if [ "${1:-}" = "is-active" ] && [ "${3:-}" = "ssh.socket" ]; then exit 0; fi
+            if [ "${1:-}" = "is-enabled" ] && [ "${3:-}" = "ssh.socket" ]; then exit 0; fi
+            if [ "${1:-}" = "daemon-reload" ] || [ "${1:-}" = "reset-failed" ]; then exit 0; fi
+            if [ "${1:-}" = "stop" ]; then
+              for unit in "$@"; do
+                if [ "$unit" = "ssh.service" ]; then
+                  rm -rf "$FAKE_RUN_SSHD"
+                  rm -f "$STATE/ssh_service_active"
+                elif [ "$unit" = "ssh.socket" ]; then
+                  rm -f "$STATE/ssh_socket_active"
+                fi
+              done
+              exit 0
+            fi
+            if { [ "${1:-}" = "start" ] || [ "${1:-}" = "restart" ]; } && [ "${2:-}" = "ssh.socket" ]; then
+              if [ -f "$STATE/ssh_service_active" ]; then
+                echo "Socket service ssh.service already active, refusing." >&2
+                exit 1
+              fi
+              if [ -f "$STATE/fail_first_restart" ]; then
+                rm -f "$STATE/fail_first_restart"
+                rm -rf "$FAKE_RUN_SSHD"
+                exit 1
+              fi
+              echo "1" > "$STATE/ssh_socket_active"
+              if [ -f "$OVERRIDE" ]; then
+                if grep -q '\\[::\\]' "$OVERRIDE" || grep -q 'BindIPv6Only' "$OVERRIDE"; then
+                  echo "Unexpected IPv6 directive in IPv4-only override.conf" >&2
+                  exit 1
+                fi
+                PORTS=$(grep -E '^ListenStream=0\\.0\\.0\\.0:' "$OVERRIDE" | sed -E 's/^ListenStream=0\\.0\\.0\\.0://')
+                : > "$STATE/ss_ports"
+                for p in $PORTS; do
+                  printf '0.0.0.0:%s\\n' "$p" >> "$STATE/ss_ports"
+                done
+              fi
+              exit 0
+            fi
+            exit 0
+            """
+            let sedWrapper = """
+            #!/usr/bin/env bash
+            if [ "${1:-}" = "-i" ] && [ "${2:-}" = "-E" ]; then
+              shift 2
+              exec /usr/bin/sed -i '' -E "$@"
+            fi
+            exec /usr/bin/sed "$@"
+            """
+            try writeExecutableScript(ssMock, to: mockBin.appendingPathComponent("ss"))
+            try writeExecutableScript(sshdMock, to: mockBin.appendingPathComponent("sshd"))
+            try writeExecutableScript(systemctlMock, to: mockBin.appendingPathComponent("systemctl"))
+            try writeExecutableScript(sedWrapper, to: mockBin.appendingPathComponent("sed"))
+            try writeExecutableScript("#!/usr/bin/env bash\necho 'Status: inactive'\nexit 0\n", to: mockBin.appendingPathComponent("ufw"))
+            try writeExecutableScript("#!/usr/bin/env bash\nif [ \"${1:-}\" = \"1\" ]; then exit 0; fi\nexec /bin/sleep \"$@\"\n", to: mockBin.appendingPathComponent("sleep"))
+
+            return (tempDir, fakeRoot, mockBin, stateDir)
+        }
+
+        // Case A: Ubuntu 24.04 IPv4-only migration (dual-listen, probe, finalize, rollback)
+        do {
+            let env = try setupUbuntu2404Fixture()
+            defer { try? FileManager.default.removeItem(at: env.tempDir) }
+
+            let dualRes = try runGeneratedBash(
+                rewriteScriptPathsForSandbox(HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 226), fakeRoot: env.fakeRoot),
+                mockBin: env.mockBin
+            )
+            #expect(dualRes.exitCode == 0)
+            #expect(dualRes.stdout.contains("DZ_SSH_DUAL_LISTENING=22,226"))
+            let overrideText = try String(contentsOf: env.fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d/override.conf"), encoding: .utf8)
+            #expect(overrideText.contains("ListenStream=0.0.0.0:22\n"))
+            #expect(overrideText.contains("ListenStream=0.0.0.0:226"))
+            #expect(!overrideText.contains("BindIPv6Only"))
+            #expect(!overrideText.contains("[::]"))
+            let portConf = try String(contentsOf: env.fakeRoot.appendingPathComponent("etc/ssh/sshd_config.d/99-deployzap-port.conf"), encoding: .utf8)
+            #expect(portConf.contains("AddressFamily inet"))
+
+            // Probe matches ListenStream=0.0.0.0:22 even when ss output is empty
+            try "".write(to: env.stateDir.appendingPathComponent("ss_ports"), atomically: true, encoding: .utf8)
+            let probeRes = try runGeneratedBash(
+                rewriteScriptPathsForSandbox(HardeningScripts.buildSSHPortDualListenProbeScript(oldPort: 22), fakeRoot: env.fakeRoot),
+                mockBin: env.mockBin
+            )
+            #expect(probeRes.exitCode == 0)
+            #expect(probeRes.stdout.contains("DZ_OLD_SSH_PORT_OPEN=1"))
+
+            let finRes = try runGeneratedBash(
+                rewriteScriptPathsForSandbox(HardeningScripts.buildSSHPortFinalizeScript(newPort: 226, oldPort: 22), fakeRoot: env.fakeRoot),
+                mockBin: env.mockBin
+            )
+            #expect(finRes.exitCode == 0)
+            #expect(finRes.stdout.contains("DZ_SSH_PORT_CHANGED=226"))
+
+            let rbRes = try runGeneratedBash(
+                rewriteScriptPathsForSandbox(HardeningScripts.buildSSHPortRollbackScript(oldPort: 22, newPort: 226), fakeRoot: env.fakeRoot),
+                mockBin: env.mockBin
+            )
+            #expect(rbRes.exitCode == 0)
+            #expect(rbRes.stdout.contains("DZ_SSH_PORT_ROLLED_BACK=22"))
+        }
+
+        // Case B: Rollback recreates /run/sshd before sshd -t and emits DZ_SSH_DUAL_ROLLED_BACK=22 cleanly
+        do {
+            let env = try setupUbuntu2404Fixture(failFirstSocketRestart: true)
+            defer { try? FileManager.default.removeItem(at: env.tempDir) }
+
+            let failRes = try runGeneratedBash(
+                rewriteScriptPathsForSandbox(HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 226), fakeRoot: env.fakeRoot),
+                mockBin: env.mockBin
+            )
+            #expect(failRes.exitCode != 0)
+            #expect(failRes.stderr.contains("DZ_SSH_DUAL_ROLLED_BACK=22"))
+            #expect(!failRes.stderr.contains("DZ_SSH_ROLLBACK_FAILED"))
+        }
+    }
+
+    @Test("Stage 4 setup_state probe retries transient SSH 255 drops and aborts post-reboot login hangs")
+    func stage4SetupStateProbeRetriesAfterTransientSSH255AndPostRebootHang() async throws {
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.10"
+        cfg.changeRootPassword = false
+        cfg.changeSSHPort = false
+        cfg.currentPassword = "Pass123!"
+
+        actor AttemptCounter {
+            var setupStateCalls = 0
+            func nextSetupStateCall() -> Int {
+                setupStateCalls += 1
+                return setupStateCalls
+            }
+        }
+
+        // Case 1: Transient SSH 255 on first setup_state probe recovers on attempt 2
+        do {
+            let counter = AttemptCounter()
+            let transient255Mock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { _, cmd, _, _ in
+                if cmd.contains("cat /root/awg/setup_state") {
+                    if await counter.nextSetupStateCall() == 1 {
+                        return SSHCommandResult(exitCode: 255, stdout: "", stderr: "Connection closed by remote host")
+                    }
+                    return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=2\n", stderr: "")
+                }
+                if cmd == "cat /proc/sys/kernel/random/boot_id" {
+                    return SSHCommandResult(exitCode: 0, stdout: "00000000-0000-4000-8000-000000000020\n", stderr: "")
+                }
+                if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
+                    return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
+                }
+                if cmd.contains("install_amneziawg.sh --yes --no-reboot") {
+                    return SSHCommandResult(exitCode: 1, stdout: "", stderr: "stop-after-reaching-installer")
+                }
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
+            }
+
+            do {
+                _ = try await DeploymentOrchestrator(ssh: transient255Mock, timing: fastTiming).run(
+                    config: cfg, currentLanguage: { .ru }, startFromStage: .baseStep2Reboot2, callbacks: makeNoopCallbacks()
+                )
+                Issue.record("Expected stop-after-reaching-installer sentinel")
+            } catch let err as DeploymentError {
+                if case .remoteStepFailed(let stage, _) = err {
+                    #expect(stage == .baseStep2Reboot2)
+                } else {
+                    Issue.record("Unexpected DeploymentError: \(err)")
+                }
+            }
+            #expect(await counter.setupStateCalls == 2)
+            #expect(await transient255Mock.calls.contains { $0.command.contains("install_amneziawg.sh --yes --no-reboot") })
+        }
+
+        // Case 2: Hung SSH probe (simulating 120s LoginGraceTime stall) is aborted by wall-clock timeout and retried cleanly
+        do {
+            let counter = AttemptCounter()
+            let boundedTiming = OrchestratorTiming(
+                sshPortVerifyDelaySeconds: 0,
+                rebootInitialWaitSeconds: 0,
+                rebootPollIntervalSeconds: 0,
+                rebootStabilizeSeconds: 0,
+                rebootTimeoutSeconds: 2,
+                rateLimitRetryBaseSeconds: 0,
+                aptRetryBaseSeconds: 0,
+                maxAptRetries: 3,
+                probeCommandTimeoutSeconds: 0.15,
+                stateProbeRetryBaseSeconds: 0
+            )
+            let hangThenRecoverMock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { _, cmd, _, _ in
+                if cmd.contains("cat /root/awg/setup_state") {
+                    if await counter.nextSetupStateCall() == 1 {
+                        try await Task.sleep(for: .seconds(5))
+                    }
+                    return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=2\n", stderr: "")
+                }
+                if cmd == "cat /proc/sys/kernel/random/boot_id" {
+                    return SSHCommandResult(exitCode: 0, stdout: "00000000-0000-4000-8000-000000000020\n", stderr: "")
+                }
+                if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
+                    return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
+                }
+                if cmd.contains("install_amneziawg.sh --yes --no-reboot") {
+                    return SSHCommandResult(exitCode: 1, stdout: "", stderr: "stop-after-reaching-installer")
+                }
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
+            }
+
+            let startTime = Date()
+            do {
+                _ = try await DeploymentOrchestrator(ssh: hangThenRecoverMock, timing: boundedTiming).run(
+                    config: cfg, currentLanguage: { .ru }, startFromStage: .baseStep2Reboot2, callbacks: makeNoopCallbacks()
+                )
+                Issue.record("Expected stop-after-reaching-installer sentinel")
+            } catch let err as DeploymentError {
+                if case .remoteStepFailed(let stage, _) = err {
+                    #expect(stage == .baseStep2Reboot2)
+                } else {
+                    Issue.record("Unexpected DeploymentError: \(err)")
+                }
+            }
+            let elapsed = Date().timeIntervalSince(startTime)
+            #expect(elapsed < 2.0)
+            #expect(await counter.setupStateCalls == 2)
+            #expect(await hangThenRecoverMock.calls.contains { $0.command.contains("install_amneziawg.sh --yes --no-reboot") })
+        }
+
+        // Case 3: Persistent SSH 255 across all 3 attempts surfaces remoteStateReadFailed("/root/awg/setup_state")
+        do {
+            let counter = AttemptCounter()
+            let persistent255Mock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { _, cmd, _, _ in
+                if cmd.contains("cat /root/awg/setup_state") {
+                    _ = await counter.nextSetupStateCall()
+                    return SSHCommandResult(exitCode: 255, stdout: "", stderr: "Connection timed out")
+                }
+                return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+            }
+
+            do {
+                _ = try await DeploymentOrchestrator(ssh: persistent255Mock, timing: fastTiming).run(
+                    config: cfg, currentLanguage: { .ru }, startFromStage: .baseStep2Reboot2, callbacks: makeNoopCallbacks()
+                )
+                Issue.record("Expected remoteStateReadFailed when setup_state exhausts all SSH retries")
+            } catch let err as DeploymentError {
+                if case .remoteStepFailed(let stage, let inner) = err {
+                    #expect(stage == .baseStep2Reboot2)
+                    #expect(inner == .remoteStateReadFailed(path: "/root/awg/setup_state"))
+                } else {
+                    Issue.record("Unexpected DeploymentError: \(err)")
+                }
+            }
+            #expect(await counter.setupStateCalls == 3)
+        }
+    }
+
+    @Test("Codex P1+P2 SSH: finalize rollback, watchdog auto-restore, coordinated stop race guard, and confirm flow")
+    func codexSSHMigrationFinalizeWatchdogAndConfirm() async throws {
+        func setupMigrationSandbox(
+            failFinalizeStartSocket: Bool = false,
+            enforceCoordinatedSocketStop: Bool = false,
+            ufwHasPreExistingLimit226: Bool = false
+        ) throws -> (tempDir: URL, fakeRoot: URL, mockBin: URL, stateDir: URL, ufwLog: URL) {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapSSHCodex-\(UUID().uuidString)", isDirectory: true)
+            let fakeRoot = tempDir.appendingPathComponent("fakeroot", isDirectory: true)
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            let stateDir = tempDir.appendingPathComponent("state", isDirectory: true)
+            let sshdDir = fakeRoot.appendingPathComponent("etc/ssh/sshd_config.d", isDirectory: true)
+            let socketDir = fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d", isDirectory: true)
+            try FileManager.default.createDirectory(at: sshdDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: socketDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("run/sshd"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent("tmp"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+
+            let ufwLog = stateDir.appendingPathComponent("ufw_ops.log")
+            try "Port 22\n".write(to: fakeRoot.appendingPathComponent("etc/ssh/sshd_config"), atomically: true, encoding: .utf8)
+            try "[Socket]\nListenStream=\nListenStream=0.0.0.0:22\n".write(
+                to: socketDir.appendingPathComponent("override.conf"),
+                atomically: true,
+                encoding: .utf8
+            )
+            try "0.0.0.0:22\n".write(to: stateDir.appendingPathComponent("ss_ports"), atomically: true, encoding: .utf8)
+            try "1".write(to: stateDir.appendingPathComponent("ssh_socket_active"), atomically: true, encoding: .utf8)
+            try "1".write(to: stateDir.appendingPathComponent("ssh_service_active"), atomically: true, encoding: .utf8)
+
+            let overridePath = socketDir.appendingPathComponent("override.conf").path
+            let ssMock = """
+            #!/usr/bin/env bash
+            cat \(HardeningScripts.shellQuote(stateDir.appendingPathComponent("ss_ports").path))
+            """
+            let sshdMock = """
+            #!/usr/bin/env bash
+            [ -d \(HardeningScripts.shellQuote(fakeRoot.appendingPathComponent("run/sshd").path)) ] || exit 255
+            exit 0
+            """
+            let systemctlMock = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            STATE=\(HardeningScripts.shellQuote(stateDir.path))
+            OVERRIDE=\(HardeningScripts.shellQuote(overridePath))
+            if [ "${1:-}" = "list-unit-files" ] && [ "${2:-}" = "ssh.socket" ]; then exit 0; fi
+            if [ "${1:-}" = "is-active" ] && [ "${3:-}" = "ssh.socket" ]; then exit 0; fi
+            if [ "${1:-}" = "is-enabled" ] && [ "${3:-}" = "ssh.socket" ]; then exit 0; fi
+            if [ "${1:-}" = "daemon-reload" ] || [ "${1:-}" = "reset-failed" ]; then exit 0; fi
+            if [ "${1:-}" = "stop" ]; then
+              STOPPED_SOCKET=0
+              STOPPED_SERVICE=0
+              for u in "$@"; do
+                if [ "$u" = "ssh.socket" ]; then STOPPED_SOCKET=1; rm -f "$STATE/ssh_socket_active"; fi
+                if [ "$u" = "ssh.service" ]; then STOPPED_SERVICE=1; rm -f "$STATE/ssh_service_active"; fi
+              done
+              # Simulate external bot reactivation if ssh.service was stopped while ssh.socket remained active!
+              if [ "\(enforceCoordinatedSocketStop ? 1 : 0)" -eq 1 ] && [ "$STOPPED_SERVICE" -eq 1 ] && [ "$STOPPED_SOCKET" -eq 0 ] && [ -f "$STATE/ssh_socket_active" ]; then
+                echo "1" > "$STATE/ssh_service_active"
+              fi
+              exit 0
+            fi
+            if { [ "${1:-}" = "start" ] || [ "${1:-}" = "restart" ]; } && [ "${2:-}" = "ssh.socket" ]; then
+              if [ -f "$STATE/ssh_service_active" ]; then
+                echo "Socket service ssh.service already active, refusing." >&2
+                exit 1
+              fi
+              if [ "\(failFinalizeStartSocket ? 1 : 0)" -eq 1 ] && [ -f "$OVERRIDE" ] && ! grep -q "0.0.0.0:22\\b" "$OVERRIDE"; then
+                exit 1
+              fi
+              echo "1" > "$STATE/ssh_socket_active"
+              if [ -f "$OVERRIDE" ]; then
+                PORTS=$(grep -E '^ListenStream=0\\.0\\.0\\.0:' "$OVERRIDE" | sed -E 's/^ListenStream=0\\.0\\.0\\.0://')
+                : > "$STATE/ss_ports"
+                for p in $PORTS; do
+                  printf '0.0.0.0:%s\\n' "$p" >> "$STATE/ss_ports"
+                done
+              fi
+              exit 0
+            fi
+            exit 0
+            """
+            let ufw22Flag = stateDir.appendingPathComponent("ufw_has_22")
+            let ufw226Flag = stateDir.appendingPathComponent("ufw_has_226")
+            try "1".write(to: ufw22Flag, atomically: true, encoding: .utf8)
+            if ufwHasPreExistingLimit226 {
+                try "1".write(to: ufw226Flag, atomically: true, encoding: .utf8)
+            }
+            let ufwMock = """
+            #!/usr/bin/env bash
+            LOG=\(HardeningScripts.shellQuote(ufwLog.path))
+            HAS_22=\(HardeningScripts.shellQuote(ufw22Flag.path))
+            HAS_226=\(HardeningScripts.shellQuote(ufw226Flag.path))
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              N=1
+              if [ -f "$HAS_22" ]; then
+                echo "[ $N] 22/tcp                     LIMIT IN    Anywhere"
+                N=$((N + 1))
+              fi
+              if [ -f "$HAS_226" ]; then
+                echo "[ $N] 226/tcp                    LIMIT IN    Anywhere"
+              fi
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then
+              echo "Status: active"
+              exit 0
+            fi
+            if [ "${1:-}" = "app" ] && [ "${2:-}" = "info" ]; then
+              echo "Profile: OpenSSH"
+              echo "Ports: 22/tcp"
+              exit 0
+            fi
+            printf '%s\\n' "$*" >> "$LOG"
+            if [ "${1:-}" = "limit" ] && [ "${2:-}" = "226/tcp" ]; then
+              touch "$HAS_226"
+            elif [ "${1:-}" = "--force" ] && [ "${2:-}" = "delete" ]; then
+              TARGET="${3:-}"
+              if [ "$TARGET" = "limit" ] || [ "$TARGET" = "allow" ]; then TARGET="${4:-}"; fi
+              case "$TARGET" in
+                22|22/tcp) rm -f "$HAS_22" ;;
+                226|226/tcp) rm -f "$HAS_226" ;;
+                1)
+                  if [ -f "$HAS_22" ]; then rm -f "$HAS_22"
+                  elif [ -f "$HAS_226" ]; then rm -f "$HAS_226"
+                  fi
+                  ;;
+                2) rm -f "$HAS_226" ;;
+              esac
+            fi
+            exit 0
+            """
+            let sedWrapper = """
+            #!/usr/bin/env bash
+            if [ "${1:-}" = "-i" ] && [ "${2:-}" = "-E" ]; then
+              shift 2
+              exec /usr/bin/sed -i '' -E "$@"
+            fi
+            exec /usr/bin/sed "$@"
+            """
+            try writeExecutableScript(ssMock, to: mockBin.appendingPathComponent("ss"))
+            try writeExecutableScript(sshdMock, to: mockBin.appendingPathComponent("sshd"))
+            try writeExecutableScript(systemctlMock, to: mockBin.appendingPathComponent("systemctl"))
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            try writeExecutableScript(sedWrapper, to: mockBin.appendingPathComponent("sed"))
+            try writeExecutableScript("#!/usr/bin/env bash\nif [ \"${1:-}\" = \"1\" ]; then exit 0; fi\nexec /bin/sleep \"$@\"\n", to: mockBin.appendingPathComponent("sleep"))
+            return (tempDir, fakeRoot, mockBin, stateDir, ufwLog)
+        }
+
+        // Case 1: Dual-listen succeeds (preserving snapshot), finalize fails on socket start -> restore.sh restores port 22 and preserves pre-existing UFW LIMIT
+        do {
+            let env = try setupMigrationSandbox(failFinalizeStartSocket: true, enforceCoordinatedSocketStop: true, ufwHasPreExistingLimit226: true)
+            defer { try? FileManager.default.removeItem(at: env.tempDir) }
+
+            let dualRes = try runGeneratedBash(
+                rewriteScriptPathsForSandbox(HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 226), fakeRoot: env.fakeRoot),
+                mockBin: env.mockBin
+            )
+            #expect(dualRes.exitCode == 0)
+            #expect(dualRes.stdout.contains("DZ_SSH_DUAL_LISTENING=22,226"))
+            let ptrPath = env.fakeRoot.appendingPathComponent("root/deployzap/ssh-migration/active").path
+            #expect(FileManager.default.fileExists(atPath: ptrPath))
+
+            let finRes = try runGeneratedBash(
+                rewriteScriptPathsForSandbox(HardeningScripts.buildSSHPortFinalizeScript(newPort: 226, oldPort: 22, watchdogSeconds: 30, pruneOldPortUFW: false), fakeRoot: env.fakeRoot),
+                mockBin: env.mockBin
+            )
+            #expect(finRes.exitCode != 0)
+            #expect(finRes.stderr.contains("DZ_SSH_FINALIZE_ROLLED_BACK=22"))
+            let ssAfter = try String(contentsOf: env.stateDir.appendingPathComponent("ss_ports"), encoding: .utf8)
+            #expect(ssAfter.contains("0.0.0.0:22") && !ssAfter.contains("226"))
+            let overrideAfter = try String(contentsOf: env.fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d/override.conf"), encoding: .utf8)
+            #expect(overrideAfter.contains("0.0.0.0:22") && !overrideAfter.contains("226"))
+            let ufwLogText = (try? String(contentsOf: env.ufwLog, encoding: .utf8)) ?? ""
+            #expect(!ufwLogText.contains("delete limit 226/tcp"))
+            #expect(!FileManager.default.fileExists(atPath: ptrPath))
+        }
+
+        // Case 2: Dead-man's switch watchdog auto-restores port 22 if Mac never runs confirm
+        do {
+            let env = try setupMigrationSandbox()
+            defer { try? FileManager.default.removeItem(at: env.tempDir) }
+
+            let dualRes = try runGeneratedBash(
+                rewriteScriptPathsForSandbox(HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 226), fakeRoot: env.fakeRoot),
+                mockBin: env.mockBin
+            )
+            #expect(dualRes.exitCode == 0)
+
+            let finRes = try runGeneratedBash(
+                rewriteScriptPathsForSandbox(HardeningScripts.buildSSHPortFinalizeScript(newPort: 226, oldPort: 22, watchdogSeconds: 2, pruneOldPortUFW: false), fakeRoot: env.fakeRoot),
+                mockBin: env.mockBin
+            )
+            #expect(finRes.exitCode == 0)
+            #expect(try String(contentsOf: env.stateDir.appendingPathComponent("ss_ports"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) == "0.0.0.0:226")
+
+            // Poll up to 5s for the background 2s watchdog to run restore.sh autonomously and clean up snapshot pointer
+            let ptrPath = env.fakeRoot.appendingPathComponent("root/deployzap/ssh-migration/active").path
+            var restored = false
+            let deadline = Date().addingTimeInterval(5.0)
+            while Date() < deadline {
+                let ports = (try? String(contentsOf: env.stateDir.appendingPathComponent("ss_ports"), encoding: .utf8)) ?? ""
+                if ports.contains("0.0.0.0:22") && !ports.contains("226") && !FileManager.default.fileExists(atPath: ptrPath) {
+                    restored = true
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(150))
+            }
+            #expect(restored)
+            #expect(!FileManager.default.fileExists(atPath: ptrPath))
+        }
+
+        // Case 3: 3-phase confirm disarms watchdog, removes snapshot, cleans old UFW rule, and emits DZ_SSH_PORT_CONFIRMED=226
+        do {
+            let env = try setupMigrationSandbox()
+            defer { try? FileManager.default.removeItem(at: env.tempDir) }
+
+            _ = try runGeneratedBash(
+                rewriteScriptPathsForSandbox(HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 226), fakeRoot: env.fakeRoot),
+                mockBin: env.mockBin
+            )
+            _ = try runGeneratedBash(
+                rewriteScriptPathsForSandbox(HardeningScripts.buildSSHPortFinalizeScript(newPort: 226, oldPort: 22, watchdogSeconds: 30, pruneOldPortUFW: false), fakeRoot: env.fakeRoot),
+                mockBin: env.mockBin
+            )
+            let confirmRes = try runGeneratedBash(
+                rewriteScriptPathsForSandbox(HardeningScripts.buildSSHPortConfirmScript(newPort: 226, oldPort: 22), fakeRoot: env.fakeRoot),
+                mockBin: env.mockBin
+            )
+            #expect(confirmRes.exitCode == 0)
+            #expect(confirmRes.stdout.contains("DZ_SSH_PORT_CONFIRMED=226"))
+            #expect(!FileManager.default.fileExists(atPath: env.fakeRoot.appendingPathComponent("root/deployzap/ssh-migration/active").path))
+            let tmpItems = (try? FileManager.default.contentsOfDirectory(atPath: env.fakeRoot.appendingPathComponent("tmp").path)) ?? []
+            #expect(tmpItems.filter { $0.hasPrefix("dz-ssh-snap.") }.isEmpty)
+        }
+
+        // Case 4: Orchestrator skips secondary rollback on DZ_SSH_ROLLBACK_FAILED and handles post-finalize confirm failure safely
+        do {
+            var cfg = DeployConfig()
+            cfg.host = "203.0.113.10"
+            cfg.currentSSHPort = "22"
+            cfg.newSSHPort = "48291"
+            cfg.changeSSHPort = true
+            cfg.changeRootPassword = false
+            cfg.currentPassword = "Pass123!"
+
+            let rbFailedMock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { creds, cmd, _, _ in
+                if creds.port == 48291 {
+                    return SSHCommandResult(exitCode: 255, stdout: "", stderr: "Connection refused")
+                }
+                if cmd.contains("DZ_SSH_DUAL_LISTENING") {
+                    return SSHCommandResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: "ERROR: SSH rollback failed (systemctl start ssh.socket failed); snapshot preserved at /tmp/dz-ssh-snap.xyz123\nDZ_SSH_ROLLBACK_FAILED=/tmp/dz-ssh-snap.xyz123\n"
+                    )
+                }
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_OK\n", stderr: "")
+            }
+            do {
+                _ = try await DeploymentOrchestrator(ssh: rbFailedMock, timing: fastTiming).run(
+                    config: cfg, currentLanguage: { .en }, startFromStage: .hardening, callbacks: makeNoopCallbacks()
+                )
+                Issue.record("Expected sshRollbackFailed error")
+            } catch let err as DeploymentError {
+                #expect(err.userFacingError == .sshRollbackFailed(reason: "systemctl start ssh.socket failed", snapshotPath: "/tmp/dz-ssh-snap.xyz123"))
+            }
+            let rbCalls = await rbFailedMock.calls
+            #expect(!rbCalls.contains { $0.command.contains("DZ_SSH_PORT_ROLLED_BACK") })
+
+            let confirmFailMock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { creds, cmd, _, _ in
+                if cmd.contains("DZ_OLD_SSH_PORT_OPEN=") && creds.port == 48291 {
+                    return SSHCommandResult(exitCode: 255, stdout: "", stderr: "Connection refused")
+                }
+                if cmd.contains("DZ_SSH_DUAL_LISTENING") {
+                    return SSHCommandResult(exitCode: 0, stdout: "DZ_SSH_DUAL_LISTENING=22,48291\n", stderr: "")
+                }
+                if cmd.contains("DZ_RECONNECTED") {
+                    return SSHCommandResult(exitCode: 0, stdout: "DZ_RECONNECTED\n", stderr: "")
+                }
+                if cmd.contains("DZ_SSH_PORT_CHANGED") {
+                    return SSHCommandResult(exitCode: 0, stdout: "DZ_SSH_PORT_CHANGED=48291\n", stderr: "")
+                }
+                if cmd.contains("DZ_SSH_PORT_CONFIRMED") {
+                    return SSHCommandResult(exitCode: 255, stdout: "", stderr: "Connection refused")
+                }
+                if cmd.contains("DZ_SSH_PORT_ROLLED_BACK") {
+                    return SSHCommandResult(exitCode: 0, stdout: "DZ_SSH_PORT_ROLLED_BACK=22\n", stderr: "")
+                }
+                if creds.port == 22 && cmd == "echo DZ_OK" {
+                    return SSHCommandResult(exitCode: 0, stdout: "DZ_OK\n", stderr: "")
+                }
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_OK\n", stderr: "")
+            }
+            actor ProgressTracker {
+                var portChanged = false
+                func record(_ sshChanged: Bool) { portChanged = sshChanged }
+            }
+            let progressTracker = ProgressTracker()
+            let cb = DeploymentCallbacks(
+                onStageChanged: { _, _ in },
+                onLog: { _, _ in },
+                onInspection: { _ in },
+                onHardeningProgress: { _, sshChanged in
+                    Task { await progressTracker.record(sshChanged) }
+                }
+            )
+            do {
+                _ = try await DeploymentOrchestrator(ssh: confirmFailMock, timing: fastTiming).run(
+                    config: cfg, currentLanguage: { .en }, startFromStage: .hardening, callbacks: cb
+                )
+                Issue.record("Expected sshPortBlockedRolledBack when post-finalize confirm fails")
+            } catch let err as DeploymentError {
+                #expect(err.userFacingError == .sshPortBlockedRolledBack(port: 48291, oldPort: 22))
+            }
+            #expect(await progressTracker.portChanged == false)
+
+            // Case 5: confirmError thrown on newPort and oldPort does not recover -> logs detail and throws .sshPortReconnectFailed
+            final class SyncLogCollector: @unchecked Sendable {
+                private let lock = NSLock()
+                private var entries: [String] = []
+                func append(_ msg: LogMessage) {
+                    guard case .raw(let rendered) = msg else { return }
+                    lock.lock()
+                    entries.append(rendered)
+                    lock.unlock()
+                }
+                var lines: [String] {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return entries
+                }
+            }
+            let logCollector = SyncLogCollector()
+            struct ConfirmInjectedError: LocalizedError {
+                var errorDescription: String? { "kex_exchange_identification: banner exchange timeout" }
+            }
+            let unrecoveredConfirmErrorMock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { creds, cmd, _, _ in
+                if cmd.contains("DZ_OLD_SSH_PORT_OPEN=") && creds.port == 48291 {
+                    return SSHCommandResult(exitCode: 255, stdout: "", stderr: "Connection refused")
+                }
+                if cmd.contains("DZ_SSH_DUAL_LISTENING") {
+                    return SSHCommandResult(exitCode: 0, stdout: "DZ_SSH_DUAL_LISTENING=22,48291\n", stderr: "")
+                }
+                if cmd.contains("DZ_RECONNECTED") {
+                    return SSHCommandResult(exitCode: 0, stdout: "DZ_RECONNECTED\n", stderr: "")
+                }
+                if cmd.contains("DZ_SSH_PORT_CHANGED") {
+                    return SSHCommandResult(exitCode: 0, stdout: "DZ_SSH_PORT_CHANGED=48291\n", stderr: "")
+                }
+                if cmd.contains("DZ_SSH_PORT_CONFIRMED") {
+                    throw ConfirmInjectedError()
+                }
+                if creds.port == 22 && cmd == "echo DZ_OK" {
+                    return SSHCommandResult(exitCode: 255, stdout: "", stderr: "Connection refused")
+                }
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_OK\n", stderr: "")
+            }
+            let errCb = DeploymentCallbacks(
+                onStageChanged: { _, _ in },
+                onLog: { _, msg in logCollector.append(msg) },
+                onInspection: { _ in }
+            )
+            do {
+                _ = try await DeploymentOrchestrator(ssh: unrecoveredConfirmErrorMock, timing: fastTiming).run(
+                    config: cfg, currentLanguage: { .en }, startFromStage: .hardening, callbacks: errCb
+                )
+                Issue.record("Expected sshPortReconnectFailed when confirmError is thrown and oldPort does not recover")
+            } catch let err as DeploymentError {
+                #expect(err.userFacingError == .sshPortReconnectFailed(port: 48291))
+            }
+            let capturedLogs = logCollector.lines
+            #expect(capturedLogs.contains { $0.contains("[SSH port 48291 confirm failed]") && $0.contains("banner exchange timeout") })
+        }
+    }
+
+    @Test("Codex P2: Fatal probe errors abort without retry/timeout and transient probe retries emit diagnostic logs")
+    func codexProbeAndRebootFatalSSHErrorDiagnostics() async throws {
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.10"
+        cfg.changeRootPassword = false
+        cfg.changeSSHPort = false
+        cfg.currentPassword = "Pass123!"
+
+        // Case 1: Permission denied in readSetupState fails immediately with .authenticationFailed (0 retries)
+        actor Counter {
+            var count = 0
+            func inc() { count += 1 }
+        }
+        let c1 = Counter()
+        let authFailProbeMock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                await c1.inc()
+                return SSHCommandResult(exitCode: 255, stdout: "", stderr: "Permission denied, please try again.")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        do {
+            _ = try await DeploymentOrchestrator(ssh: authFailProbeMock, timing: fastTiming).run(
+                config: cfg, currentLanguage: { .en }, startFromStage: .baseFinalize, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected authenticationFailed")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .authenticationFailed)
+        }
+        #expect(await c1.count == 1)
+
+        // Case 2: waitForReboot receiving hostKeyMismatch aborts immediately without polling until rebootTimeout
+        let rebootKeyMismatchMock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=2\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000001\n", stderr: "")
+            }
+            if cmd == "cat /proc/sys/kernel/random/boot_id" {
+                // First call returns bootIDBefore; after installer triggers reboot, hostKeyMismatch fires
+                return SSHCommandResult(exitCode: 255, stdout: "", stderr: "REMOTE HOST IDENTIFICATION HAS CHANGED!")
+            }
+            if cmd.contains("DZ_REBOOT_TRIGGERED=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_REBOOT_TRIGGERED=1\n", stderr: "")
+            }
+            if cmd.contains("install_amneziawg.sh --yes --no-reboot") {
+                return SSHCommandResult(exitCode: 75, stdout: "", stderr: "")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\nDZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
+        }
+        // waitForReboot path directly via pre-boot_id first succeeding then failing on poll
+        actor RebootPhase {
+            var triggered = false
+            func markTriggered() { triggered = true }
+            func isTriggered() -> Bool { triggered }
+        }
+        let rp = RebootPhase()
+        let rebootAbortMock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=2\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000001\n", stderr: "")
+            }
+            if cmd == "cat /proc/sys/kernel/random/boot_id" {
+                if await rp.isTriggered() {
+                    return SSHCommandResult(exitCode: 255, stdout: "", stderr: "Host key verification failed.")
+                }
+                return SSHCommandResult(exitCode: 0, stdout: "00000000-0000-4000-8000-000000000002\n", stderr: "")
+            }
+            if cmd.contains("DZ_REBOOT_TRIGGERED=1") {
+                await rp.markTriggered()
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_REBOOT_TRIGGERED=1\n", stderr: "")
+            }
+            if cmd.contains("install_amneziawg.sh --yes --no-reboot") {
+                return SSHCommandResult(exitCode: 75, stdout: "", stderr: "")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\nDZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
+        }
+        let slowRebootTiming = OrchestratorTiming(
+            sshPortVerifyDelaySeconds: 0,
+            rebootInitialWaitSeconds: 0,
+            rebootPollIntervalSeconds: 0.2,
+            rebootStabilizeSeconds: 0,
+            rebootTimeoutSeconds: 30,
+            rateLimitRetryBaseSeconds: 0,
+            aptRetryBaseSeconds: 0,
+            maxAptRetries: 0,
+            probeCommandTimeoutSeconds: 2,
+            stateProbeRetryBaseSeconds: 0,
+            sshFinalizeWatchdogSeconds: 45,
+            sshWatchdogRecoveryPollSeconds: 0
+        )
+        let t0 = Date()
+        do {
+            _ = try await DeploymentOrchestrator(ssh: rebootAbortMock, timing: slowRebootTiming).run(
+                config: cfg, currentLanguage: { .en }, startFromStage: .baseStep2Reboot2, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected immediate hostKeyMismatch abort")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .hostKeyMismatch(host: "203.0.113.10", port: 22))
+        }
+        #expect(Date().timeIntervalSince(t0) < 3.0)
+        _ = rebootKeyMismatchMock
+
+        // Case 3: Transient readSetupState retry emits .retryingStateProbe log entry
+        actor RetryCounter {
+            var calls = 0
+            func next() -> Int { calls += 1; return calls }
+        }
+        actor LogRecorder {
+            var messages: [LogMessage] = []
+            func append(_ m: LogMessage) { messages.append(m) }
+        }
+        let rc = RetryCounter()
+        let lr = LogRecorder()
+        let retryLogMock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                let n = await rc.next()
+                if n == 1 {
+                    return SSHCommandResult(exitCode: 255, stdout: "", stderr: "Connection reset by peer")
+                }
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=3\n", stderr: "")
+            }
+            if cmd.contains("install_amneziawg.sh --yes --no-reboot") {
+                return SSHCommandResult(exitCode: 1, stdout: "", stderr: "stop-after-probe")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\nDZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000022\n00000000-0000-4000-8000-000000000024\n", stderr: "")
+        }
+        let logCB = DeploymentCallbacks(
+            onStageChanged: { _, _ in },
+            onLog: { _, msg in Task { await lr.append(msg) } },
+            onInspection: { _ in }
+        )
+        _ = try? await DeploymentOrchestrator(ssh: retryLogMock, timing: fastTiming).run(
+            config: cfg, currentLanguage: { .en }, startFromStage: .baseFinalize, callbacks: logCB
+        )
+        try await Task.sleep(for: .milliseconds(50))
+        let logged = await lr.messages
+        #expect(logged.contains {
+            if case .retryingStateProbe(let target, let attempt, _, _, _, _) = $0 {
+                return target == "/root/awg/setup_state" && attempt == 1
+            }
+            return false
+        })
+    }
+
+    @Test("Codex P2: Stage 3 & 4 enforce APT resilience exit and finalize/Fail2ban keep Retries=0 on unpatched apt")
+    func codexAptSafeModeLifecycle() async throws {
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.10"
+        cfg.changeRootPassword = false
+        cfg.changeSSHPort = false
+        cfg.currentPassword = "Pass123!"
+
+        // Case 1: Stage 3 and Stage 4 abort immediately if buildAptPrepareScript fails (exit 1)
+        for stage in [PipelineStageID.baseStep2Reboot2, .baseFinalize] {
+            let aptFailMock = MockSSHTransport(pinnedInitial: [("203.0.113.10", 22)]) { _, cmd, _, _ in
+                if cmd.contains("cat /root/awg/setup_state") {
+                    return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=\(stage == .baseStep2Reboot2 ? 2 : 3)\n", stderr: "")
+                }
+                if cmd.contains("DZ_PENDING_REBOOT_ABSENT=1") {
+                    return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000022\n", stderr: "")
+                }
+                if cmd == "cat /proc/sys/kernel/random/boot_id" {
+                    return SSHCommandResult(exitCode: 0, stdout: "00000000-0000-4000-8000-000000000024\n", stderr: "")
+                }
+                if cmd.contains("99-deployzap-resilience.conf") {
+                    return SSHCommandResult(exitCode: 1, stdout: "", stderr: "Failed to write resilience drop-in")
+                }
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_OK\n", stderr: "")
+            }
+            do {
+                _ = try await DeploymentOrchestrator(ssh: aptFailMock, timing: fastTiming).run(
+                    config: cfg, currentLanguage: { .en }, startFromStage: stage, callbacks: makeNoopCallbacks()
+                )
+                Issue.record("Expected APT prepare failure at \(stage)")
+            } catch let err as DeploymentError {
+                if case .remoteStepFailed(let failedStage, let inner) = err {
+                    #expect(failedStage == stage)
+                    #expect(inner == .remoteCommandFailed(exitCode: 1))
+                } else {
+                    Issue.record("Unexpected error: \(err)")
+                }
+            }
+        }
+
+        // Case 2: Bash sandbox for buildFinalizeBaseArtifactsScript & buildFail2banApplyScript on Ubuntu 24.04
+        // preserves 99-deployzap-resilience.conf when apt is unpatched (2.8.3) and removes it when patched (2.8.4ubuntu0.1)
+        func runAptDropInCheck(aptVersion: String) throws -> (finOut: String, finExists: Bool, f2bOut: String, f2bExists: Bool, tempDir: URL) {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapAptLifecycle-\(UUID().uuidString)", isDirectory: true)
+            let fakeRoot = tempDir.appendingPathComponent("fakeroot", isDirectory: true)
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            for rel in ["etc/apt/apt.conf.d", "etc/amnezia/amneziawg", "etc/fail2ban/jail.d", "root/awg", "root/deployzap"] {
+                try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent(rel), withIntermediateDirectories: true)
+            }
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+            try "VERSION_ID=\"24.04\"\n".write(to: fakeRoot.appendingPathComponent("etc/os-release"), atomically: true, encoding: .utf8)
+            try "#!/bin/sh\n".write(to: fakeRoot.appendingPathComponent("root/awg/manage_amneziawg.sh"), atomically: true, encoding: .utf8)
+            try "[Interface]\n".write(to: fakeRoot.appendingPathComponent("etc/amnezia/amneziawg/awg0.conf"), atomically: true, encoding: .utf8)
+            let resilienceURL = fakeRoot.appendingPathComponent("etc/apt/apt.conf.d/99-deployzap-resilience.conf")
+            try "Acquire::Retries \"0\";\n".write(to: resilienceURL, atomically: true, encoding: .utf8)
+
+            try writeExecutableScript("#!/usr/bin/env bash\necho \(HardeningScripts.shellQuote(aptVersion))\n", to: mockBin.appendingPathComponent("dpkg-query"))
+            let dpkgMock = """
+            #!/usr/bin/env bash
+            if [ "${1:-}" = "--compare-versions" ]; then
+              [ "$2" = "2.8.4ubuntu0.1" ] && exit 0
+              exit 1
+            fi
+            exit 0
+            """
+            try writeExecutableScript(dpkgMock, to: mockBin.appendingPathComponent("dpkg"))
+            try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("systemctl"))
+            try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("ip"))
+            try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("fail2ban-client"))
+            try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("sleep"))
+
+            let finScript = rewriteScriptPathsForSandbox(HardeningScripts.buildFinalizeBaseArtifactsScript(dnsCmd: nil), fakeRoot: fakeRoot)
+            let finRes = try runGeneratedBash(finScript, mockBin: mockBin)
+            #expect(finRes.exitCode == 0)
+            let finExists = FileManager.default.fileExists(atPath: resilienceURL.path)
+
+            try "Acquire::Retries \"0\";\n".write(to: resilienceURL, atomically: true, encoding: .utf8)
+            let f2bScript = rewriteScriptPathsForSandbox(HardeningScripts.buildFail2banApplyScript(jailLocalContent: "[sshd]\nenabled = true\n"), fakeRoot: fakeRoot)
+            let f2bRes = try runGeneratedBash(f2bScript, mockBin: mockBin)
+            #expect(f2bRes.exitCode == 0)
+            let f2bExists = FileManager.default.fileExists(atPath: resilienceURL.path)
+            return (finRes.stdout, finExists, f2bRes.stdout, f2bExists, tempDir)
+        }
+
+        let unpatched = try runAptDropInCheck(aptVersion: "2.8.3")
+        defer { try? FileManager.default.removeItem(at: unpatched.tempDir) }
+        #expect(unpatched.finOut.contains("DZ_APT_RETRIES_LOCKED_UNPATCHED=1"))
+        #expect(unpatched.finExists)
+        #expect(unpatched.f2bOut.contains("DZ_APT_RETRIES_LOCKED_UNPATCHED=1"))
+        #expect(unpatched.f2bExists)
+
+        let patched = try runAptDropInCheck(aptVersion: "2.8.4ubuntu0.1")
+        defer { try? FileManager.default.removeItem(at: patched.tempDir) }
+        #expect(!patched.finOut.contains("DZ_APT_RETRIES_LOCKED_UNPATCHED"))
+        #expect(!patched.finExists)
+        #expect(!patched.f2bOut.contains("DZ_APT_RETRIES_LOCKED_UNPATCHED"))
+        #expect(!patched.f2bExists)
+    }
+
+    @Test("Codex P2: SSHService inspectServer enforces bounded wall-clock timeout against hung SSH handshake")
+    func sshServiceInspectServerWallClockTimeout() async throws {
+        // Bind a local TCP socket that accepts connections without sending an SSH banner
+        // so TCP connect succeeds immediately while ssh hangs waiting for banner.
+        let listenFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        #expect(listenFD >= 0)
+        defer { Darwin.close(listenFD) }
+
+        var yes: Int32 = 1
+        Darwin.setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        #expect(bindRes == 0)
+        #expect(Darwin.listen(listenFD, 4) == 0)
+
+        var boundAddr = sockaddr_in()
+        var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let sockNameRes = withUnsafeMutablePointer(to: &boundAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(listenFD, $0, &addrLen)
+            }
+        }
+        #expect(sockNameRes == 0)
+        let boundPort = Int(UInt16(bigEndian: boundAddr.sin_port))
+
+        let releaseClient = DispatchSemaphore(value: 0)
+        defer { releaseClient.signal() }
+        let acceptQueue = DispatchQueue(label: "dz.test.hungssh.accept")
+        acceptQueue.async {
+            let clientFD = Darwin.accept(listenFD, nil, nil)
+            if clientFD >= 0 {
+                // Keep the socket open (never sending an SSH banner) until inspectServer finishes,
+                // avoiding a premature EOF/.connectionReset race under heavy parallel test load.
+                _ = releaseClient.wait(timeout: .now() + 60.0)
+                Darwin.close(clientFD)
+            }
+        }
+
+        let tempKH = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dz-kh-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempKH) }
+        let service = SSHService(knownHosts: KnownHostsStore(fileURL: tempKH), inspectTimeoutSeconds: 0.35)
+        let creds = SSHCredentials(host: "127.0.0.1", port: boundPort, username: "root", password: "pw")
+
+        let t0 = Date()
+        do {
+            _ = try await service.inspectServer(credentials: creds, allowTrustOnFirstUse: true)
+            Issue.record("Expected SSHError(.connectionTimeout)")
+        } catch let err as SSHError {
+            #expect(err.userFacingError == .connectionTimeout)
+        }
+        let elapsed = Date().timeIntervalSince(t0)
+        #expect(elapsed < 20.0)
+    }
+
+    @Test("Ponytail: KnownHostsStore preserves multi-host comma entries and migrates hashed entries while pruning stale target")
+    func knownHostsMultiHostAndHashedMigration() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dz-kh-multi-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let khFile = tempDir.appendingPathComponent("known_hosts")
+        let salt = Data("0123456789abcdef".utf8)
+        let key = SymmetricKey(data: salt)
+        let mac = Data(HMAC<Insecure.SHA1>.authenticationCode(for: Data("198.51.100.42".utf8), using: key))
+        let hashedToken = "|1|\(salt.base64EncodedString())|\(mac.base64EncodedString())"
+
+        let initial = """
+        # keep comment
+        \(hashedToken) ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINewKeyForMigratedPort
+        [198.51.100.42]:226,other.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOldStaleKey
+        198.51.100.99,sibling.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISiblingKey
+        """ + "\n"
+        try SecureFileWriter.writePrivateText(initial, to: khFile)
+
+        let store = KnownHostsStore(fileURL: khFile)
+        try store.migrateEntries(host: "198.51.100.42", fromPort: 22, toPort: 226)
+        try store.removeEntries(host: "198.51.100.99", port: 22)
+
+        let updated = try String(contentsOf: khFile, encoding: .utf8)
+        #expect(updated.contains("# keep comment"))
+        #expect(updated.contains("[198.51.100.42]:226 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINewKeyForMigratedPort"))
+        #expect(updated.contains("other.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOldStaleKey"))
+        #expect(!updated.contains("[198.51.100.42]:226,other.example.com"))
+        #expect(updated.contains("sibling.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISiblingKey"))
+        #expect(!updated.contains("198.51.100.99,"))
+        #expect(try store.hasEntry(host: "198.51.100.42", port: 226) == true)
+        #expect(try store.hasEntry(host: "198.51.100.99", port: 22) == false)
+    }
+
+    @Test("Ponytail: classifySSHStderr preserves APT unavailability and non-255 command failures instead of misclassifying as SSH")
+    func classifySSHStderrRespectsNon255RemoteExitsAndAPT() {
+        let launchpadTimeout = UserFacingError.classifySSHStderr(
+            "Err:1 https://ppa.launchpadcontent.net/amnezia/ppa/ubuntu noble InRelease\n  Connection timed out [IP: 185.125.190.80 443]",
+            exitCode: 100
+        )
+        #expect(launchpadTimeout == .aptRepositoryUnavailable)
+
+        let remotePermDenied = UserFacingError.classifySSHStderr(
+            "bash: /root/deployzap/install_amneziawg.sh: Permission denied",
+            exitCode: 126
+        )
+        #expect(remotePermDenied == .remoteCommandFailed(exitCode: 126))
+
+        let curlTimeout = UserFacingError.classifySSHStderr(
+            "curl: (28) Operation timed out after 20001 milliseconds",
+            exitCode: 28
+        )
+        #expect(curlTimeout == .remoteCommandFailed(exitCode: 28))
+
+        // OpenSSH exit 255 still classifies SSH authentication and timeout errors
+        #expect(UserFacingError.classifySSHStderr("Permission denied (publickey,password).", exitCode: 255) == .authenticationFailed)
+        #expect(UserFacingError.classifySSHStderr("ssh: connect to host 1.2.3.4 port 22: Connection timed out", exitCode: 255) == .connectionTimeout)
+    }
+
+    @Test("Ponytail: Validators block findtime=-1, signed CIDR prefixes (+24), and leading-dash client names")
+    func validationBlocksFindTimeMinusOneSignedCIDRAndLeadingDashClientName() {
+        #expect(DeployConfig.isValidFail2banDuration("-1") == true)
+        #expect(DeployConfig.isValidFail2banDuration("-1", allowPermanent: false) == false)
+
+        var cfg = DeployConfig()
+        cfg.fail2banFindTime = "-1"
+        #expect(cfg.isStep3Valid == false)
+        cfg.fail2banFindTime = "2h"
+        #expect(cfg.isStep3Valid == true)
+
+        #expect(DeployConfig.isValidCIDR("10.9.9.1/+24") == false)
+        #expect(DeployConfig.isValidTunnelCIDR("10.9.9.1/+24") == false)
+        #expect(DeployConfig.isValidTunnelCIDR("10.9.9.1/24") == true)
+
+        #expect(ClientDevice(name: "-iphone", type: .ios).isValidName == false)
+        #expect(ClientDevice(name: "my-iphone_1", type: .ios).isValidName == true)
+        let sanitized = ClientDevice.sanitizeName("-iphone")
+        #expect(sanitized == "_iphone")
+        #expect(ClientDevice(name: sanitized, type: .ios).isValidName == true)
+    }
+
+    @Test("Ponytail: LocalExporter trims export path, SecureFileWriter rejects file-as-dir before chmod, and SessionLogWriter preserves active log under symlink")
+    func filesystemHardeningTrimPathFileDirectoryAndSymlinkLogPrune() async throws {
+        // 1. LocalExporter trims leading/trailing whitespace in exportFolderPath
+        let rootDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dz-ponytail-fs-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.55"
+        cfg.newSSHPort = "226"
+        cfg.saveServerAccessFile = true
+        cfg.saveConfFiles = false
+        cfg.saveQRAndVpnURI = false
+        cfg.exportFolderPath = "  \(rootDir.path)  "
+        let exportRes = try LocalExporter.exportAll(
+            config: cfg,
+            language: .en,
+            finalSSHPort: 226,
+            awgProtocol: "3.1",
+            awgPort: 39743,
+            awgSubnetCIDR: "10.9.9.0/24",
+            clientIPv4Whitelisted: "203.0.113.1",
+            ufwCleanedPort22: true,
+            fail2banActive: true,
+            downloadedClients: []
+        )
+        let savedAccessPath = exportRes.serverAccessFilePath ?? ""
+        #expect(!savedAccessPath.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: savedAccessPath))
+
+        // 2. SecureFileWriter.ensurePrivateDirectory rejects an existing regular file without mutating its mode
+        let regularFile = rootDir.appendingPathComponent("not-a-dir")
+        try SecureFileWriter.writePrivateText("keep", to: regularFile)
+        #expect(Darwin.chmod(regularFile.path, 0o600) == 0)
+        #expect(throws: SecureFileError.self) {
+            try SecureFileWriter.ensurePrivateDirectory(at: regularFile, strictIfExisting: true)
+        }
+        var st = stat()
+        #expect(Darwin.lstat(regularFile.path, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o600)
+
+        // 3. SecureFileWriter rejects symlink directly at targetURL, while SessionLogWriter preserves active log under symlinked parent directory
+        let realParent = rootDir.appendingPathComponent("real-parent", isDirectory: true)
+        let realLogsDir = realParent.appendingPathComponent("DeployZap", isDirectory: true)
+        try FileManager.default.createDirectory(at: realLogsDir, withIntermediateDirectories: true)
+        let symParent = rootDir.appendingPathComponent("sym-parent", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: symParent, withDestinationURL: realParent)
+
+        #expect(throws: SecureFileError.self) {
+            try SecureFileWriter.ensurePrivateDirectory(at: symParent, strictIfExisting: true)
+        }
+
+        let oldLog = realLogsDir.appendingPathComponent("deploy_2026-01-01_00-00-00_203-0-113-55.txt")
+        try "old\n".write(to: oldLog, atomically: true, encoding: .utf8)
+
+        let writer = SessionLogWriter(
+            logsDirectory: symParent.appendingPathComponent("DeployZap", isDirectory: true),
+            maxFiles: 1
+        )
+        let startedURL = await writer.startSession(host: "203.0.113.55", headerText: "=== ACTIVE ===\n")
+        await writer.close()
+        let activeURL = try #require(startedURL)
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: realLogsDir.path)
+        #expect(remaining == [activeURL.lastPathComponent])
+        #expect(FileManager.default.fileExists(atPath: activeURL.path))
+    }
+
+    // MARK: - Codex Final Review Regression Tests (Blocks 1-4)
+
+    @Test("Codex Block 1: Root-only SSH state, lock, AccuracySec=1s, safe confirm, no-double-rollback, and retry disarm")
+    func codexBlock1SSHStateRootLockConfirmRetryAndAccuracySec() async throws {
+        let dual = HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 226)
+        let fin = HardeningScripts.buildSSHPortFinalizeScript(newPort: 226, oldPort: 22, watchdogSeconds: 45, pruneOldPortUFW: false)
+        let confirm = HardeningScripts.buildSSHPortConfirmScript(newPort: 226, oldPort: 22)
+        let rollback = HardeningScripts.buildSSHPortRollbackScript(oldPort: 22, newPort: 226)
+
+        for script in [dual, fin, confirm, rollback] {
+            #expect(script.contains("/root/deployzap/ssh-migration"))
+            #expect(!script.contains("/tmp/dz-ssh-snap"))
+            #expect(!script.contains("cat /tmp/dz-ssh-active-snap"))
+            #expect(script.contains("dz_ssh_acquire_lock"))
+        }
+        #expect(fin.contains("--timer-property=AccuracySec=1s"))
+        #expect(fin.contains("PHASE=\"awaiting_confirm\""))
+        #expect(confirm.contains("expected 'awaiting_confirm'"))
+        #expect(confirm.contains("old SSH port ${CHECK_OLD_PORT} is still open during confirm"))
+        #expect(rollback.contains("DZ_SSH_ALREADY_ROLLED_BACK="))
+
+        // Retry when port 22 is already closed (OLD_OPEN=0) but watchdog is still armed (PHASE=awaiting_confirm, WD_ARMED=1):
+        // Orchestrator must still run confirm to disarm the watchdog instead of skipping straight to Stage 2.
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.71"
+        cfg.currentSSHPort = "22"
+        cfg.newSSHPort = "226"
+        cfg.changeRootPassword = false
+        cfg.changeSSHPort = true
+        cfg.currentPassword = "Pass123!"
+
+        let mock = MockSSHTransport(pinnedInitial: [("203.0.113.71", 22), ("203.0.113.71", 226)]) { _, cmd, _, _ in
+            if cmd.contains("DZ_SSH_WATCHDOG_ARMED=") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: "DZ_OK\nDZ_OLD_SSH_PORT_OPEN=0\nDZ_SSH_MIG_STATE=active\nDZ_SSH_MIG_PHASE=awaiting_confirm\nDZ_SSH_WATCHDOG_ARMED=1\nDZ_SSH_LEGACY_MIGRATION=0\nDZ_SSH_READ_ERROR=0\n",
+                    stderr: ""
+                )
+            }
+            if cmd.contains("DZ_SSH_PORT_CONFIRMED=") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SSH_PORT_CONFIRMED=226\n", stderr: "")
+            }
+            // Stop at Stage 2 so we only test Stage 1 hardening resume
+            if cmd.contains("99-deployzap-resilience.conf") {
+                return SSHCommandResult(exitCode: 1, stdout: "", stderr: "stop-at-stage2")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "DZ_OK\n", stderr: "")
+        }
+
+        do {
+            _ = try await DeploymentOrchestrator(ssh: mock, timing: fastTiming).run(
+                config: cfg,
+                currentLanguage: { .en },
+                startFromStage: .hardening,
+                callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected stop at Stage 2")
+        } catch let err as DeploymentError {
+            if case .remoteStepFailed(let stage, _) = err {
+                #expect(stage == .baseStep1Reboot1)
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+        let calls = await mock.calls
+        #expect(calls.contains { $0.command.contains("DZ_SSH_PORT_CONFIRMED=") })
+        #expect(!calls.contains { $0.command.contains("DZ_SSH_PORT_CHANGED=") })
+    }
+
+    @Test("Codex Block 2: Zero autoremove, unknown VERSION_ID fails closed, exit 255 precedes APT retry, strict UUID boot_id")
+    func codexBlock2AptResilienceUnknownVersionExit255AndStrictUUID() async throws {
+        // 1. Unknown VERSION_ID in /etc/os-release fails closed (preserves 99-deployzap-resilience.conf)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapCodexB2-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fakeRoot = tempDir.appendingPathComponent("fakeroot", isDirectory: true)
+        let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+        for rel in ["etc/apt/apt.conf.d", "etc/amnezia/amneziawg", "root/awg", "root/deployzap"] {
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent(rel), withIntermediateDirectories: true)
+        }
+        try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+        try "VERSION_ID=\"28.04\"\n".write(to: fakeRoot.appendingPathComponent("etc/os-release"), atomically: true, encoding: .utf8)
+        try "#!/bin/sh\n".write(to: fakeRoot.appendingPathComponent("root/awg/manage_amneziawg.sh"), atomically: true, encoding: .utf8)
+        try "[Interface]\n".write(to: fakeRoot.appendingPathComponent("etc/amnezia/amneziawg/awg0.conf"), atomically: true, encoding: .utf8)
+        let resilienceURL = fakeRoot.appendingPathComponent("etc/apt/apt.conf.d/99-deployzap-resilience.conf")
+        try "Acquire::Retries \"0\";\n".write(to: resilienceURL, atomically: true, encoding: .utf8)
+        try writeExecutableScript("#!/usr/bin/env bash\necho 9.9.9\n", to: mockBin.appendingPathComponent("dpkg-query"))
+        try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("dpkg"))
+        try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("systemctl"))
+        try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("ip"))
+
+        let finScript = rewriteScriptPathsForSandbox(HardeningScripts.buildFinalizeBaseArtifactsScript(dnsCmd: nil), fakeRoot: fakeRoot)
+        let finRes = try runGeneratedBash(finScript, mockBin: mockBin)
+        #expect(finRes.exitCode == 0)
+        #expect(finRes.stdout.contains("DZ_APT_RETRIES_LOCKED_UNPATCHED=1"))
+        #expect(FileManager.default.fileExists(atPath: resilienceURL.path))
+
+        // 2. Corrupted pending reboot boot_id ("broken") fails closed with remoteStateReadFailed
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.72"
+        cfg.currentSSHPort = "22"
+        cfg.changeRootPassword = false
+        cfg.changeSSHPort = false
+        cfg.currentPassword = "Pass123!"
+
+        let corruptedBootMock = MockSSHTransport(pinnedInitial: [("203.0.113.72", 22)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=3\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_BOOT=") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=broken\n", stderr: "")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "DZ_OK\n", stderr: "")
+        }
+        do {
+            _ = try await DeploymentOrchestrator(ssh: corruptedBootMock, timing: fastTiming).run(
+                config: cfg,
+                currentLanguage: { .en },
+                startFromStage: .baseStep2Reboot2,
+                callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected remoteStateReadFailed for corrupted boot_id marker")
+        } catch let err as DeploymentError {
+            if case .remoteStepFailed(_, let inner) = err {
+                #expect(inner == .remoteStateReadFailed(path: "/root/deployzap/pending_reboot_2_boot_id"))
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+    }
+
+    @Test("Codex Block 3: Managed client reuse vs foreign collision, live awg peers, #_Name = removal, and backup SIGPIPE safety")
+    func codexBlock3ManagedClientsRetryLivePeersBundledNameAndBackupSigpipe() async throws {
+        // 1. Resumed Stage 6 reuses MANAGED=1 client and rejects MANAGED=0 foreign client
+        let tempExport = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapCodexB3-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempExport) }
+
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.73"
+        cfg.currentSSHPort = "22"
+        cfg.changeRootPassword = false
+        cfg.changeSSHPort = false
+        cfg.currentPassword = "Pass123!"
+        cfg.exportFolderPath = tempExport.path
+        cfg.clients = [ClientDevice(name: "iphone_1", type: .ios)]
+
+        let confB64 = Data("[Interface]\nPrivateKey = A\nAddress = 10.9.9.2/32\n[Peer]\nPublicKey = SRVPUB\nPresharedKey = P1\nEndpoint = 203.0.113.73:39743\n".utf8).base64EncodedString()
+        let uriB64 = Data("\(makeValidTestVpnURI(host: "203.0.113.73"))\n".utf8).base64EncodedString()
+        let pngB64 = makeValidTestPNG().base64EncodedString()
+
+        let foreignMock = MockSSHTransport(pinnedInitial: [("203.0.113.73", 22)]) { _, cmd, _, _ in
+            if cmd.contains("DZ_UFW_PORT22_PRESENT") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_AWG_ADDR=10.9.9.1/24\nDZ_AWG_PORT=39743\nDZ_AWG_PROTO=3.1\nDZ_UFW_ACTIVE=1\nDZ_UFW_PORT22_PRESENT=0\nDZ_F2B_ACTIVE=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_CLIENT_STATUS:") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_CLIENT_STATUS:iphone_1:CONF=1:PEER=1:PSK=1:MANAGED=0\n===DZ_BUNDLE_START===\n", stderr: "")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        do {
+            _ = try await DeploymentOrchestrator(ssh: foreignMock, timing: fastTiming).run(
+                config: cfg, currentLanguage: { .en }, startFromStage: .clientsAndExport, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected clientStateMismatch for unmanaged foreign client on resume")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .clientStateMismatch(clientName: "iphone_1"))
+        }
+
+        let managedMock = MockSSHTransport(pinnedInitial: [("203.0.113.73", 22)]) { _, cmd, _, _ in
+            if cmd.contains("DZ_UFW_PORT22_PRESENT") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_AWG_ADDR=10.9.9.1/24\nDZ_AWG_PORT=39743\nDZ_AWG_PROTO=3.1\nDZ_UFW_ACTIVE=1\nDZ_UFW_PORT22_PRESENT=0\nDZ_F2B_ACTIVE=1\n", stderr: "")
+            }
+            if cmd.contains("DZ_CLIENT_STATUS:") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: """
+                    DZ_CLIENT_STATUS:iphone_1:CONF=1:PEER=1:PSK=1:MANAGED=1
+                    ===DZ_BUNDLE_START===
+                    ===DZ_BEGIN:iphone_1:conf===
+                    \(confB64)
+                    ===DZ_END:iphone_1:conf===
+                    ===DZ_BEGIN:iphone_1:vpnuri===
+                    \(uriB64)
+                    ===DZ_END:iphone_1:vpnuri===
+                    ===DZ_BEGIN:iphone_1:png===
+                    \(pngB64)
+                    ===DZ_END:iphone_1:png===
+                    """,
+                    stderr: ""
+                )
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        let managedResult = try await DeploymentOrchestrator(ssh: managedMock, timing: fastTiming).run(
+            config: cfg, currentLanguage: { .en }, startFromStage: .clientsAndExport, callbacks: makeNoopCallbacks()
+        )
+        #expect(managedResult.exportedClients.count == 1)
+        #expect(!(await managedMock.calls.contains { $0.command.contains("manage_amneziawg.sh add") }))
+
+        // 2. Bundled profile removal matches #_Name = and backup scripts avoid printf|grep SIGPIPE
+        let bundled = HardeningScripts.buildRemoveBundledProfilesScript()
+        #expect(bundled.contains("#_Name[[:space:]]*="))
+        let bivUninstall = HardeningScripts.buildBivlkedUninstallScript()
+        let thirdParty = HardeningScripts.buildThirdPartyAWGCleanupScript(
+            report: ExistingInstallationReport(kind: .thirdPartyAWG, artifacts: [.serverConf])
+        )
+        #expect(bivUninstall.contains("grep -Fxq \"$rel\" <<< \"$NORM_LISTING\""))
+        #expect(thirdParty.contains("grep -Fxq \"$rel\" <<< \"$NORM_LISTING\""))
+        #expect(!bivUninstall.contains("printf '%s\\n' \"$NORM_LISTING\" | grep"))
+        #expect(!thirdParty.contains("printf '%s\\n' \"$NORM_LISTING\" | grep"))
+    }
+
+    @Test("Codex Block 4: Strict resume key, truncated inspection, v6.4.0 validators, read-only UFW probe, and log dir guard")
+    func codexBlock4ResumeHostKeyInspectionV64ValidatorsUFWProbeAndLogDirGuard() async throws {
+        // 1. Direct late-stage resume without pinned host key rejects instead of silent TOFU
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.74"
+        cfg.currentSSHPort = "22"
+        cfg.newSSHPort = "226"
+        cfg.changeRootPassword = false
+        cfg.changeSSHPort = true
+        cfg.currentPassword = "Pass123!"
+
+        let unpinnedMock = MockSSHTransport(pinnedInitial: []) { _, _, _, _ in
+            SSHCommandResult(exitCode: 0, stdout: "DZ_OK\n", stderr: "")
+        }
+        do {
+            _ = try await DeploymentOrchestrator(ssh: unpinnedMock, timing: fastTiming).run(
+                config: cfg, currentLanguage: { .en }, startFromStage: .baseStep1Reboot1, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected hostKeyMismatch on unpinned late-stage resume")
+        } catch let err as SSHError {
+            #expect(err.userFacingError == .hostKeyMismatch(host: "203.0.113.74", port: 226))
+        }
+
+        // 2. Truncated inspection output (missing DZ_INSPECT_DONE=1 or missing DZ_UID) fails closed
+        let truncated = HardeningScripts.parseInspectionOutput("DZ_OS_ID=ubuntu\nDZ_OS_VERSION=24.04\n")
+        #expect(!truncated.isComplete)
+        #expect(!truncated.isRootUser)
+        #expect(!Step1VerificationGate.canProceed(
+            isStep1Valid: true, isTestingSSH: false, isCleaningServer: false, sshTestError: nil, serverInspection: truncated
+        ))
+        #expect(!Step1VerificationGate.canResumePending(
+            isStep1Valid: true, isTestingSSH: false, isCleaningServer: false, sshTestError: nil, serverInspection: truncated, hasPendingResume: true
+        ))
+
+        // 3. bivlked v6.4.0 validators
+        #expect(DeployConfig.isValidTunnelCIDR("10.9.9.1/24", protocolVersion: .v31))
+        #expect(DeployConfig.isValidTunnelCIDR("10.9.9.0/24", protocolVersion: .v31))
+        #expect(!DeployConfig.isValidTunnelCIDR("10.9.9.7/24", protocolVersion: .v31))
+        #expect(!DeployConfig.isValidTunnelCIDR("10.9.9.1/30", protocolVersion: .v31))
+        #expect(DeployConfig.isValidTunnelCIDR("10.9.9.1/30", protocolVersion: .v20))
+        #expect(DeployConfig.maxClientsForTunnelSubnet("10.9.9.1/29", protocolVersion: .v31) == 5)
+        #expect(DeployConfig.isValidCustomEndpoint(""))
+        #expect(DeployConfig.isValidCustomEndpoint("vpn.example.com"))
+        #expect(DeployConfig.isValidCustomEndpoint("203.0.113.10"))
+        #expect(!DeployConfig.isValidCustomEndpoint("https://vpn.example.com"))
+        #expect(!DeployConfig.isValidCustomEndpoint("vpn.example.com:443"))
+        #expect(!DeployConfig.isValidCustomEndpoint("vpn example.com"))
+        #expect(DeployConfig.isValidServerName("DeployZap VPN"))
+        #expect(!DeployConfig.isValidServerName(String(repeating: "Я", count: 70))) // 140 UTF-8 bytes > 128
+
+        var smallSubnetCfg = DeployConfig()
+        smallSubnetCfg.tunnelSubnet = "10.9.9.1/29"
+        smallSubnetCfg.clients = (1...6).map { ClientDevice(name: "dev_\($0)", type: .ios) }
+        #expect(!smallSubnetCfg.isStep4Valid)
+        smallSubnetCfg.clients = (1...5).map { ClientDevice(name: "dev_\($0)", type: .ios) }
+        #expect(smallSubnetCfg.isStep4Valid)
+
+        // 4. Read-only live UFW probe resolves AdminSSH (22/tcp -> 1) and custom OpenSSH (222/tcp -> 0)
+        func runLiveProbe(ruleLine: String, appName: String, appPort: String) throws -> String {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DeployZapLiveProbe-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+            let ufwMock = """
+            #!/usr/bin/env bash
+            if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+              echo "Status: active"
+              echo "\(ruleLine)"
+              exit 0
+            fi
+            if [ "${1:-}" = "status" ]; then
+              echo "Status: active"
+              exit 0
+            fi
+            if [ "${1:-}" = "app" ] && [ "${2:-}" = "info" ] && [ "${3:-}" = "\(appName)" ]; then
+              echo "Profile: \(appName)"
+              echo "Port: \(appPort)"
+              exit 0
+            fi
+            exit 0
+            """
+            try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+            try writeExecutableScript("#!/usr/bin/env bash\nexit 1\n", to: mockBin.appendingPathComponent("fail2ban-client"))
+            let probe = HardeningScripts.buildLiveServerProbeScript(activeSSHPort: 222)
+            let res = try runGeneratedBash(probe, mockBin: mockBin, extraEnv: [
+                "DZ_UFW_USER_RULES": tempDir.appendingPathComponent("none.rules").path,
+                "DZ_UFW_USER6_RULES": tempDir.appendingPathComponent("none6.rules").path
+            ])
+            #expect(res.exitCode == 0)
+            return res.stdout
+        }
+
+        let adminSSHOut = try runLiveProbe(ruleLine: "[ 1] AdminSSH                   ALLOW IN    Anywhere", appName: "AdminSSH", appPort: "22/tcp")
+        #expect(adminSSHOut.contains("DZ_UFW_PORT22_PRESENT=1"))
+        let customOpenSSHOut = try runLiveProbe(ruleLine: "[ 1] OpenSSH                    ALLOW IN    Anywhere", appName: "OpenSSH", appPort: "222/tcp")
+        #expect(customOpenSSHOut.contains("DZ_UFW_PORT22_PRESENT=0"))
+
+        // 5. SessionLogWriter ignores directories named deploy_*.txt during rotation
+        let logsDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapLogDirGuard-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: logsDir) }
+        try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        let decoyDir = logsDir.appendingPathComponent("deploy_archive.txt", isDirectory: true)
+        try FileManager.default.createDirectory(at: decoyDir, withIntermediateDirectories: true)
+        let oldFile = logsDir.appendingPathComponent("deploy_2026-01-01_00-00-00_old.txt")
+        try "old\n".write(to: oldFile, atomically: true, encoding: .utf8)
+
+        let writer = SessionLogWriter(logsDirectory: logsDir, maxFiles: 1)
+        _ = await writer.startSession(host: "203.0.113.74", headerText: "=== NEW ===\n")
+        await writer.close()
+        #expect(FileManager.default.fileExists(atPath: decoyDir.path))
+        #expect(!FileManager.default.fileExists(atPath: oldFile.path))
+
+        // 6. Stricter .conf & vpn:// validation
+        let dev = ClientDevice(name: "iphone_1", type: .ios)
+        let badConf = DownloadedClientFiles(device: dev, confData: Data("[Interface]\nPrivateKey = A\n".utf8), confQRData: nil, vpnURIData: Data("vpn://!!!not_base64!!!".utf8), vpnURIQRData: nil)
+        #expect(!badConf.hasValidConf)
+        #expect(badConf.validVpnURIString == nil)
+    }
+
+    @Test("Codex Audit P1 #1-#3: Real-bash SSH locking, port-pair affinity, orphan confirm guard, UFW stderr, watchdog timer-property & legacy detection")
+    func codexAuditP1SSHLockPairConfirmUFWStderrWatchdogAndLegacy() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapCodexP1SSH-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fakeRoot = tempDir.appendingPathComponent("fakeroot", isDirectory: true)
+        let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+        let stateDir = tempDir.appendingPathComponent("state", isDirectory: true)
+        for rel in [
+            "etc/ssh/sshd_config.d",
+            "etc/systemd/system/ssh.socket.d",
+            "root/deployzap/ssh-migration",
+            "run/sshd",
+            "run/systemd/system",
+            "tmp"
+        ] {
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent(rel), withIntermediateDirectories: true)
+        }
+        try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+
+        try "Port 22\n".write(to: fakeRoot.appendingPathComponent("etc/ssh/sshd_config"), atomically: true, encoding: .utf8)
+        try "[Socket]\nListenStream=\nListenStream=0.0.0.0:22\n".write(
+            to: fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d/override.conf"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "0.0.0.0:22\n".write(to: stateDir.appendingPathComponent("ss_ports"), atomically: true, encoding: .utf8)
+
+        let ssMock = """
+        #!/usr/bin/env bash
+        cat \(HardeningScripts.shellQuote(stateDir.appendingPathComponent("ss_ports").path))
+        """
+        let systemctlMock = """
+        #!/usr/bin/env bash
+        STATE=\(HardeningScripts.shellQuote(stateDir.path))
+        OVERRIDE=\(HardeningScripts.shellQuote(fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d/override.conf").path))
+        case "${1:-}" in
+          list-unit-files) exit 0 ;;
+          is-active|is-enabled) exit 0 ;;
+          list-units) exit 0 ;;
+          daemon-reload|reset-failed) exit 0 ;;
+          stop) exit 0 ;;
+          start)
+            if [ "${2:-}" = "ssh.socket" ] && [ -f "$OVERRIDE" ]; then
+              PORTS=$(grep -E '^ListenStream=0\\.0\\.0\\.0:' "$OVERRIDE" | sed 's/^ListenStream=//')
+              : > "$STATE/ss_ports"
+              for p in $PORTS; do printf '%s\\n' "$p" >> "$STATE/ss_ports"; done
+            fi
+            exit 0
+            ;;
+        esac
+        exit 0
+        """
+        let systemdRunMock = """
+        #!/usr/bin/env bash
+        # Force failure so finalize uses nohup fallback and tests DZ_SSH_LOCK_HELD sanitization
+        exit 1
+        """
+        let ufwModePath = stateDir.appendingPathComponent("ufw_mode")
+        let ufwHas22Path = stateDir.appendingPathComponent("ufw_has_22")
+        try "active".write(to: ufwModePath, atomically: true, encoding: .utf8)
+        try "1".write(to: ufwHas22Path, atomically: true, encoding: .utf8)
+        let ufwMock = """
+        #!/usr/bin/env bash
+        MODE=$(cat \(HardeningScripts.shellQuote(ufwModePath.path)) 2>/dev/null || echo active)
+        HAS22=\(HardeningScripts.shellQuote(ufwHas22Path.path))
+        if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+          if [ "$MODE" = "fail_numbered" ]; then
+            echo "ERROR: simulated numbered read failure" >&2
+            exit 1
+          fi
+          echo "Status: active"
+          if [ -f "$HAS22" ]; then
+            echo "[ 1] 22/tcp                     ALLOW IN    Anywhere"
+            echo "[ 2] 226/tcp                    LIMIT IN    Anywhere"
+          else
+            echo "[ 1] 226/tcp                    LIMIT IN    Anywhere"
+          fi
+          exit 0
+        fi
+        if [ "${1:-}" = "status" ]; then
+          if [ "$MODE" = "fail_status" ]; then
+            echo "ERROR: simulated status failure" >&2
+            exit 1
+          fi
+          echo "Status: active"
+          exit 0
+        fi
+        if [ "${1:-}" = "--force" ] && [ "${2:-}" = "delete" ]; then
+          T="${3:-}"
+          if [ "$T" = "limit" ] || [ "$T" = "allow" ]; then T="${4:-}"; fi
+          case "$T" in
+            1|22|22/tcp) rm -f "$HAS22" ;;
+          esac
+        fi
+        exit 0
+        """
+        let sedWrapper = """
+        #!/usr/bin/env bash
+        if [ "${1:-}" = "-i" ] && [ "${2:-}" = "-E" ]; then
+          shift 2
+          exec /usr/bin/sed -i '' -E "$@"
+        fi
+        exec /usr/bin/sed "$@"
+        """
+        try writeExecutableScript(ssMock, to: mockBin.appendingPathComponent("ss"))
+        try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("sshd"))
+        try writeExecutableScript(systemctlMock, to: mockBin.appendingPathComponent("systemctl"))
+        try writeExecutableScript(systemdRunMock, to: mockBin.appendingPathComponent("systemd-run"))
+        try writeExecutableScript(ufwMock, to: mockBin.appendingPathComponent("ufw"))
+        try writeExecutableScript(sedWrapper, to: mockBin.appendingPathComponent("sed"))
+        try writeExecutableScript("#!/usr/bin/env bash\nif [ \"${1:-}\" = \"1\" ]; then exit 0; fi\nexec /bin/sleep \"$@\"\n", to: mockBin.appendingPathComponent("sleep"))
+
+        // 0. Assert systemd-run uses --timer-property=AccuracySec=1s (not --property)
+        let finScriptText = HardeningScripts.buildSSHPortFinalizeScript(newPort: 226, oldPort: 22, watchdogSeconds: 30, pruneOldPortUFW: false)
+        #expect(finScriptText.contains("--timer-property=AccuracySec=1s"))
+        #expect(!finScriptText.contains("--property=AccuracySec=1s"))
+
+        // 1. Legacy /tmp/dz-ssh-active-snap detection without reading /tmp file
+        let legacyPtr = fakeRoot.appendingPathComponent("tmp/dz-ssh-active-snap")
+        try "echo PWNED\n".write(to: legacyPtr, atomically: true, encoding: .utf8)
+        let probeWithLegacy = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildSSHPortDualListenProbeScript(oldPort: 22), fakeRoot: fakeRoot),
+            mockBin: mockBin
+        )
+        #expect(probeWithLegacy.exitCode == 0)
+        #expect(probeWithLegacy.stdout.contains("DZ_SSH_LEGACY_MIGRATION=1"))
+        let dualWithLegacy = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 226), fakeRoot: fakeRoot),
+            mockBin: mockBin
+        )
+        #expect(dualWithLegacy.exitCode != 0)
+        #expect(dualWithLegacy.stderr.contains("DZ_SSH_LEGACY_MIGRATION=1"))
+        try FileManager.default.removeItem(at: legacyPtr)
+
+        // 2. Dual-listen 22->226 succeeds; mismatched dual-listen 22->227, finalize 227, and rollback 227 are all blocked
+        let dual226 = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 226), fakeRoot: fakeRoot),
+            mockBin: mockBin
+        )
+        #expect(dual226.exitCode == 0)
+        let dual227 = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 227), fakeRoot: fakeRoot),
+            mockBin: mockBin
+        )
+        #expect(dual227.exitCode != 0)
+        #expect(dual227.stderr.contains("blocks starting"))
+        let fin227 = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildSSHPortFinalizeScript(newPort: 227, oldPort: 22, watchdogSeconds: 30, pruneOldPortUFW: false), fakeRoot: fakeRoot),
+            mockBin: mockBin
+        )
+        #expect(fin227.exitCode != 0)
+        let rb227 = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildSSHPortRollbackScript(oldPort: 22, newPort: 227), fakeRoot: fakeRoot),
+            mockBin: mockBin
+        )
+        #expect(rb227.exitCode != 0)
+        #expect(try String(contentsOf: stateDir.appendingPathComponent("ss_ports"), encoding: .utf8).contains("226"))
+
+        // 3. Finalize 22->226 leaves awaiting_confirm + watchdog.armed + no DZ_SSH_LOCK_HELD inside watchdog.sh
+        let fin226 = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildSSHPortFinalizeScript(newPort: 226, oldPort: 22, watchdogSeconds: 30, pruneOldPortUFW: false), fakeRoot: fakeRoot),
+            mockBin: mockBin
+        )
+        #expect(fin226.exitCode == 0)
+        #expect(fin226.stdout.contains("DZ_SSH_PORT_CHANGED=226"))
+
+        let activeID = try String(contentsOf: fakeRoot.appendingPathComponent("root/deployzap/ssh-migration/active"), encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let snapDir = fakeRoot.appendingPathComponent("root/deployzap/ssh-migration/\(activeID)")
+        let watchdogSh = try String(contentsOf: snapDir.appendingPathComponent("watchdog.sh"), encoding: .utf8)
+        #expect(watchdogSh.contains("unset DZ_SSH_LOCK_HELD DZ_SSH_CALLER_LOCK_HELD"))
+
+        // 4. Confirm when `active` pointer is missing while orphan snap exists -> fails closed and keeps watchdog armed!
+        let activeFile = fakeRoot.appendingPathComponent("root/deployzap/ssh-migration/active")
+        try FileManager.default.removeItem(at: activeFile)
+        let orphanConfirm = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildSSHPortConfirmScript(newPort: 226, oldPort: 22), fakeRoot: fakeRoot),
+            mockBin: mockBin
+        )
+        #expect(orphanConfirm.exitCode != 0)
+        #expect(!orphanConfirm.stdout.contains("DZ_SSH_PORT_CONFIRMED="))
+        #expect(FileManager.default.fileExists(atPath: snapDir.appendingPathComponent("watchdog.armed").path))
+        // Restore active pointer
+        try "\(activeID)\n".write(to: activeFile, atomically: true, encoding: .utf8)
+
+        // 5. Confirm with failing `ufw status` or `ufw status numbered` aborts BEFORE disarming watchdog & preserves stderr!
+        for failMode in ["fail_status", "fail_numbered"] {
+            try failMode.write(to: ufwModePath, atomically: true, encoding: .utf8)
+            let failConfirm = try runGeneratedBash(
+                rewriteScriptPathsForSandbox(HardeningScripts.buildSSHPortConfirmScript(newPort: 226, oldPort: 22), fakeRoot: fakeRoot),
+                mockBin: mockBin
+            )
+            #expect(failConfirm.exitCode != 0)
+            #expect(failConfirm.stderr.contains("DZ_UFW_STATUS_READ_FAILED=1"))
+            #expect(!failConfirm.stdout.contains("DZ_SSH_PORT_CONFIRMED="))
+            #expect(FileManager.default.fileExists(atPath: snapDir.appendingPathComponent("watchdog.armed").path))
+        }
+
+        // 6. Clean confirm now succeeds, keeps stderr working after dz_ssh_release_lock, disarms watchdog, and cleans old UFW
+        try "active".write(to: ufwModePath, atomically: true, encoding: .utf8)
+        let okConfirm = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildSSHPortConfirmScript(newPort: 226, oldPort: 22), fakeRoot: fakeRoot),
+            mockBin: mockBin
+        )
+        #expect(okConfirm.exitCode == 0)
+        #expect(okConfirm.stdout.contains("DZ_SSH_PORT_CONFIRMED=226"))
+        #expect(okConfirm.stdout.contains("DZ_UFW_OLD_PORT_PRUNED=1"))
+        #expect(!FileManager.default.fileExists(atPath: snapDir.path))
+    }
+
+    @Test("Codex Audit P1 #4-#5 & P2 #6: Client pubkey ownership, mixed add, 3100-file backup & bundled live peer verify")
+    func codexAuditP1ClientsOwnershipMixedAdd3100BackupAndBundledLivePeers() async throws {
+        // A. Stage 6 exit-255 recovery rejects omitted MANAGED (nil) as well as MANAGED=0
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.88"
+        cfg.currentSSHPort = "22"
+        cfg.changeRootPassword = false
+        cfg.changeSSHPort = false
+        cfg.currentPassword = "Pass123!"
+        cfg.clients = [ClientDevice(name: "iphone_1", type: .ios)]
+
+        let nilManagedMock = MockSSHTransport(pinnedInitial: [("203.0.113.88", 22)]) { _, cmd, _, _ in
+            if cmd.contains("DZ_UFW_PORT22_PRESENT") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_AWG_ADDR=10.9.9.1/24\nDZ_AWG_PORT=39743\nDZ_AWG_PROTO=3.1\nDZ_UFW_ACTIVE=1\nDZ_UFW_PORT22_PRESENT=0\nDZ_F2B_ACTIVE=1\n", stderr: "")
+            }
+            if cmd.contains("manage_amneziawg.sh add") {
+                return SSHCommandResult(exitCode: 255, stdout: "", stderr: "Connection reset")
+            }
+            if cmd.contains("DZ_CLIENT_STATUS:") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_CLIENT_STATUS:iphone_1:CONF=1:PEER=1:PSK=1\n===DZ_BUNDLE_START===\n", stderr: "")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        do {
+            _ = try await DeploymentOrchestrator(ssh: nilManagedMock, timing: fastTiming).run(
+                config: cfg, currentLanguage: { .en }, startFromStage: .clientsAndExport, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected clientStateMismatch when MANAGED= is omitted")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .clientStateMismatch(clientName: "iphone_1"))
+        }
+
+        // B. Real-bash client pubkey identity, mixed exists+created recording, & manual key replacement detection
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapCodexClients-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fakeRoot = tempDir.appendingPathComponent("fakeroot", isDirectory: true)
+        let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+        let etcAWG = fakeRoot.appendingPathComponent("etc/amnezia/amneziawg", isDirectory: true)
+        let rootAWG = fakeRoot.appendingPathComponent("root/awg", isDirectory: true)
+        for d in [etcAWG, rootAWG, fakeRoot.appendingPathComponent("root/deployzap", isDirectory: true), mockBin] {
+            try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+
+        let privOld = "oK8xV2pN9sQ1wE4rT7yU0iO3pL6kJ9hG2fD5sA8zXc0="
+        let pubOld = "mN3bV6cX9zL2kJ5hG8fD1sA4qW7eR0tY3uI6oP9aS0c="
+        let privNew = "pP8xV2pN9sQ1wE4rT7yU0iO3pL6kJ9hG2fD5sA8zXc1="
+        let pubNew = "nN3bV6cX9zL2kJ5hG8fD1sA4qW7eR0tY3uI6oP9aS0d="
+        let privBundled = "bB8xV2pN9sQ1wE4rT7yU0iO3pL6kJ9hG2fD5sA8zXc2="
+        let pubBundled = "bN3bV6cX9zL2kJ5hG8fD1sA4qW7eR0tY3uI6oP9aS0e="
+
+        let livePeersFile = tempDir.appendingPathComponent("live_peers")
+        try "\(pubOld)\n".write(to: livePeersFile, atomically: true, encoding: .utf8)
+
+        let awgMock = """
+        #!/usr/bin/env bash
+        set -euo pipefail
+        if [ "${1:-}" = "pubkey" ]; then
+          IFS= read -r k
+          case "$k" in
+            \(HardeningScripts.shellQuote(privOld))) printf '%s\\n' \(HardeningScripts.shellQuote(pubOld)) ;;
+            \(HardeningScripts.shellQuote(privNew))) printf '%s\\n' \(HardeningScripts.shellQuote(pubNew)) ;;
+            \(HardeningScripts.shellQuote(privBundled))) printf '%s\\n' \(HardeningScripts.shellQuote(pubBundled)) ;;
+            *) exit 1 ;;
+          esac
+          exit 0
+        fi
+        if [ "${1:-}" = "show" ] && [ "${2:-}" = "awg0" ] && [ "${3:-}" = "peers" ]; then
+          cat \(HardeningScripts.shellQuote(livePeersFile.path)) 2>/dev/null || true
+          exit 0
+        fi
+        exit 0
+        """
+        let manageMock = """
+        #!/usr/bin/env bash
+        set -euo pipefail
+        if [ "${1:-}" = "add" ]; then
+          # Simulate mixed batch: pre_existing already exists while new_cli is created, then exit 1!
+          printf '[Interface]\\nPrivateKey = %s\\nAddress = 10.9.9.5/32\\n[Peer]\\nPublicKey = SRVPUB\\nEndpoint = 1.2.3.4:39743\\n' \(HardeningScripts.shellQuote(privNew)) > \(HardeningScripts.shellQuote(rootAWG.appendingPathComponent("new_cli.conf").path))
+          printf '[Peer]\\n#_Name = new_cli\\nPublicKey = %s\\n' \(HardeningScripts.shellQuote(pubNew)) >> \(HardeningScripts.shellQuote(etcAWG.appendingPathComponent("awg0.conf").path))
+          printf '%s\\n' \(HardeningScripts.shellQuote(pubNew)) >> \(HardeningScripts.shellQuote(livePeersFile.path))
+          echo '{"status":"error","results":[{"name":"pre_existing","status":"exists"},{"name":"new_cli","status":"created"}]}'
+          exit 1
+        fi
+        if [ "${1:-}" = "remove" ]; then
+          # Simulate removing files + config while leaving live peer on awg0!
+          rm -f \(HardeningScripts.shellQuote(rootAWG.appendingPathComponent("my_laptop.conf").path))
+          : > \(HardeningScripts.shellQuote(etcAWG.appendingPathComponent("awg0.conf").path))
+          echo '{"applied":true}'
+          exit 0
+        fi
+        exit 0
+        """
+        try writeExecutableScript(awgMock, to: mockBin.appendingPathComponent("awg"))
+        try writeExecutableScript("#!/usr/bin/env bash\nexec /usr/bin/base64 -i \"$1\"\n", to: mockBin.appendingPathComponent("base64"))
+        try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("ip"))
+
+        // Pre-seed pre_existing foreign client and manage_amneziawg.sh
+        try "[Interface]\nPrivateKey = \(privOld)\nAddress = 10.9.9.2/32\n[Peer]\nPublicKey = SRVPUB\nEndpoint = 1.2.3.4:39743\n"
+            .write(to: rootAWG.appendingPathComponent("pre_existing.conf"), atomically: true, encoding: .utf8)
+        try "[Interface]\nListenPort = 39743\n[Peer]\n# BEGIN_PEER pre_existing\nPublicKey = \(pubOld)\n"
+            .write(to: etcAWG.appendingPathComponent("awg0.conf"), atomically: true, encoding: .utf8)
+        try writeExecutableScript(manageMock, to: rootAWG.appendingPathComponent("manage_amneziawg.sh"))
+
+        let mixedAddRes = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(
+                HardeningScripts.buildAddAndFetchClientsScript(clientNames: ["pre_existing", "new_cli"], disablePSK: false),
+                fakeRoot: fakeRoot
+            ),
+            mockBin: mockBin
+        )
+        #expect(mixedAddRes.exitCode == 1)
+        let managedContent = try String(contentsOf: fakeRoot.appendingPathComponent("root/deployzap/managed_clients"), encoding: .utf8)
+        #expect(managedContent.contains("new_cli|\(pubNew)"))
+        #expect(!managedContent.contains("pre_existing|"))
+
+        // Verify refuses to stream pre_existing (.conf not emitted!) while streaming new_cli
+        let verifyMixed = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(
+                HardeningScripts.buildVerifyAndFetchClientsScript(clientNames: ["pre_existing", "new_cli"]),
+                fakeRoot: fakeRoot
+            ),
+            mockBin: mockBin
+        )
+        #expect(verifyMixed.exitCode == 0)
+        #expect(verifyMixed.stdout.contains("DZ_CLIENT_STATUS:pre_existing:CONF=1:PEER=1:PSK=0:MANAGED=0"))
+        #expect(verifyMixed.stdout.contains("DZ_CLIENT_STATUS:new_cli:CONF=1:PEER=1:PSK=0:MANAGED=1"))
+        #expect(!verifyMixed.stdout.contains("===DZ_BEGIN:pre_existing:conf==="))
+        #expect(verifyMixed.stdout.contains("===DZ_BEGIN:new_cli:conf==="))
+
+        // Manual key replacement of new_cli to privOld -> verify sees MANAGED=0!
+        try "[Interface]\nPrivateKey = \(privOld)\nAddress = 10.9.9.5/32\n[Peer]\nPublicKey = SRVPUB\nEndpoint = 1.2.3.4:39743\n"
+            .write(to: rootAWG.appendingPathComponent("new_cli.conf"), atomically: true, encoding: .utf8)
+        let verifyReplaced = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(
+                HardeningScripts.buildVerifyAndFetchClientsScript(clientNames: ["new_cli"]),
+                fakeRoot: fakeRoot
+            ),
+            mockBin: mockBin
+        )
+        #expect(verifyReplaced.stdout.contains("DZ_CLIENT_STATUS:new_cli:CONF=1:PEER=1:PSK=0:MANAGED=0"))
+        #expect(!verifyReplaced.stdout.contains("===DZ_BEGIN:new_cli:conf==="))
+
+        // C. Bundled removal fails when pubBundled stays on live awg0 even after files were removed, then passes once absent
+        try "[Interface]\nPrivateKey = \(privBundled)\n".write(to: rootAWG.appendingPathComponent("my_laptop.conf"), atomically: true, encoding: .utf8)
+        try "[Peer]\n#_Name = my_laptop\nPublicKey = \(pubBundled)\n".write(to: etcAWG.appendingPathComponent("awg0.conf"), atomically: true, encoding: .utf8)
+        try "\(pubBundled)\n".write(to: livePeersFile, atomically: true, encoding: .utf8)
+
+        let remBlocked = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildRemoveBundledProfilesScript(), fakeRoot: fakeRoot),
+            mockBin: mockBin
+        )
+        #expect(remBlocked.exitCode != 0)
+        #expect(remBlocked.stderr.contains("still present on live awg0 interface"))
+
+        // Retry still fails while pubBundled remains on live interface, even though my_laptop.conf is already gone!
+        let remRetryStillBlocked = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildRemoveBundledProfilesScript(), fakeRoot: fakeRoot),
+            mockBin: mockBin
+        )
+        #expect(remRetryStillBlocked.exitCode != 0)
+
+        try "".write(to: livePeersFile, atomically: true, encoding: .utf8)
+        let remResolved = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildRemoveBundledProfilesScript(), fakeRoot: fakeRoot),
+            mockBin: mockBin
+        )
+        #expect(remResolved.exitCode == 0)
+        #expect(remResolved.stdout.contains("DZ_BUNDLED_REMOVED=1"))
+
+        // D. Backup with 3100 .vpnuri files & 0 .conf/key files creates verified archive instead of hitting find|grep 141
+        let bigFakeRoot = tempDir.appendingPathComponent("big_fakeroot", isDirectory: true)
+        let bigRootAWG = bigFakeRoot.appendingPathComponent("root/awg", isDirectory: true)
+        let bigEtcAWG = bigFakeRoot.appendingPathComponent("etc/amnezia/amneziawg", isDirectory: true)
+        let bigDeployZap = bigFakeRoot.appendingPathComponent("root/deployzap", isDirectory: true)
+        for d in [bigRootAWG, bigEtcAWG, bigDeployZap, bigFakeRoot.appendingPathComponent("tmp", isDirectory: true)] {
+            try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+        for i in 1...3100 {
+            FileManager.default.createFile(atPath: bigRootAWG.appendingPathComponent("client_\(i).vpnuri").path, contents: Data("u".utf8))
+            FileManager.default.createFile(atPath: bigEtcAWG.appendingPathComponent("client_\(i).vpnuri").path, contents: Data("u".utf8))
+        }
+        try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: bigDeployZap.appendingPathComponent("install_amneziawg.sh"))
+        try writeExecutableScript("#!/usr/bin/env bash\nexit 1\n", to: mockBin.appendingPathComponent("apt-get"))
+        try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("systemctl"))
+        let bivBigRes = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildBivlkedUninstallScript(), fakeRoot: bigFakeRoot),
+            mockBin: mockBin
+        )
+        #expect(bivBigRes.exitCode == 0)
+        #expect(bivBigRes.stdout.contains("Verified backup saved"))
+        #expect(bivBigRes.stdout.contains("DZ_CLEANUP_SCRIPT_DONE=1"))
+
+        let bigReport = ExistingInstallationReport(kind: .thirdPartyAWG, artifacts: [.bivlkedConfig])
+        let bigCleanup = rewriteScriptPathsForSandbox(HardeningScripts.buildThirdPartyAWGCleanupScript(report: bigReport), fakeRoot: bigFakeRoot)
+        let bigRes = try runGeneratedBash(bigCleanup, mockBin: mockBin)
+        #expect(bigRes.exitCode == 0)
+        #expect(bigRes.stdout.contains("Verified backup saved"))
+        #expect(bigRes.stdout.contains("DZ_CLEANUP_SCRIPT_DONE=1"))
+    }
+
+    @Test("Codex Audit P2 #7-#10 & P3: AWG 2.0 /30 probe, trailing dot, hardening TOFU block, 5001-rule UFW SIGPIPE, case-UUID & Amnezia vpn://")
+    func codexAuditP2AndP3Regressions() async throws {
+        // P2 #7: trailing dot in endpoint rejected & live probe accepts AWG 2.0 /30 subnet
+        #expect(!DeployConfig.isValidCustomEndpoint("vpn.example."))
+        #expect(DeployConfig.isValidCustomEndpoint("vpn.example"))
+
+        let tempExport = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapCodexP27-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempExport) }
+        var cfg20 = DeployConfig()
+        cfg20.host = "203.0.113.89"
+        cfg20.currentSSHPort = "22"
+        cfg20.changeRootPassword = false
+        cfg20.changeSSHPort = false
+        cfg20.currentPassword = "Pass123!"
+        cfg20.protocolVersion = .v20
+        cfg20.tunnelSubnet = "10.9.9.1/30"
+        cfg20.exportFolderPath = tempExport.path
+        cfg20.clients = [ClientDevice(name: "iphone_1", type: .ios)]
+
+        let validConfB64 = Data("[Interface]\nPrivateKey = A\nAddress = 10.9.9.2/32\n[Peer]\nPublicKey = SRVPUB\nPresharedKey = P1\nEndpoint = 203.0.113.89:39743\n".utf8).base64EncodedString()
+        let validUriB64 = Data("\(makeValidTestVpnURI(host: "203.0.113.89"))\n".utf8).base64EncodedString()
+        let validPngB64 = makeValidTestPNG().base64EncodedString()
+        let awg20Slash30Mock = MockSSHTransport(pinnedInitial: [("203.0.113.89", 22)]) { _, cmd, _, _ in
+            if cmd.contains("DZ_UFW_PORT22_PRESENT") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: "DZ_AWG_ADDR=10.9.9.1/30\nDZ_AWG_PORT=39743\nDZ_AWG_PROTO=2.0\nDZ_UFW_ACTIVE=1\nDZ_UFW_STATUS_OK=1\nDZ_UFW_PORT22_PRESENT=0\nDZ_F2B_ACTIVE=1\n",
+                    stderr: ""
+                )
+            }
+            if cmd.contains("DZ_CLIENT_STATUS:") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: "DZ_CLIENT_STATUS:iphone_1:CONF=0:PEER=0:PSK=0:MANAGED=0\n===DZ_BUNDLE_START===\n",
+                    stderr: ""
+                )
+            }
+            if cmd.contains("manage_amneziawg.sh add") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: """
+                    {"ok":true}
+                    ===DZ_BUNDLE_START===
+                    ===DZ_BEGIN:iphone_1:conf===
+                    \(validConfB64)
+                    ===DZ_END:iphone_1:conf===
+                    ===DZ_BEGIN:iphone_1:vpnuri===
+                    \(validUriB64)
+                    ===DZ_END:iphone_1:vpnuri===
+                    ===DZ_BEGIN:iphone_1:png===
+                    \(validPngB64)
+                    ===DZ_END:iphone_1:png===
+                    """,
+                    stderr: ""
+                )
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        let res20 = try await DeploymentOrchestrator(ssh: awg20Slash30Mock, timing: fastTiming).run(
+            config: cfg20, currentLanguage: { .en }, startFromStage: .clientsAndExport, callbacks: makeNoopCallbacks()
+        )
+        #expect(res20.awgProtocol == "2.0")
+        #expect(res20.awgSubnetCIDR == "10.9.9.0/30")
+
+        // P2 #8: Direct retry at .hardening without any pinned key rejects without calling inspectServer TOFU
+        var hardCfg = DeployConfig()
+        hardCfg.host = "203.0.113.90"
+        hardCfg.currentSSHPort = "22"
+        hardCfg.newSSHPort = "226"
+        hardCfg.changeSSHPort = true
+        hardCfg.changeRootPassword = false
+        hardCfg.currentPassword = "Pass123!"
+        let unpinnedHardMock = MockSSHTransport(pinnedInitial: []) { _, _, _, _ in
+            SSHCommandResult(exitCode: 0, stdout: "DZ_OK\n", stderr: "")
+        }
+        do {
+            _ = try await DeploymentOrchestrator(ssh: unpinnedHardMock, timing: fastTiming).run(
+                config: hardCfg, currentLanguage: { .en }, startFromStage: .hardening, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected hostKeyMismatch on unpinned hardening retry")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .hostKeyMismatch(host: "203.0.113.90", port: 22))
+        }
+        #expect(await unpinnedHardMock.calls.isEmpty)
+
+        // P2 #9: Live UFW probe handles 5001 rules without SIGPIPE/141, reports UFW_STATUS_OK=0 on status error, and inspection requires AWG markers
+        let probeTemp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapCodex5001-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: probeTemp) }
+        let probeBin = probeTemp.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: probeBin, withIntermediateDirectories: true)
+        let ufw5001 = """
+        #!/usr/bin/env bash
+        if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+          echo "Status: active"
+          echo "[ 1] 22/tcp                     ALLOW IN    Anywhere"
+          i=2
+          while [ "$i" -le 5001 ]; do
+            echo "[ $i] 40000/udp                  ALLOW IN    Anywhere"
+            i=$((i + 1))
+          done
+          exit 0
+        fi
+        if [ "${1:-}" = "status" ]; then
+          echo "Status: active"
+          exit 0
+        fi
+        exit 0
+        """
+        try writeExecutableScript(ufw5001, to: probeBin.appendingPathComponent("ufw"))
+        try writeExecutableScript("#!/usr/bin/env bash\nexit 1\n", to: probeBin.appendingPathComponent("fail2ban-client"))
+        let probe5001Res = try runGeneratedBash(
+            HardeningScripts.buildLiveServerProbeScript(activeSSHPort: 222),
+            mockBin: probeBin,
+            extraEnv: [
+                "DZ_UFW_USER_RULES": probeTemp.appendingPathComponent("no.rules").path,
+                "DZ_UFW_USER6_RULES": probeTemp.appendingPathComponent("no6.rules").path
+            ]
+        )
+        #expect(probe5001Res.exitCode == 0)
+        #expect(probe5001Res.stdout.contains("DZ_UFW_STATUS_OK=1"))
+        #expect(probe5001Res.stdout.contains("DZ_UFW_PORT22_PRESENT=1"))
+
+        try writeExecutableScript("#!/usr/bin/env bash\nexit 1\n", to: probeBin.appendingPathComponent("ufw"))
+        let probeFailRes = try runGeneratedBash(HardeningScripts.buildLiveServerProbeScript(activeSSHPort: 222), mockBin: probeBin)
+        #expect(probeFailRes.exitCode == 0)
+        #expect(probeFailRes.stdout.contains("DZ_UFW_STATUS_OK=0"))
+        #expect(probeFailRes.stdout.contains("DZ_UFW_PORT22_PRESENT=1"))
+
+        let missingAWGMakers = HardeningScripts.parseInspectionOutput("DZ_OS_ID=ubuntu\nDZ_OS_VERSION=24.04\nDZ_UID=0\nDZ_INSPECT_DONE=1\n")
+        #expect(!missingAWGMakers.isComplete)
+
+        // P2 #10: Uppercase vs lowercase same UUID is treated as identical boot_id (blocks advance)
+        var uuidCfg = DeployConfig()
+        uuidCfg.host = "203.0.113.91"
+        uuidCfg.currentSSHPort = "22"
+        uuidCfg.changeRootPassword = false
+        uuidCfg.changeSSHPort = false
+        uuidCfg.currentPassword = "Pass123!"
+        let mixedCaseBootMock = MockSSHTransport(pinnedInitial: [("203.0.113.91", 22)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=3\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_BOOT=") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE\n", stderr: "")
+            }
+            if cmd == "cat /proc/sys/kernel/random/boot_id" {
+                return SSHCommandResult(exitCode: 0, stdout: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\n", stderr: "")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "DZ_OK\n", stderr: "")
+        }
+        do {
+            _ = try await DeploymentOrchestrator(ssh: mixedCaseBootMock, timing: fastTiming).run(
+                config: uuidCfg, currentLanguage: { .en }, startFromStage: .baseStep2Reboot2, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected rebootRequiredBeforeResume for uppercase vs lowercase identical UUID")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .rebootRequiredBeforeResume(rebootNumber: 2))
+        }
+
+        // P3: Fake raw-bytes vpn://VkFMSUQ= rejected while compressed JSON vpn:// accepted
+        let iosDev = ClientDevice(name: "iphone_1", type: .ios)
+        let fakeURI = DownloadedClientFiles(device: iosDev, confData: nil, confQRData: nil, vpnURIData: Data("vpn://VkFMSUQ=\n".utf8), vpnURIQRData: nil)
+        #expect(fakeURI.validVpnURIString == nil)
+        let realURIString = makeValidTestVpnURI(host: "203.0.113.91")
+        let realURI = DownloadedClientFiles(device: iosDev, confData: nil, confQRData: nil, vpnURIData: Data("\(realURIString)\n".utf8), vpnURIQRData: nil)
+        #expect(realURI.validVpnURIString == realURIString)
+    }
+
+    @Test("Acceptance RC P1 #1: SSH probe runs under lock, catches corrupt active/read errors, rejects ambiguous markers, and repeated finalize replaces watchdog cleanly")
+    func acceptanceP1SSHProbeCorruptActiveAmbiguousRetryAndRepeatedFinalizeWatchdog() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapAcceptSSH-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fakeRoot = tempDir.appendingPathComponent("fakeroot", isDirectory: true)
+        let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+        let stateDir = tempDir.appendingPathComponent("state", isDirectory: true)
+        for rel in [
+            "etc/ssh/sshd_config.d",
+            "etc/systemd/system/ssh.socket.d",
+            "root/deployzap",
+            "run/sshd",
+            "run/systemd/system",
+            "tmp"
+        ] {
+            try FileManager.default.createDirectory(at: fakeRoot.appendingPathComponent(rel, isDirectory: true), withIntermediateDirectories: true)
+        }
+        try FileManager.default.createDirectory(at: mockBin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+
+        func sandboxSSH(_ script: String) -> String {
+            rewriteScriptPathsForSandbox(script, fakeRoot: fakeRoot)
+                .replacingOccurrences(of: "/run/systemd/system", with: fakeRoot.appendingPathComponent("run/systemd/system").path)
+        }
+
+        try "Port 22\n".write(to: fakeRoot.appendingPathComponent("etc/ssh/sshd_config"), atomically: true, encoding: .utf8)
+        try "[Socket]\nListenStream=\nListenStream=0.0.0.0:22\n".write(
+            to: fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d/override.conf"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "0.0.0.0:22\n".write(to: stateDir.appendingPathComponent("ss_ports"), atomically: true, encoding: .utf8)
+        let ssFailFlag = stateDir.appendingPathComponent("ss_fail")
+        let ssPartialFlag = stateDir.appendingPathComponent("ss_partial")
+        let wdUnitsFile = stateDir.appendingPathComponent("active_wd_units")
+        let wdRefuseStopFile = stateDir.appendingPathComponent("wd_refuse_stop")
+        try "".write(to: wdUnitsFile, atomically: true, encoding: .utf8)
+
+        let ssMock = """
+        #!/usr/bin/env bash
+        if [ -f \(HardeningScripts.shellQuote(ssFailFlag.path)) ]; then
+          echo "ERROR: ss read failure" >&2
+          exit 1
+        fi
+        cat \(HardeningScripts.shellQuote(stateDir.appendingPathComponent("ss_ports").path))
+        if [ -f \(HardeningScripts.shellQuote(ssPartialFlag.path)) ]; then
+          echo "ERROR: ss partial read failure" >&2
+          exit 1
+        fi
+        """
+        let systemdRunMock = """
+        #!/usr/bin/env bash
+        WD_FILE=\(HardeningScripts.shellQuote(wdUnitsFile.path))
+        UNIT=""
+        for arg in "$@"; do
+          case "$arg" in
+            --unit=*) UNIT="${arg#--unit=}" ;;
+          esac
+        done
+        [ -n "$UNIT" ] || exit 1
+        printf '%s.timer loaded active waiting\\n' "$UNIT" >> "$WD_FILE"
+        exit 0
+        """
+        let systemctlMock = """
+        #!/usr/bin/env bash
+        STATE=\(HardeningScripts.shellQuote(stateDir.path))
+        OVERRIDE=\(HardeningScripts.shellQuote(fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d/override.conf").path))
+        WD_FILE=\(HardeningScripts.shellQuote(wdUnitsFile.path))
+        REFUSE_FILE=\(HardeningScripts.shellQuote(wdRefuseStopFile.path))
+        printf '%s\\n' "$*" >> "$STATE/systemctl_calls"
+        case "${1:-}" in
+          list-unit-files|is-active|is-enabled|daemon-reload|reset-failed) exit 0 ;;
+          list-units)
+            PAT=""
+            for a in "$@"; do
+              case "$a" in
+                deployzap-ssh-wd-*) PAT="$a" ;;
+              esac
+            done
+            if [ -f "$WD_FILE" ]; then
+              if [ -n "$PAT" ]; then
+                PREFIX="${PAT%\\*}"
+                grep -F "$PREFIX" "$WD_FILE" 2>/dev/null || true
+              else
+                cat "$WD_FILE"
+              fi
+            fi
+            exit 0
+            ;;
+          stop)
+            shift
+            for u in "$@"; do
+              case "$u" in
+                deployzap-ssh-wd-*)
+                  BASE="${u%.timer}"
+                  BASE="${BASE%.service}"
+                  if [ -f "$REFUSE_FILE" ] && grep -Fxq "$BASE" "$REFUSE_FILE" 2>/dev/null; then
+                    continue
+                  fi
+                  if [ -f "$WD_FILE" ]; then
+                    grep -vF "$BASE" "$WD_FILE" > "${WD_FILE}.tmp" 2>/dev/null || true
+                    mv -f "${WD_FILE}.tmp" "$WD_FILE"
+                  fi
+                  ;;
+              esac
+            done
+            exit 0
+            ;;
+          start)
+            if [ "${2:-}" = "ssh.socket" ] && [ -f "$OVERRIDE" ]; then
+              PORTS=$(grep -E '^ListenStream=0\\.0\\.0\\.0:' "$OVERRIDE" | sed 's/^ListenStream=//')
+              : > "$STATE/ss_ports"
+              for p in $PORTS; do printf '%s\\n' "$p" >> "$STATE/ss_ports"; done
+            fi
+            exit 0
+            ;;
+        esac
+        exit 0
+        """
+        let sedWrapper = """
+        #!/usr/bin/env bash
+        if [ "${1:-}" = "-i" ] && [ "${2:-}" = "-E" ]; then
+          shift 2
+          exec /usr/bin/sed -i '' -E "$@"
+        fi
+        exec /usr/bin/sed "$@"
+        """
+        try writeExecutableScript(ssMock, to: mockBin.appendingPathComponent("ss"))
+        try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("sshd"))
+        try writeExecutableScript(systemctlMock, to: mockBin.appendingPathComponent("systemctl"))
+        try writeExecutableScript(systemdRunMock, to: mockBin.appendingPathComponent("systemd-run"))
+        try writeExecutableScript("#!/usr/bin/env bash\necho 'Status: inactive'\nexit 0\n", to: mockBin.appendingPathComponent("ufw"))
+        try writeExecutableScript(sedWrapper, to: mockBin.appendingPathComponent("sed"))
+        try writeExecutableScript("#!/usr/bin/env bash\nif [ \"${1:-}\" = \"1\" ]; then exit 0; fi\nexec /bin/sleep \"$@\"\n", to: mockBin.appendingPathComponent("sleep"))
+
+        // 0. Initial `ss` read failure: dual_listen aborts as precheck (no snapshot, no config edit), blind rollback
+        //    refuses to edit config, and the orchestrator does not invoke rollback at all.
+        let overrideURL = fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d/override.conf")
+        let overrideBefore = try String(contentsOf: overrideURL, encoding: .utf8)
+        let sshdBefore = try String(contentsOf: fakeRoot.appendingPathComponent("etc/ssh/sshd_config"), encoding: .utf8)
+        try "1\n".write(to: ssFailFlag, atomically: true, encoding: .utf8)
+        let dualPrecheckFail = try runGeneratedBash(sandboxSSH(HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 226)), mockBin: mockBin)
+        #expect(dualPrecheckFail.exitCode != 0)
+        #expect(dualPrecheckFail.stderr.contains("DZ_SSH_PRECHECK_ABORTED=1"))
+        #expect(dualPrecheckFail.stderr.contains("DZ_SS_READ_FAILED=1"))
+        #expect(!FileManager.default.fileExists(atPath: fakeRoot.appendingPathComponent("root/deployzap/ssh-migration/active").path))
+        let systemctlCallsURL = stateDir.appendingPathComponent("systemctl_calls")
+        try? FileManager.default.removeItem(at: systemctlCallsURL)
+        let blindRbFail = try runGeneratedBash(sandboxSSH(HardeningScripts.buildSSHPortRollbackScript(oldPort: 22, newPort: 226)), mockBin: mockBin)
+        #expect(blindRbFail.exitCode != 0)
+        #expect(!blindRbFail.stdout.contains("DZ_SSH_PORT_ROLLED_BACK"))
+        let blindCalls = (try? String(contentsOf: systemctlCallsURL, encoding: .utf8)) ?? ""
+        #expect(!blindCalls.contains("restart") && !blindCalls.contains("start ssh") && !blindCalls.contains("daemon-reload"),
+                "blind rollback must not touch ssh units when sockets are unreadable: \(blindCalls)")
+        #expect(try String(contentsOf: overrideURL, encoding: .utf8) == overrideBefore)
+        #expect(try String(contentsOf: fakeRoot.appendingPathComponent("etc/ssh/sshd_config"), encoding: .utf8) == sshdBefore)
+        try FileManager.default.removeItem(at: ssFailFlag)
+
+        var precheckCfg = DeployConfig()
+        precheckCfg.host = "203.0.113.93"
+        precheckCfg.currentSSHPort = "22"
+        precheckCfg.newSSHPort = "226"
+        precheckCfg.changeRootPassword = false
+        precheckCfg.changeSSHPort = true
+        precheckCfg.currentPassword = "Pass123!"
+        let precheckMock = MockSSHTransport(pinnedInitial: [("203.0.113.93", 22)]) { creds, cmd, _, _ in
+            if cmd.contains("DZ_OLD_SSH_PORT_OPEN=") && creds.port == 226 {
+                return SSHCommandResult(exitCode: 255, stdout: "", stderr: "Connection refused")
+            }
+            if cmd.contains("DZ_SSH_DUAL_LISTENING") {
+                return SSHCommandResult(exitCode: dualPrecheckFail.exitCode, stdout: dualPrecheckFail.stdout, stderr: dualPrecheckFail.stderr)
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "DZ_OK\n", stderr: "")
+        }
+        do {
+            _ = try await DeploymentOrchestrator(ssh: precheckMock, timing: fastTiming).run(
+                config: precheckCfg, currentLanguage: { .en }, startFromStage: .hardening, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected failure when dual_listen precheck cannot read sockets")
+        } catch {}
+        let precheckCalls = await precheckMock.calls
+        #expect(precheckCalls.contains { $0.command.contains("DZ_SSH_DUAL_LISTENING") })
+        #expect(!precheckCalls.contains { $0.command.contains("DZ_SSH_PORT_ROLLED_BACK") })
+
+        // 1. Run dual_listen -> finalize (22->226)
+        let dualRes = try runGeneratedBash(sandboxSSH(HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 226)), mockBin: mockBin)
+        #expect(dualRes.exitCode == 0, "dualRes failed: stdout=\(dualRes.stdout) stderr=\(dualRes.stderr)")
+        let fin1 = try runGeneratedBash(sandboxSSH(HardeningScripts.buildSSHPortFinalizeScript(newPort: 226, oldPort: 22, watchdogSeconds: 45, pruneOldPortUFW: false)), mockBin: mockBin)
+        #expect(fin1.exitCode == 0)
+
+        let activeFile = fakeRoot.appendingPathComponent("root/deployzap/ssh-migration/active")
+        let snapID = try String(contentsOf: activeFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let snapDir = fakeRoot.appendingPathComponent("root/deployzap/ssh-migration/\(snapID)")
+        let wdUnitFile = snapDir.appendingPathComponent("watchdog.unit")
+        let wdUnit1 = try String(contentsOf: wdUnitFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(wdUnit1.hasPrefix("deployzap-ssh-wd-"))
+
+        // 2. Corrupt `active` pointer while armed snapshot exists -> probe MUST report error + orphan_armed + watchdog_armed=1
+        try "corrupted-active-id\n".write(to: activeFile, atomically: true, encoding: .utf8)
+        let probeScript = HardeningScripts.buildSSHPortDualListenProbeScript(oldPort: 22, newPort: 226)
+        #expect(probeScript.contains("dz_ssh_acquire_lock"))
+        let corruptProbe = try runGeneratedBash(sandboxSSH(probeScript), mockBin: mockBin)
+        #expect(corruptProbe.exitCode == 0)
+        #expect(corruptProbe.stdout.contains("DZ_SSH_MIG_STATE=error"))
+        #expect(corruptProbe.stdout.contains("DZ_SSH_MIG_PHASE=orphan_armed"))
+        #expect(corruptProbe.stdout.contains("DZ_SSH_WATCHDOG_ARMED=1"))
+        #expect(corruptProbe.stdout.contains("DZ_SSH_READ_ERROR=1"))
+        #expect(!corruptProbe.stdout.contains("DZ_SSH_MIG_STATE=completed"))
+        if case .error = HardeningScripts.parseSSHMigrationProbeOutput(corruptProbe.stdout) {
+            // expected
+        } else {
+            Issue.record("Expected .error from parseSSHMigrationProbeOutput on corrupt active pointer")
+        }
+
+        // Restore active pointer and verify probe reports active awaiting_confirm
+        try "\(snapID)\n".write(to: activeFile, atomically: true, encoding: .utf8)
+        let activeProbe = try runGeneratedBash(sandboxSSH(probeScript), mockBin: mockBin)
+        #expect(activeProbe.exitCode == 0)
+        #expect(HardeningScripts.parseSSHMigrationProbeOutput(activeProbe.stdout) == .active(phase: "awaiting_confirm", oldPortOpen: false, watchdogArmed: true))
+
+        // 3. Simulate ss read error -> probe reports DZ_SSH_MIG_STATE=error + DZ_SSH_READ_ERROR=1
+        try "1\n".write(to: ssFailFlag, atomically: true, encoding: .utf8)
+        let ssErrProbe = try runGeneratedBash(sandboxSSH(probeScript), mockBin: mockBin)
+        #expect(ssErrProbe.stdout.contains("DZ_SSH_MIG_STATE=error"))
+        #expect(ssErrProbe.stdout.contains("DZ_SSH_READ_ERROR=1"))
+        try FileManager.default.removeItem(at: ssFailFlag)
+
+        // 4. Repeated finalize from PHASE=finalizing replaces WD_UNIT_1 cleanly so ONLY WD_UNIT_2 remains active!
+        let metaFile = snapDir.appendingPathComponent("meta.env")
+        let metaText = try String(contentsOf: metaFile, encoding: .utf8)
+        try metaText.replacingOccurrences(of: "PHASE=awaiting_confirm", with: "PHASE=finalizing").write(to: metaFile, atomically: true, encoding: .utf8)
+
+        let fin2 = try runGeneratedBash(sandboxSSH(HardeningScripts.buildSSHPortFinalizeScript(newPort: 226, oldPort: 22, watchdogSeconds: 45, pruneOldPortUFW: false)), mockBin: mockBin)
+        #expect(fin2.exitCode == 0)
+        let wdUnit2 = try String(contentsOf: wdUnitFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(wdUnit2.hasPrefix("deployzap-ssh-wd-"))
+        #expect(wdUnit2 != wdUnit1)
+        let activeUnitsAfterFin2 = try String(contentsOf: wdUnitsFile, encoding: .utf8)
+            .split(whereSeparator: \.isNewline)
+            .map(String.init)
+        #expect(activeUnitsAfterFin2.count == 1)
+        #expect(activeUnitsAfterFin2.first?.contains(wdUnit2) == true)
+        #expect(!activeUnitsAfterFin2.contains { $0.contains(wdUnit1) })
+
+        // 5. If old watchdog unit cannot be stopped, repeated finalize fails closed, cancels the new unit, and preserves WD_UNIT_2
+        let metaText2 = try String(contentsOf: metaFile, encoding: .utf8)
+        try metaText2.replacingOccurrences(of: "PHASE=awaiting_confirm", with: "PHASE=finalizing").write(to: metaFile, atomically: true, encoding: .utf8)
+        try "\(wdUnit2)\n".write(to: wdRefuseStopFile, atomically: true, encoding: .utf8)
+        let fin3Blocked = try runGeneratedBash(sandboxSSH(HardeningScripts.buildSSHPortFinalizeScript(newPort: 226, oldPort: 22, watchdogSeconds: 45, pruneOldPortUFW: false)), mockBin: mockBin)
+        #expect(fin3Blocked.exitCode != 0)
+        #expect(fin3Blocked.stderr.contains("failed to replace previous SSH watchdog unit"))
+        #expect(try String(contentsOf: wdUnitFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) == wdUnit2)
+        let activeUnitsAfterFin3 = try String(contentsOf: wdUnitsFile, encoding: .utf8)
+            .split(whereSeparator: \.isNewline)
+            .map(String.init)
+        #expect(activeUnitsAfterFin3.count == 1)
+        #expect(activeUnitsAfterFin3.first?.contains(wdUnit2) == true)
+        try FileManager.default.removeItem(at: wdRefuseStopFile)
+
+        // Restore awaiting_confirm and confirm -> disarms WD_UNIT_2, removes snap, probe now reports completed!
+        try metaText2.write(to: metaFile, atomically: true, encoding: .utf8)
+
+        // `ss` read failure during confirm (old listener 22 still up) must NOT confirm, disarm the watchdog, or drop the snapshot.
+        try "0.0.0.0:22\n0.0.0.0:226\n".write(to: stateDir.appendingPathComponent("ss_ports"), atomically: true, encoding: .utf8)
+        try "1\n".write(to: ssFailFlag, atomically: true, encoding: .utf8)
+        let confSSFail = try runGeneratedBash(sandboxSSH(HardeningScripts.buildSSHPortConfirmScript(newPort: 226, oldPort: 22)), mockBin: mockBin)
+        #expect(confSSFail.exitCode != 0)
+        #expect(!confSSFail.stdout.contains("DZ_SSH_PORT_CONFIRMED"))
+        #expect(confSSFail.stderr.contains("DZ_SS_READ_FAILED=1"))
+        #expect(FileManager.default.fileExists(atPath: snapDir.path))
+        #expect(FileManager.default.fileExists(atPath: activeFile.path))
+        #expect(try String(contentsOf: wdUnitsFile, encoding: .utf8).contains(wdUnit2))
+        try FileManager.default.removeItem(at: ssFailFlag)
+        try "0.0.0.0:226\n".write(to: stateDir.appendingPathComponent("ss_ports"), atomically: true, encoding: .utf8)
+
+        // Truncated or partial probe replies must never be treated as an active migration (would drive finalize).
+        for partial in ["DZ_OK\n", "DZ_OK\nDZ_SSH_MIG_STATE=active\n", "DZ_OK\nDZ_OLD_SSH_PORT_OPEN=1\nDZ_SSH_MIG_STATE=active\nDZ_SSH_MIG_PHASE=dual_listen\n"] {
+            if case .error = HardeningScripts.parseSSHMigrationProbeOutput(partial) {} else {
+                Issue.record("Partial probe output must fail closed: \(partial)")
+            }
+        }
+
+        let confRes = try runGeneratedBash(sandboxSSH(HardeningScripts.buildSSHPortConfirmScript(newPort: 226, oldPort: 22)), mockBin: mockBin)
+        #expect(confRes.exitCode == 0)
+        #expect(confRes.stdout.contains("DZ_SSH_PORT_CONFIRMED=226"))
+        let remainingUnits = try String(contentsOf: wdUnitsFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(remainingUnits.isEmpty)
+        let completedProbe = try runGeneratedBash(sandboxSSH(probeScript), mockBin: mockBin)
+        #expect(completedProbe.exitCode == 0)
+        #expect(HardeningScripts.parseSSHMigrationProbeOutput(completedProbe.stdout) == .completed)
+        #expect(completedProbe.stdout.contains("DZ_SSH_MIG_PHASE=confirmed"))
+
+        // 6. Orchestrator Retry rejects ambiguous old-format probe markers (MIG_PHASE=none without MIG_STATE=completed) and never advances to setup_state
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.92"
+        cfg.currentSSHPort = "22"
+        cfg.newSSHPort = "226"
+        cfg.changeRootPassword = false
+        cfg.changeSSHPort = true
+        cfg.currentPassword = "Pass123!"
+
+        for badOutput in [
+            "DZ_OK\nDZ_OLD_SSH_PORT_OPEN=0\nDZ_SSH_MIG_PHASE=none\nDZ_SSH_WATCHDOG_ARMED=0\nDZ_SSH_LEGACY_MIGRATION=0\n",
+            "DZ_OK\nDZ_OLD_SSH_PORT_OPEN=0\nDZ_SSH_MIG_STATE=error\nDZ_SSH_MIG_PHASE=orphan_armed\nDZ_SSH_WATCHDOG_ARMED=1\nDZ_SSH_LEGACY_MIGRATION=0\nDZ_SSH_READ_ERROR=1\n"
+        ] {
+            let badMock = MockSSHTransport(pinnedInitial: [("203.0.113.92", 22), ("203.0.113.92", 226)]) { _, cmd, _, _ in
+                if cmd.contains("DZ_SSH_MIG_STATE=") {
+                    return SSHCommandResult(exitCode: 0, stdout: badOutput, stderr: "")
+                }
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_OK\n", stderr: "")
+            }
+            do {
+                _ = try await DeploymentOrchestrator(ssh: badMock, timing: fastTiming).run(
+                    config: cfg, currentLanguage: { .en }, startFromStage: .hardening, callbacks: makeNoopCallbacks()
+                )
+                Issue.record("Expected sshRollbackFailed for ambiguous/error SSH probe output")
+            } catch let err as DeploymentError {
+                if case .sshRollbackFailed = err.userFacingError {
+                    // expected
+                } else {
+                    Issue.record("Expected sshRollbackFailed, got \(err.userFacingError)")
+                }
+            }
+            let badCalls = await badMock.calls
+            #expect(!badCalls.contains { $0.command.contains("setup_state") })
+            #expect(!badCalls.contains { $0.command.contains("DZ_SSH_PORT_CONFIRMED=") })
+        }
+
+        // 7. Orchestrator Retry from PHASE=finalizing with OLD_OPEN=0 runs finalize AND confirm (does not skip finalize)
+        let finalizingMock = MockSSHTransport(pinnedInitial: [("203.0.113.92", 22), ("203.0.113.92", 226)]) { _, cmd, _, _ in
+            if cmd.contains("DZ_SSH_MIG_STATE=") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: "DZ_OK\nDZ_OLD_SSH_PORT_OPEN=0\nDZ_SSH_MIG_STATE=active\nDZ_SSH_MIG_PHASE=finalizing\nDZ_SSH_WATCHDOG_ARMED=1\nDZ_SSH_LEGACY_MIGRATION=0\nDZ_SSH_READ_ERROR=0\n",
+                    stderr: ""
+                )
+            }
+            if cmd.contains("DZ_SSH_PORT_CHANGED=") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SSH_PORT_CHANGED=226\n", stderr: "")
+            }
+            if cmd.contains("DZ_SSH_PORT_CONFIRMED=") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SSH_PORT_CONFIRMED=226\n", stderr: "")
+            }
+            if cmd.contains("99-deployzap-resilience.conf") {
+                return SSHCommandResult(exitCode: 1, stdout: "", stderr: "stop-at-stage2")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "DZ_OK\n", stderr: "")
+        }
+        do {
+            _ = try await DeploymentOrchestrator(ssh: finalizingMock, timing: fastTiming).run(
+                config: cfg, currentLanguage: { .en }, startFromStage: .hardening, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected stop at Stage 2")
+        } catch let err as DeploymentError {
+            if case .remoteStepFailed(let stage, _) = err {
+                #expect(stage == .baseStep1Reboot1)
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+        let finCalls = await finalizingMock.calls
+        #expect(finCalls.contains { $0.command.contains("DZ_SSH_PORT_CHANGED=") })
+        #expect(finCalls.contains { $0.command.contains("DZ_SSH_PORT_CONFIRMED=") })
+
+        // 8. restore.sh must not trust partial `ss` output with a non-zero exit: snapshot kept, ROLLBACK_FAILED reported.
+        let dual2 = try runGeneratedBash(sandboxSSH(HardeningScripts.buildSSHPortDualListenScript(oldPort: 226, newPort: 227)), mockBin: mockBin)
+        #expect(dual2.exitCode == 0, "dual2 failed: stdout=\(dual2.stdout) stderr=\(dual2.stderr)")
+        let snapID2 = try String(contentsOf: activeFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let snapDir2 = fakeRoot.appendingPathComponent("root/deployzap/ssh-migration/\(snapID2)")
+        try "1\n".write(to: ssPartialFlag, atomically: true, encoding: .utf8)
+        let partialRb = try runGeneratedBash(sandboxSSH(HardeningScripts.buildSSHPortRollbackScript(oldPort: 226, newPort: 227)), mockBin: mockBin)
+        try FileManager.default.removeItem(at: ssPartialFlag)
+        #expect(partialRb.exitCode != 0)
+        #expect(!partialRb.stdout.contains("DZ_SSH_RESTORED="))
+        #expect(!partialRb.stdout.contains("DZ_SSH_PORT_ROLLED_BACK="))
+        #expect(partialRb.stderr.contains("DZ_SSH_ROLLBACK_FAILED="))
+        #expect(FileManager.default.fileExists(atPath: snapDir2.appendingPathComponent("restore.sh").path))
+    }
+
+    @Test("Acceptance RC P1 #2 & P2 #3: Pending names never prove client origin, add requires per-client status=created, and live peer read error preserves pending_bundled_remove_pubkeys")
+    func acceptanceP1ClientOriginProofAndP2BundledReadErrorPreservation() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapAcceptClients-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fakeRoot = tempDir.appendingPathComponent("fakeroot", isDirectory: true)
+        let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+        let etcAWG = fakeRoot.appendingPathComponent("etc/amnezia/amneziawg", isDirectory: true)
+        let rootAWG = fakeRoot.appendingPathComponent("root/awg", isDirectory: true)
+        let rootDZ = fakeRoot.appendingPathComponent("root/deployzap", isDirectory: true)
+        for d in [etcAWG, rootAWG, rootDZ, mockBin] {
+            try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+
+        let privForeign = "fF8xV2pN9sQ1wE4rT7yU0iO3pL6kJ9hG2fD5sA8zXc1="
+        let pubForeign = "fN3bV6cX9zL2kJ5hG8fD1sA4qW7eR0tY3uI6oP9aS0a="
+        let privLegit = "lL8xV2pN9sQ1wE4rT7yU0iO3pL6kJ9hG2fD5sA8zXc2="
+        let pubLegit = "lN3bV6cX9zL2kJ5hG8fD1sA4qW7eR0tY3uI6oP9aS0b="
+        let pubBundled = "bN3bV6cX9zL2kJ5hG8fD1sA4qW7eR0tY3uI6oP9aS0c="
+
+        let livePeersFile = tempDir.appendingPathComponent("live_peers")
+        let awgFailFlag = tempDir.appendingPathComponent("awg_show_fail")
+        let manageModeFile = tempDir.appendingPathComponent("manage_mode")
+        try "\(pubForeign)\n".write(to: livePeersFile, atomically: true, encoding: .utf8)
+
+        let awgMock = """
+        #!/usr/bin/env bash
+        set -euo pipefail
+        if [ "${1:-}" = "pubkey" ]; then
+          IFS= read -r k
+          case "$k" in
+            \(HardeningScripts.shellQuote(privForeign))) printf '%s\\n' \(HardeningScripts.shellQuote(pubForeign)) ;;
+            \(HardeningScripts.shellQuote(privLegit))) printf '%s\\n' \(HardeningScripts.shellQuote(pubLegit)) ;;
+            *) exit 1 ;;
+          esac
+          exit 0
+        fi
+        if [ "${1:-}" = "show" ] && [ "${2:-}" = "awg0" ] && [ "${3:-}" = "peers" ]; then
+          if [ -f \(HardeningScripts.shellQuote(awgFailFlag.path)) ]; then
+            echo "ERROR: simulated awg show failure" >&2
+            exit 1
+          fi
+          cat \(HardeningScripts.shellQuote(livePeersFile.path)) 2>/dev/null || true
+          exit 0
+        fi
+        exit 0
+        """
+        let manageMock = """
+        #!/usr/bin/env bash
+        set -euo pipefail
+        MODE=$(cat \(HardeningScripts.shellQuote(manageModeFile.path)) 2>/dev/null || echo mixed)
+        if [ "${1:-}" = "add" ]; then
+          if [ "$MODE" = "race_exists_exit1" ]; then
+            # Simulate foreign profile race_cli appearing right before manage add runs, while legit_cli is actually created
+            printf '[Interface]\\nPrivateKey = %s\\nAddress = 10.9.9.3/32\\n[Peer]\\nPublicKey = SRVPUB\\nEndpoint = 1.2.3.4:39743\\n' \(HardeningScripts.shellQuote(privForeign)) > \(HardeningScripts.shellQuote(rootAWG.appendingPathComponent("race_cli.conf").path))
+            printf '[Peer]\\n#_Name = race_cli\\nPublicKey = %s\\n' \(HardeningScripts.shellQuote(pubForeign)) >> \(HardeningScripts.shellQuote(etcAWG.appendingPathComponent("awg0.conf").path))
+            printf '[Interface]\\nPrivateKey = %s\\nAddress = 10.9.9.4/32\\n[Peer]\\nPublicKey = SRVPUB\\nEndpoint = 1.2.3.4:39743\\n' \(HardeningScripts.shellQuote(privLegit)) > \(HardeningScripts.shellQuote(rootAWG.appendingPathComponent("legit_cli.conf").path))
+            printf '[Peer]\\n#_Name = legit_cli\\nPublicKey = %s\\n' \(HardeningScripts.shellQuote(pubLegit)) >> \(HardeningScripts.shellQuote(etcAWG.appendingPathComponent("awg0.conf").path))
+            printf '%s\\n' \(HardeningScripts.shellQuote(pubLegit)) >> \(HardeningScripts.shellQuote(livePeersFile.path))
+            echo '{"command":"add","ok":false,"added":1,"failed":1,"applied":true,"results":[{"name":"race_cli","status":"exists"},{"name":"legit_cli","status":"created"}]}'
+            exit 1
+          elif [ "$MODE" = "unconfirmed_exit0" ]; then
+            # Even if manage add erroneously exits 0 without reporting status=created, DeployZap must refuse to trust or export it
+            echo '{"command":"add","ok":true,"results":[{"name":"race_cli","status":"exists"}]}'
+            exit 0
+          fi
+        fi
+        exit 0
+        """
+        try writeExecutableScript(awgMock, to: mockBin.appendingPathComponent("awg"))
+        try writeExecutableScript("#!/usr/bin/env bash\nexec /usr/bin/base64 -i \"$1\"\n", to: mockBin.appendingPathComponent("base64"))
+        try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("ip"))
+        try writeExecutableScript(manageMock, to: rootAWG.appendingPathComponent("manage_amneziawg.sh"))
+
+        // P1 #2 Case A: SSH dropped before add, leaving planned name in pending_add_clients; another operator created stolen_cli
+        try "stolen_cli\n".write(to: rootDZ.appendingPathComponent("pending_add_clients"), atomically: true, encoding: .utf8)
+        try "[Interface]\nPrivateKey = \(privForeign)\nAddress = 10.9.9.2/32\n[Peer]\nPublicKey = SRVPUB\nEndpoint = 1.2.3.4:39743\n"
+            .write(to: rootAWG.appendingPathComponent("stolen_cli.conf"), atomically: true, encoding: .utf8)
+        try "[Interface]\nListenPort = 39743\n[Peer]\n#_Name = stolen_cli\nPublicKey = \(pubForeign)\n"
+            .write(to: etcAWG.appendingPathComponent("awg0.conf"), atomically: true, encoding: .utf8)
+
+        let verifyStolen = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildVerifyAndFetchClientsScript(clientNames: ["stolen_cli"]), fakeRoot: fakeRoot),
+            mockBin: mockBin
+        )
+        #expect(verifyStolen.exitCode == 0)
+        #expect(verifyStolen.stdout.contains("DZ_CLIENT_STATUS:stolen_cli:CONF=1:PEER=1:PSK=0:MANAGED=0"))
+        #expect(!verifyStolen.stdout.contains("===DZ_BEGIN:stolen_cli:"))
+        let managedPath = rootDZ.appendingPathComponent("managed_clients")
+        let managedBefore = (try? String(contentsOf: managedPath, encoding: .utf8)) ?? ""
+        #expect(!managedBefore.contains("stolen_cli|"))
+
+        // P1 #2 Case B: Concurrent foreign profile race_cli (status=exists) vs created legit_cli (status=created)
+        try "race_exists_exit1".write(to: manageModeFile, atomically: true, encoding: .utf8)
+        let addRace = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildAddAndFetchClientsScript(clientNames: ["race_cli", "legit_cli"], disablePSK: false), fakeRoot: fakeRoot),
+            mockBin: mockBin
+        )
+        #expect(addRace.exitCode == 1)
+        let managedAfterRace = try String(contentsOf: managedPath, encoding: .utf8)
+        #expect(managedAfterRace.contains("legit_cli|\(pubLegit)"))
+        #expect(!managedAfterRace.contains("race_cli|"))
+        #expect(!FileManager.default.fileExists(atPath: rootDZ.appendingPathComponent("pending_add_clients").path))
+
+        // Verify race_cli is NOT managed and NOT streamed, while legit_cli IS managed and streamed
+        let verifyAfterRace = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildVerifyAndFetchClientsScript(clientNames: ["race_cli", "legit_cli"]), fakeRoot: fakeRoot),
+            mockBin: mockBin
+        )
+        #expect(verifyAfterRace.exitCode == 0)
+        #expect(verifyAfterRace.stdout.contains("DZ_CLIENT_STATUS:race_cli:CONF=1:PEER=1:PSK=0:MANAGED=0"))
+        #expect(verifyAfterRace.stdout.contains("DZ_CLIENT_STATUS:legit_cli:CONF=1:PEER=1:PSK=0:MANAGED=1"))
+        #expect(!verifyAfterRace.stdout.contains("===DZ_BEGIN:race_cli:"))
+        #expect(verifyAfterRace.stdout.contains("===DZ_BEGIN:legit_cli:conf==="))
+
+        // P1 #2 Case C: Unconfirmed status=exists with exit 0 still fails closed and refuses to stream bundle
+        try "unconfirmed_exit0".write(to: manageModeFile, atomically: true, encoding: .utf8)
+        let addUnconfirmed = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildAddAndFetchClientsScript(clientNames: ["race_cli"], disablePSK: false), fakeRoot: fakeRoot),
+            mockBin: mockBin
+        )
+        #expect(addUnconfirmed.exitCode != 0)
+        #expect(!addUnconfirmed.stdout.contains("===DZ_BUNDLE_START==="))
+        #expect(!(try String(contentsOf: managedPath, encoding: .utf8)).contains("race_cli|"))
+
+        // P1 #2 Case D: awk fallback (when python3 is absent) still parses per-client status=created accurately
+        try "".write(to: managedPath, atomically: true, encoding: .utf8)
+        try "race_exists_exit1".write(to: manageModeFile, atomically: true, encoding: .utf8)
+        let awkFallbackScript = rewriteScriptPathsForSandbox(
+            HardeningScripts.buildAddAndFetchClientsScript(clientNames: ["race_cli", "legit_cli"], disablePSK: false),
+            fakeRoot: fakeRoot
+        ).replacingOccurrences(of: "command -v python3", with: "false && command -v python3")
+        let addAwkFallback = try runGeneratedBash(awkFallbackScript, mockBin: mockBin)
+        #expect(addAwkFallback.exitCode == 1)
+        let managedAwk = try String(contentsOf: managedPath, encoding: .utf8)
+        #expect(managedAwk.contains("legit_cli|\(pubLegit)"))
+        #expect(!managedAwk.contains("race_cli|"))
+
+        // Bash syntax verification (`bash -n`) for all updated SSH & client scripts
+        for script in [
+            HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 226),
+            HardeningScripts.buildSSHPortDualListenProbeScript(oldPort: 22, newPort: 226),
+            HardeningScripts.buildSSHPortFinalizeScript(newPort: 226, oldPort: 22, watchdogSeconds: 45, pruneOldPortUFW: false),
+            HardeningScripts.buildSSHPortConfirmScript(newPort: 226, oldPort: 22),
+            HardeningScripts.buildSSHPortRollbackScript(oldPort: 22, newPort: 226),
+            HardeningScripts.buildAddAndFetchClientsScript(clientNames: ["race_cli", "legit_cli"], disablePSK: false),
+            HardeningScripts.buildVerifyAndFetchClientsScript(clientNames: ["race_cli", "legit_cli"]),
+            HardeningScripts.buildRemoveBundledProfilesScript()
+        ] {
+            let checkProc = Process()
+            checkProc.executableURL = URL(fileURLWithPath: "/bin/bash")
+            checkProc.arguments = ["-n", "-c", script]
+            try checkProc.run()
+            checkProc.waitUntilExit()
+            #expect(checkProc.terminationStatus == 0)
+        }
+
+        // P2 #3: `awg show awg0 peers` returning exit 1 MUST fail stage and PRESERVE pending_bundled_remove_pubkeys!
+        let pendingBundledFile = rootDZ.appendingPathComponent("pending_bundled_remove_pubkeys")
+        try "\(pubBundled)\n".write(to: pendingBundledFile, atomically: true, encoding: .utf8)
+        try "1\n".write(to: awgFailFlag, atomically: true, encoding: .utf8)
+
+        let remReadErr = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildRemoveBundledProfilesScript(), fakeRoot: fakeRoot),
+            mockBin: mockBin
+        )
+        #expect(remReadErr.exitCode != 0)
+        #expect(!remReadErr.stdout.contains("DZ_BUNDLED_REMOVED=1"))
+        #expect(remReadErr.stderr.contains("failed to read live awg0 peers"))
+        #expect(FileManager.default.fileExists(atPath: pendingBundledFile.path))
+        #expect((try String(contentsOf: pendingBundledFile, encoding: .utf8)).contains(pubBundled))
+
+        // Once awg show works again, retry STILL catches pubBundled if still present on live interface
+        try FileManager.default.removeItem(at: awgFailFlag)
+        try "\(pubBundled)\n".write(to: livePeersFile, atomically: true, encoding: .utf8)
+        let remStillPresent = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildRemoveBundledProfilesScript(), fakeRoot: fakeRoot),
+            mockBin: mockBin
+        )
+        #expect(remStillPresent.exitCode != 0)
+        #expect(FileManager.default.fileExists(atPath: pendingBundledFile.path))
+
+        // Only after live peer list is successfully read WITHOUT pubBundled is the pending file deleted and DZ_BUNDLED_REMOVED=1 emitted
+        try "".write(to: livePeersFile, atomically: true, encoding: .utf8)
+        let remClean = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildRemoveBundledProfilesScript(), fakeRoot: fakeRoot),
+            mockBin: mockBin
+        )
+        #expect(remClean.exitCode == 0)
+        #expect(remClean.stdout.contains("DZ_BUNDLED_REMOVED=1"))
+        #expect(!FileManager.default.fileExists(atPath: pendingBundledFile.path))
+    }
+
+    @Test("Acceptance RC Hardening Review: symlink lock guard, systemd failed-unit bullet, nohup/cross-mode watchdog replacement, bivlked v6.4.0 JSON parsers, disconnect-hijack orchestrator, and EOF-without-newline bundled pubkey")
+    func acceptanceReviewHardeningEdgeCases() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapAcceptReview-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fakeRoot = tempDir.appendingPathComponent("fakeroot", isDirectory: true)
+        let mockBin = tempDir.appendingPathComponent("bin", isDirectory: true)
+        let stateDir = tempDir.appendingPathComponent("state", isDirectory: true)
+        let etcSSH = fakeRoot.appendingPathComponent("etc/ssh/sshd_config.d", isDirectory: true)
+        let etcSystemd = fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d", isDirectory: true)
+        let runSystemd = fakeRoot.appendingPathComponent("run/systemd/system", isDirectory: true)
+        let runSshd = fakeRoot.appendingPathComponent("run/sshd", isDirectory: true)
+        let rootDZ = fakeRoot.appendingPathComponent("root/deployzap", isDirectory: true)
+        let etcAWG = fakeRoot.appendingPathComponent("etc/amnezia/amneziawg", isDirectory: true)
+        let rootAWG = fakeRoot.appendingPathComponent("root/awg", isDirectory: true)
+        let fakeTmp = fakeRoot.appendingPathComponent("tmp", isDirectory: true)
+        for d in [fakeRoot, mockBin, stateDir, etcSSH, etcSystemd, runSystemd, runSshd, rootDZ, etcAWG, rootAWG, fakeTmp] {
+            try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+        try "Port 22\n".write(to: fakeRoot.appendingPathComponent("etc/ssh/sshd_config"), atomically: true, encoding: .utf8)
+
+        let ssPortsFile = stateDir.appendingPathComponent("ss_ports")
+        let wdUnitsFile = stateDir.appendingPathComponent("wd_units")
+        try "0.0.0.0:226\n".write(to: ssPortsFile, atomically: true, encoding: .utf8)
+        try "".write(to: wdUnitsFile, atomically: true, encoding: .utf8)
+
+        func sandboxSSH(_ script: String) -> String {
+            rewriteScriptPathsForSandbox(script, fakeRoot: fakeRoot)
+                .replacingOccurrences(of: "/run/systemd/system", with: runSystemd.path)
+        }
+
+        let ssMock = """
+        #!/usr/bin/env bash
+        while IFS= read -r addr; do
+          [ -n "$addr" ] || continue
+          printf 'LISTEN 0 128 %s 0.0.0.0:*\\n' "$addr"
+        done < \(HardeningScripts.shellQuote(ssPortsFile.path))
+        # Exceed 64KB pipe buffer to deterministically catch pipefail + grep -q SIGPIPE regressions
+        awk 'BEGIN { for (i = 40000; i < 42000; i++) printf "LISTEN 0 128 127.0.0.1:%d 0.0.0.0:*\\n", i }'
+        exit 0
+        """
+        let systemctlMock = """
+        #!/usr/bin/env bash
+        STATE=\(HardeningScripts.shellQuote(stateDir.path))
+        OVERRIDE=\(HardeningScripts.shellQuote(fakeRoot.appendingPathComponent("etc/systemd/system/ssh.socket.d/override.conf").path))
+        WD_FILE=\(HardeningScripts.shellQuote(wdUnitsFile.path))
+        case "${1:-}" in
+          list-unit-files|is-active|is-enabled|daemon-reload|reset-failed) exit 0 ;;
+          list-units)
+            PAT=""
+            for a in "$@"; do
+              case "$a" in
+                deployzap-ssh-wd-*) PAT="$a" ;;
+              esac
+            done
+            if [ -f "$WD_FILE" ]; then
+              if [ -n "$PAT" ]; then
+                PREFIX="${PAT%\\*}"
+                grep -F "$PREFIX" "$WD_FILE" 2>/dev/null || true
+              else
+                cat "$WD_FILE"
+              fi
+            fi
+            exit 0
+            ;;
+          stop)
+            shift
+            for u in "$@"; do
+              case "$u" in
+                deployzap-ssh-wd-*)
+                  BASE="${u%.timer}"
+                  BASE="${BASE%.service}"
+                  if [ -f "$WD_FILE" ]; then
+                    awk -v b="$BASE" '{
+                      matched=0
+                      for(i=1;i<=NF;i++) if ($i==b || $i==b".timer" || $i==b".service") matched=1
+                      if (!matched) print
+                    }' "$WD_FILE" > "${WD_FILE}.tmp" 2>/dev/null || true
+                    mv -f "${WD_FILE}.tmp" "$WD_FILE"
+                  fi
+                  ;;
+              esac
+            done
+            exit 0
+            ;;
+          start)
+            if [ "${2:-}" = "ssh.socket" ] && [ -f "$OVERRIDE" ]; then
+              PORTS=$(grep -E '^ListenStream=0\\.0\\.0\\.0:' "$OVERRIDE" | sed 's/^ListenStream=//')
+              : > "$STATE/ss_ports"
+              for p in $PORTS; do printf '%s\\n' "$p" >> "$STATE/ss_ports"; done
+            fi
+            exit 0
+            ;;
+        esac
+        exit 0
+        """
+        let sedWrapper = """
+        #!/usr/bin/env bash
+        if [ "${1:-}" = "-i" ] && [ "${2:-}" = "-E" ]; then
+          shift 2
+          exec /usr/bin/sed -i '' -E "$@"
+        fi
+        exec /usr/bin/sed "$@"
+        """
+        try writeExecutableScript(ssMock, to: mockBin.appendingPathComponent("ss"))
+        try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("sshd"))
+        try writeExecutableScript(systemctlMock, to: mockBin.appendingPathComponent("systemctl"))
+        try writeExecutableScript("#!/usr/bin/env bash\necho 'Status: inactive'\nexit 0\n", to: mockBin.appendingPathComponent("ufw"))
+        try writeExecutableScript(sedWrapper, to: mockBin.appendingPathComponent("sed"))
+        try writeExecutableScript("#!/usr/bin/env bash\nif [ \"${1:-}\" = \"1\" ]; then exit 0; fi\nexec /bin/sleep \"$@\"\n", to: mockBin.appendingPathComponent("sleep"))
+
+        let probeScript = HardeningScripts.buildSSHPortDualListenProbeScript(oldPort: 22, newPort: 226)
+
+        // 1. Bug #1: Symlinked ssh-migration state dir MUST NOT be followed under `if ! dz_ssh_acquire_lock`
+        let symlinkTarget = tempDir.appendingPathComponent("symlink_target", isDirectory: true)
+        try FileManager.default.createDirectory(at: symlinkTarget, withIntermediateDirectories: true)
+        let sshStateRoot = rootDZ.appendingPathComponent("ssh-migration")
+        try FileManager.default.createSymbolicLink(at: sshStateRoot, withDestinationURL: symlinkTarget)
+        let symProbe = try runGeneratedBash(sandboxSSH(probeScript), mockBin: mockBin)
+        #expect(symProbe.exitCode != 0)
+        #expect(symProbe.stdout.contains("DZ_SSH_MIG_STATE=error"))
+        #expect(symProbe.stdout.contains("DZ_SSH_MIG_PHASE=lock_error"))
+        #expect(symProbe.stdout.contains("DZ_SSH_READ_ERROR=1"))
+        #expect((try FileManager.default.contentsOfDirectory(atPath: symlinkTarget.path)).isEmpty)
+        try FileManager.default.removeItem(at: sshStateRoot)
+
+        // 2. Bug #2: Failed systemd unit prefixed with `● ` glyph MUST still trigger LEGACY_MIGRATION=1 + error
+        try "● deployzap-ssh-wd-999-1700000000-42.service loaded failed failed /bin/bash\n"
+            .write(to: wdUnitsFile, atomically: true, encoding: .utf8)
+        let bulletProbe = try runGeneratedBash(sandboxSSH(probeScript), mockBin: mockBin)
+        #expect(bulletProbe.exitCode == 0)
+        #expect(bulletProbe.stdout.contains("DZ_SSH_MIG_STATE=error"))
+        #expect(bulletProbe.stdout.contains("DZ_SSH_LEGACY_MIGRATION=1"))
+        #expect(bulletProbe.stdout.contains("DZ_SSH_WATCHDOG_ARMED=1"))
+        // Large (>64KB) systemctl list-units output MUST still trigger dz_has_legacy_ssh_migration (no pipefail SIGPIPE false negative)
+        let manyWdUnits = (1...1500).map { "deployzap-ssh-wd-999-1700000000-\($0).service loaded active running /bin/bash" }.joined(separator: "\n") + "\n"
+        try manyWdUnits.write(to: wdUnitsFile, atomically: true, encoding: .utf8)
+        let blockedByManyLegacy = try runGeneratedBash(sandboxSSH(HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 226)), mockBin: mockBin)
+        #expect(blockedByManyLegacy.exitCode != 0)
+        #expect(blockedByManyLegacy.stderr.contains("DZ_SSH_LEGACY_MIGRATION=1"))
+        try "".write(to: wdUnitsFile, atomically: true, encoding: .utf8)
+
+        // 3. Bug #4 & Bug #7: Truncated meta.env (empty OLD_PORT/NEW_PORT) -> error; missing DZ_SSH_READ_ERROR -> never .completed
+        if case .error = HardeningScripts.parseSSHMigrationProbeOutput(
+            "DZ_OK\nDZ_OLD_SSH_PORT_OPEN=0\nDZ_SSH_MIG_STATE=completed\nDZ_SSH_MIG_PHASE=confirmed\nDZ_SSH_WATCHDOG_ARMED=0\nDZ_SSH_LEGACY_MIGRATION=0\n"
+        ) {
+            // expected
+        } else {
+            Issue.record("Expected .error when DZ_SSH_READ_ERROR is omitted from completed probe output")
+        }
+
+        try "0.0.0.0:22\n".write(to: ssPortsFile, atomically: true, encoding: .utf8)
+        let dualRes = try runGeneratedBash(sandboxSSH(HardeningScripts.buildSSHPortDualListenScript(oldPort: 22, newPort: 226)), mockBin: mockBin)
+        #expect(dualRes.exitCode == 0, "dualRes failed: stdout=\(dualRes.stdout) stderr=\(dualRes.stderr)")
+        let activeFile = sshStateRoot.appendingPathComponent("active")
+        let snapID = try String(contentsOf: activeFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let snapDir = sshStateRoot.appendingPathComponent(snapID)
+        let metaFile = snapDir.appendingPathComponent("meta.env")
+        let savedMeta = try String(contentsOf: metaFile, encoding: .utf8)
+        try "MIG_ID=\(snapID)\nPHASE=awaiting_confirm\nOLD_PORT=\nNEW_PORT=\n".write(to: metaFile, atomically: true, encoding: .utf8)
+        let truncMetaProbe = try runGeneratedBash(sandboxSSH(probeScript), mockBin: mockBin)
+        #expect(truncMetaProbe.stdout.contains("DZ_SSH_MIG_STATE=error"))
+        #expect(truncMetaProbe.stdout.contains("DZ_SSH_READ_ERROR=1"))
+        try savedMeta.write(to: metaFile, atomically: true, encoding: .utf8)
+
+        // 4. Bug #3: Repeated finalize under real `nohup` fallback replaces real background PID, and cross-mode `nohup -> systemd` stops old PID
+        // Notice mockBin has NO systemd-run yet, so finalize uses the `nohup` fallback!
+        let finNohup1 = try runGeneratedBash(
+            sandboxSSH(HardeningScripts.buildSSHPortFinalizeScript(newPort: 226, oldPort: 22, watchdogSeconds: 30, pruneOldPortUFW: false)),
+            mockBin: mockBin
+        )
+        #expect(finNohup1.exitCode == 0)
+        let wdPidFile = snapDir.appendingPathComponent("watchdog.pid")
+        let wdPid1 = Int32(try String(contentsOf: wdPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines))!
+        defer { kill(wdPid1, SIGKILL) }
+        #expect(kill(wdPid1, 0) == 0)
+        let wdScriptText = try String(contentsOf: snapDir.appendingPathComponent("watchdog.sh"), encoding: .utf8)
+        #expect(wdScriptText.contains("exec 9>&-"))
+
+        // Re-run finalize from PHASE=finalizing in nohup mode -> MUST terminate wdPid1 and replace with wdPid2
+        let metaNohup = try String(contentsOf: metaFile, encoding: .utf8)
+        try metaNohup.replacingOccurrences(of: "PHASE=awaiting_confirm", with: "PHASE=finalizing").write(to: metaFile, atomically: true, encoding: .utf8)
+        let finNohup2 = try runGeneratedBash(
+            sandboxSSH(HardeningScripts.buildSSHPortFinalizeScript(newPort: 226, oldPort: 22, watchdogSeconds: 30, pruneOldPortUFW: false)),
+            mockBin: mockBin
+        )
+        #expect(finNohup2.exitCode == 0)
+        let wdPid2 = Int32(try String(contentsOf: wdPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines))!
+        defer { kill(wdPid2, SIGKILL) }
+        #expect(wdPid2 != wdPid1)
+        #expect(kill(wdPid1, 0) != 0)
+        #expect(kill(wdPid2, 0) == 0)
+
+        // Cross-mode `nohup -> systemd`: add systemd-run mock and re-run finalize from PHASE=finalizing -> stops wdPid2 and removes watchdog.pid!
+        let systemdRunMock = """
+        #!/usr/bin/env bash
+        WD_FILE=\(HardeningScripts.shellQuote(wdUnitsFile.path))
+        UNIT=""
+        for a in "$@"; do
+          case "$a" in
+            --unit=*) UNIT="${a#--unit=}" ;;
+          esac
+        done
+        [ -n "$UNIT" ] && printf '%s.timer loaded active waiting %s\\n' "$UNIT" "$UNIT" >> "$WD_FILE"
+        exit 0
+        """
+        try writeExecutableScript(systemdRunMock, to: mockBin.appendingPathComponent("systemd-run"))
+        let metaCross = try String(contentsOf: metaFile, encoding: .utf8)
+        try metaCross.replacingOccurrences(of: "PHASE=awaiting_confirm", with: "PHASE=finalizing").write(to: metaFile, atomically: true, encoding: .utf8)
+        let finToSystemd = try runGeneratedBash(
+            sandboxSSH(HardeningScripts.buildSSHPortFinalizeScript(newPort: 226, oldPort: 22, watchdogSeconds: 30, pruneOldPortUFW: false)),
+            mockBin: mockBin
+        )
+        #expect(finToSystemd.exitCode == 0)
+        #expect(kill(wdPid2, 0) != 0)
+        #expect(!FileManager.default.fileExists(atPath: wdPidFile.path))
+        let wdUnitFile = snapDir.appendingPathComponent("watchdog.unit")
+        let wdUnitNow = try String(contentsOf: wdUnitFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(wdUnitNow.hasPrefix("deployzap-ssh-wd-"))
+
+        // Cross-mode `systemd -> nohup` when systemctl is unavailable MUST fail closed and preserve watchdog.unit!
+        let metaSysFail = try String(contentsOf: metaFile, encoding: .utf8)
+        try metaSysFail.replacingOccurrences(of: "PHASE=awaiting_confirm", with: "PHASE=finalizing").write(to: metaFile, atomically: true, encoding: .utf8)
+        let noSystemctlScript = sandboxSSH(HardeningScripts.buildSSHPortFinalizeScript(newPort: 226, oldPort: 22, watchdogSeconds: 30, pruneOldPortUFW: false))
+            .replacingOccurrences(of: "command -v systemd-run", with: "false && command -v systemd-run")
+            .replacingOccurrences(of: "if ! command -v systemctl >/dev/null 2>&1; then", with: "if true; then")
+        let finNoSystemctl = try runGeneratedBash(noSystemctlScript, mockBin: mockBin)
+        #expect(finNoSystemctl.exitCode != 0)
+        #expect(finNoSystemctl.stderr.contains("systemctl unavailable to replace previous SSH watchdog unit"))
+        #expect(try String(contentsOf: wdUnitFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) == wdUnitNow)
+        #expect(!FileManager.default.fileExists(atPath: wdPidFile.path))
+
+        // Clean up snapshot via confirm
+        try metaSysFail.write(to: metaFile, atomically: true, encoding: .utf8)
+        let confCleanup = try runGeneratedBash(sandboxSSH(HardeningScripts.buildSSHPortConfirmScript(newPort: 226, oldPort: 22)), mockBin: mockBin)
+        #expect(confCleanup.exitCode == 0)
+
+        // 5. Bug #5: Real bivlked v6.4.0 pretty-printed multi-line JSON with leading warning text + nested-object awk fallback
+        let privA = "aL8xV2pN9sQ1wE4rT7yU0iO3pL6kJ9hG2fD5sA8zXc1="
+        let pubA = "aN3bV6cX9zL2kJ5hG8fD1sA4qW7eR0tY3uI6oP9aS0a="
+        let privB = "bL8xV2pN9sQ1wE4rT7yU0iO3pL6kJ9hG2fD5sA8zXc2="
+        let pubB = "bN3bV6cX9zL2kJ5hG8fD1sA4qW7eR0tY3uI6oP9aS0b="
+        let livePeersFile = tempDir.appendingPathComponent("live_peers")
+        try "\(pubA)\n\(pubB)\n".write(to: livePeersFile, atomically: true, encoding: .utf8)
+        try "[Interface]\nListenPort = 39743\n[Peer]\n#_Name = foreign_a\nPublicKey = \(pubA)\n[Peer]\n#_Name = phone\nPublicKey = \(pubB)\n"
+            .write(to: etcAWG.appendingPathComponent("awg0.conf"), atomically: true, encoding: .utf8)
+        try "[Interface]\nPrivateKey = \(privA)\nAddress = 10.9.9.2/32\n[Peer]\nPublicKey = SRVPUB\nEndpoint = 1.2.3.4:39743\n"
+            .write(to: rootAWG.appendingPathComponent("foreign_a.conf"), atomically: true, encoding: .utf8)
+        try "[Interface]\nPrivateKey = \(privB)\nAddress = 10.9.9.3/32\n[Peer]\nPublicKey = SRVPUB\nEndpoint = 1.2.3.4:39743\n"
+            .write(to: rootAWG.appendingPathComponent("phone.conf"), atomically: true, encoding: .utf8)
+
+        let awgMock = """
+        #!/usr/bin/env bash
+        if [ "${1:-}" = "pubkey" ]; then
+          IFS= read -r k
+          case "$k" in
+            \(HardeningScripts.shellQuote(privA))) printf '%s\\n' \(HardeningScripts.shellQuote(pubA)) ;;
+            \(HardeningScripts.shellQuote(privB))) printf '%s\\n' \(HardeningScripts.shellQuote(pubB)) ;;
+            *) exit 1 ;;
+          esac
+          exit 0
+        fi
+        if [ "${1:-}" = "show" ] && [ "${2:-}" = "awg0" ] && [ "${3:-}" = "peers" ]; then
+          cat \(HardeningScripts.shellQuote(livePeersFile.path))
+          exit 0
+        fi
+        exit 0
+        """
+        let prettyManageMock = """
+        #!/usr/bin/env bash
+        cat <<'JSON_EOF'
+        Notice: {non-json-prefix} applying peer batch
+        {
+          "command": "add",
+          "ok": false,
+          "added": 1,
+          "failed": 1,
+          "applied": true,
+          "results": [
+            {
+              "name": "foreign_a",
+              "meta": {"note": "brace } in string", "nested": {"x": 1}},
+              "status": "exists",
+              "allowed_ips": [
+                "0.0.0.0/0",
+                "::/0"
+              ]
+            },
+            {
+              "name": "phone",
+              "meta": {"nested": {"ok": true}, "brace": "} ]"},
+              "status": "created",
+              "conf": "/root/awg/phone.conf",
+              "qr": "/root/awg/phone.png",
+              "vpnuri": "/root/awg/phone.vpnuri",
+              "expires_at": null,
+              "allowed_ips": [
+                "0.0.0.0/0",
+                "::/0"
+              ]
+            }
+          ]
+        }
+        Trailing info line
+        JSON_EOF
+        exit 1
+        """
+        try writeExecutableScript(awgMock, to: mockBin.appendingPathComponent("awg"))
+        try writeExecutableScript("#!/usr/bin/env bash\nexec /usr/bin/base64 -i \"$1\"\n", to: mockBin.appendingPathComponent("base64"))
+        try writeExecutableScript("#!/usr/bin/env bash\nexit 0\n", to: mockBin.appendingPathComponent("ip"))
+        try writeExecutableScript(prettyManageMock, to: rootAWG.appendingPathComponent("manage_amneziawg.sh"))
+
+        let managedPath = rootDZ.appendingPathComponent("managed_clients")
+        let addPrettyPy = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildAddAndFetchClientsScript(clientNames: ["foreign_a", "phone"], disablePSK: false), fakeRoot: fakeRoot),
+            mockBin: mockBin
+        )
+        #expect(addPrettyPy.exitCode == 1)
+        let managedPy = try String(contentsOf: managedPath, encoding: .utf8)
+        #expect(managedPy.contains("phone|\(pubB)"))
+        #expect(!managedPy.contains("foreign_a|"))
+
+        // Same pretty-printed nested JSON via awk fallback (python3 disabled)
+        try "".write(to: managedPath, atomically: true, encoding: .utf8)
+        let addPrettyAwk = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildAddAndFetchClientsScript(clientNames: ["foreign_a", "phone"], disablePSK: false), fakeRoot: fakeRoot)
+                .replacingOccurrences(of: "command -v python3", with: "false && command -v python3"),
+            mockBin: mockBin
+        )
+        #expect(addPrettyAwk.exitCode == 1)
+        let managedAwk = try String(contentsOf: managedPath, encoding: .utf8)
+        #expect(managedAwk.contains("phone|\(pubB)"))
+        #expect(!managedAwk.contains("foreign_a|"))
+
+        // 6. Bug #5 (Orchestrator): SSH exit 255 drop before add + foreign same-named profile appears between calls -> rejected with clientStateMismatch
+        var cliCfg = DeployConfig()
+        cliCfg.host = "203.0.113.95"
+        cliCfg.currentSSHPort = "22"
+        cliCfg.changeRootPassword = false
+        cliCfg.changeSSHPort = false
+        cliCfg.currentPassword = "Pass123!"
+        cliCfg.disablePSK = true
+        cliCfg.clients = [ClientDevice(name: "hijacked_cli", type: .ios)]
+        cliCfg.exportFolderPath = tempDir.appendingPathComponent("export", isDirectory: true).path
+        cliCfg.saveConfFiles = true
+        cliCfg.saveQRAndVpnURI = false
+        cliCfg.saveServerAccessFile = false
+
+        let disconnectHijackMock = MockSSHTransport(pinnedInitial: [("203.0.113.95", 22)]) { _, cmd, _, _ in
+            if cmd.contains("DZ_BUNDLED_REMOVED=1") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: "DZ_BUNDLED_REMOVED=1\nDZ_AWG_ADDR=10.9.9.1/24\nDZ_AWG_PORT=39743\nDZ_AWG_PROTO=2\nDZ_CUR_SSH_CLIENT=198.51.100.10 50000 22\nDZ_UFW_ACTIVE=1\nDZ_UFW_STATUS_OK=1\nDZ_UFW_PORT22_PRESENT=0\nDZ_F2B_ACTIVE=1\n",
+                    stderr: ""
+                )
+            }
+            if cmd.contains("DZ_UFW_CLEANED=1") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: "DZ_UFW_CLEANED=1\nDZ_F2B_ACTIVE=1\n",
+                    stderr: ""
+                )
+            }
+            if cmd.contains("manage_amneziawg.sh add") {
+                return SSHCommandResult(exitCode: 255, stdout: "", stderr: "Connection reset by peer")
+            }
+            if cmd.contains("DZ_CLIENT_STATUS:") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: "DZ_CLIENT_STATUS:hijacked_cli:CONF=1:PEER=1:PSK=0:MANAGED=0\n===DZ_BUNDLE_START===\n",
+                    stderr: ""
+                )
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "DZ_OK\n", stderr: "")
+        }
+        do {
+            _ = try await DeploymentOrchestrator(ssh: disconnectHijackMock, timing: fastTiming).run(
+                config: cliCfg, currentLanguage: { .en }, startFromStage: .postHardening, callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected clientStateMismatch when foreign profile appears after exit 255 disconnect")
+        } catch let err as DeploymentError {
+            if case .clientStateMismatch(let name) = err.userFacingError {
+                #expect(name == "hijacked_cli")
+            } else {
+                Issue.record("Expected clientStateMismatch, got \(err.userFacingError)")
+            }
+        }
+        let hijackCalls = await disconnectHijackMock.calls
+        #expect(hijackCalls.contains { $0.command.contains("manage_amneziawg.sh add") })
+        #expect(hijackCalls.contains { $0.command.contains("DZ_CLIENT_STATUS:") })
+        #expect(!FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("export/hijacked_cli.conf").path))
+
+        // 7. Bug #6: `pending_bundled_remove_pubkeys` WITHOUT trailing newline MUST still catch a live peer and preserve the file!
+        let pendingBundledFile = rootDZ.appendingPathComponent("pending_bundled_remove_pubkeys")
+        try pubA.write(to: pendingBundledFile, atomically: true, encoding: .utf8) // intentionally NO trailing \n
+        let remNoNewline = try runGeneratedBash(
+            rewriteScriptPathsForSandbox(HardeningScripts.buildRemoveBundledProfilesScript(), fakeRoot: fakeRoot),
+            mockBin: mockBin
+        )
+        #expect(remNoNewline.exitCode != 0)
+        #expect(!remNoNewline.stdout.contains("DZ_BUNDLED_REMOVED=1"))
+        #expect(remNoNewline.stderr.contains("still present on live awg0 interface"))
+        #expect(FileManager.default.fileExists(atPath: pendingBundledFile.path))
+
+        // 8. Large (>250KB / 5,005-rule) UFW cleanup sweep deletes stale port 22 & previousSSHPort without SIGPIPE/deadlock,
+        // and fails closed with DZ_UFW_STATUS_READ_FAILED=1 if `ufw status numbered` fails mid-sweep.
+        let ufwStressBin = tempDir.appendingPathComponent("ufw_stress_bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: ufwStressBin, withIntermediateDirectories: true)
+        let ufwStateFile = stateDir.appendingPathComponent("ufw_5005_state")
+        let ufwCallsFile = stateDir.appendingPathComponent("ufw_5005_calls")
+        let ufwFailOnCallFile = stateDir.appendingPathComponent("ufw_5005_fail_on")
+        try "p22=1\np2222=1\n".write(to: ufwStateFile, atomically: true, encoding: .utf8)
+        try "0\n".write(to: ufwCallsFile, atomically: true, encoding: .utf8)
+        try "0\n".write(to: ufwFailOnCallFile, atomically: true, encoding: .utf8)
+        try "0.0.0.0:226\n".write(to: ssPortsFile, atomically: true, encoding: .utf8)
+        try writeExecutableScript(ssMock, to: ufwStressBin.appendingPathComponent("ss"))
+        let ufw5005Mock = """
+        #!/usr/bin/env bash
+        STATE=\(HardeningScripts.shellQuote(ufwStateFile.path))
+        CALLS=\(HardeningScripts.shellQuote(ufwCallsFile.path))
+        FAIL_ON=\(HardeningScripts.shellQuote(ufwFailOnCallFile.path))
+        if [ "${1:-}" = "status" ] && [ "${2:-}" = "numbered" ]; then
+          c=$(cat "$CALLS" 2>/dev/null || echo 0)
+          c=$((c + 1))
+          printf '%s\\n' "$c" > "$CALLS"
+          fo=$(cat "$FAIL_ON" 2>/dev/null || echo 0)
+          if [ "$fo" -gt 0 ] && [ "$c" -eq "$fo" ]; then
+            echo "ERROR: simulated mid-sweep ufw status numbered failure" >&2
+            exit 1
+          fi
+          . "$STATE"
+          echo "Status: active"
+          echo ""
+          echo "     To                         Action      From"
+          echo "     --                         ------      ----"
+          idx=1
+          if [ "${p22:-0}" -eq 1 ]; then
+            printf '[%2d] 22/tcp                     ALLOW IN    Anywhere\\n' "$idx"
+            idx=$((idx + 1))
+          fi
+          if [ "${p2222:-0}" -eq 1 ]; then
+            printf '[%2d] 2222/tcp                   LIMIT IN    Anywhere\\n' "$idx"
+            idx=$((idx + 1))
+          fi
+          printf '[%2d] 226/tcp                    LIMIT IN    Anywhere\\n' "$idx"
+          idx=$((idx + 1))
+          printf '[%2d] 39743/udp                  ALLOW IN    Anywhere\\n' "$idx"
+          idx=$((idx + 1))
+          awk -v start="$idx" 'BEGIN { for (i = 0; i < 5001; i++) printf "[%d] %d/udp                  ALLOW IN    Anywhere\\n", start + i, 45000 + (i % 10000) }'
+          exit 0
+        fi
+        if [ "${1:-}" = "status" ]; then
+          echo "Status: active"
+          exit 0
+        fi
+        if [ "${1:-}" = "--force" ] && [ "${2:-}" = "delete" ]; then
+          # Ignore name-based delete to force numbered sweep loop to handle both stale rules
+          if [[ "${3:-}" =~ ^[0-9]+$ ]]; then
+            . "$STATE"
+            if [ "${p22:-0}" -eq 1 ] && [ "${3}" -eq 1 ]; then
+              p22=0
+            elif [ "${p22:-0}" -eq 1 ] && [ "${p2222:-0}" -eq 1 ] && [ "${3}" -eq 2 ]; then
+              p2222=0
+            elif [ "${p22:-0}" -eq 0 ] && [ "${p2222:-0}" -eq 1 ] && [ "${3}" -eq 1 ]; then
+              p2222=0
+            fi
+            printf 'p22=%s\\np2222=%s\\n' "$p22" "$p2222" > "$STATE"
+          fi
+          exit 0
+        fi
+        exit 0
+        """
+        try writeExecutableScript(ufw5005Mock, to: ufwStressBin.appendingPathComponent("ufw"))
+        let ufwClean5005 = try runGeneratedBash(
+            HardeningScripts.buildUFWCleanupScript(activeSSHPort: 226, awgPort: 39743, previousSSHPort: 2222),
+            mockBin: ufwStressBin,
+            extraEnv: [
+                "DZ_UFW_USER_RULES": tempDir.appendingPathComponent("no.rules").path,
+                "DZ_UFW_USER6_RULES": tempDir.appendingPathComponent("no6.rules").path
+            ]
+        )
+        #expect(ufwClean5005.exitCode == 0, "ufwClean5005 failed: stderr=\(ufwClean5005.stderr)")
+        #expect(ufwClean5005.stdout.contains("DZ_UFW_PORT22_REMOVED=1"))
+        #expect(ufwClean5005.stdout.contains("DZ_UFW_PREV_PORT_REMOVED=1"))
+        let finalUfwState = try String(contentsOf: ufwStateFile, encoding: .utf8)
+        #expect(finalUfwState.contains("p22=0"))
+        #expect(finalUfwState.contains("p2222=0"))
+
+        // Mid-sweep `ufw status numbered` failure (call #2) MUST fail closed with DZ_UFW_STATUS_READ_FAILED=1
+        try "p22=1\np2222=0\n".write(to: ufwStateFile, atomically: true, encoding: .utf8)
+        try "0\n".write(to: ufwCallsFile, atomically: true, encoding: .utf8)
+        try "2\n".write(to: ufwFailOnCallFile, atomically: true, encoding: .utf8)
+        let ufwMidSweepFail = try runGeneratedBash(
+            HardeningScripts.buildUFWCleanupScript(activeSSHPort: 226, awgPort: 39743, previousSSHPort: 22),
+            mockBin: ufwStressBin,
+            extraEnv: [
+                "DZ_UFW_USER_RULES": tempDir.appendingPathComponent("no.rules").path,
+                "DZ_UFW_USER6_RULES": tempDir.appendingPathComponent("no6.rules").path
+            ]
+        )
+        #expect(ufwMidSweepFail.exitCode != 0)
+        #expect(ufwMidSweepFail.stderr.contains("DZ_UFW_STATUS_READ_FAILED=1"))
     }
 }

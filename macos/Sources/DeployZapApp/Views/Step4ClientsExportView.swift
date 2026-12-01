@@ -3,9 +3,14 @@ import DeployZapCore
 
 struct Step4ClientsExportView: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Bindable var vm: AppViewModel
 
     private var l10n: L10n { L10n(vm.language) }
+    private var primaryColor: Color { DZTheme.textPrimary(for: scheme, contrast: contrast) }
+    private var secondaryColor: Color { DZTheme.textSecondary(for: scheme, contrast: contrast) }
+    private var subtleTextColor: Color { DZTheme.textSubtle(for: scheme, contrast: contrast) }
+    private var dividerColor: Color { DZTheme.border(for: scheme, highContrast: contrast == .increased) }
 
     private var duplicateClientNames: Set<String> {
         var counts: [String: Int] = [:]
@@ -50,15 +55,19 @@ struct Step4ClientsExportView: View {
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "plus")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold))
                             Text(l10n.p4AddDevice)
-                                .font(DZFont.control)
+                                .font(DZFont.controlSemibold)
                                 .lineLimit(1)
                         }
-                        .foregroundStyle(Color.primary)
+                        .foregroundStyle(primaryColor)
                         .padding(.horizontal, 11)
                         .frame(minHeight: 26)
-                        .glassEffect(.regular.interactive(), in: Capsule(style: .continuous))
+                        .dzLiquidGlass(
+                            .interactive,
+                            fallbackFill: DZTheme.chromeOpaqueBackground(for: scheme),
+                            in: Capsule(style: .continuous)
+                        )
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
@@ -70,13 +79,25 @@ struct Step4ClientsExportView: View {
                     }
                 }
 
+                if vm.config.clients.count > vm.config.maxClientsForTunnelSubnet {
+                    DZBadge(
+                        l10n.p4TooManyClientsWarn(
+                            maxClients: vm.config.maxClientsForTunnelSubnet,
+                            subnet: vm.config.tunnelSubnet
+                        ),
+                        icon: "exclamationmark.triangle.fill",
+                        tone: .error,
+                        lineLimit: 2
+                    )
+                }
+
                 HStack(spacing: 6) {
                     Image(systemName: "sparkles")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                     Text(l10n.p4BundledRemovalNote)
                         .font(DZFont.caption)
                 }
-                .foregroundStyle(.secondary)
+                .foregroundStyle(secondaryColor)
                 .padding(.top, 2)
             }
         }
@@ -105,15 +126,12 @@ struct Step4ClientsExportView: View {
                         cornerRadius: 8,
                         icon: current.type.sfSymbol,
                         iconSize: 13,
-                        tint: DZTheme.accent(for: scheme)
+                        tint: DZTheme.accent(for: scheme, contrast: contrast)
                     )
 
                     TextField("", text: client.name)
-                        .textFieldStyle(.roundedBorder)
-                        .controlSize(.large)
-                        .font(DZFont.inputMono)
+                        .dzInputField()
                         .frame(minWidth: 112, maxWidth: .infinity)
-                        .frame(height: 30)
                         .accessibilityLabel("\(l10n.p4DeviceNameAccessibility): \(current.name)")
 
                     Picker("", selection: typeBinding) {
@@ -128,13 +146,13 @@ struct Step4ClientsExportView: View {
                     .frame(width: 142)
                     .accessibilityLabel("\(l10n.p4DeviceTypeAccessibility): \(current.name)")
 
-                    DZBadge(effectiveFormats, tone: .neutral, monospaced: true, fixedWidth: 156)
+                    DZBadge(effectiveFormats, tone: .neutral, monospaced: true, fixedWidth: 174)
 
                     Button {
                         vm.removeClient(id: current.id)
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 12, weight: .semibold))
                     }
                     .buttonStyle(DZIconButtonStyle(compact: true))
                     .disabled(vm.config.clients.count <= 1)
@@ -147,7 +165,7 @@ struct Step4ClientsExportView: View {
                         if !current.isValidName {
                             HStack(spacing: 5) {
                                 Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 11, weight: .semibold))
+                                    .font(.system(size: 12, weight: .semibold))
                                 Text(l10n.p4InvalidNameWarn)
                                     .font(DZFont.captionMedium)
                             }
@@ -157,7 +175,7 @@ struct Step4ClientsExportView: View {
                         if isDuplicate {
                             HStack(spacing: 5) {
                                 Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 11, weight: .semibold))
+                                    .font(.system(size: 12, weight: .semibold))
                                 Text(l10n.p4DuplicateNameWarn)
                                     .font(DZFont.captionMedium)
                             }
@@ -170,13 +188,13 @@ struct Step4ClientsExportView: View {
                 if let tip {
                     HStack(alignment: .top, spacing: 6) {
                         Image(systemName: "info.circle.fill")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .padding(.top, 2)
                         Text(tip)
                             .font(DZFont.caption)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    .foregroundStyle(isQuietMacTip ? Color.secondary : DZTheme.accent(for: scheme))
+                    .foregroundStyle(isQuietMacTip ? subtleTextColor : DZTheme.accent(for: scheme, contrast: contrast))
                     .padding(.leading, 38)
                 }
             }
@@ -196,14 +214,11 @@ struct Step4ClientsExportView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(l10n.p4FolderLabel)
                         .font(DZFont.fieldLabel)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(secondaryColor)
 
                     HStack(spacing: 8) {
                         TextField("", text: $vm.config.exportFolderPath)
-                            .textFieldStyle(.roundedBorder)
-                            .controlSize(.large)
-                            .font(DZFont.inputMono)
-                            .frame(height: 30)
+                            .dzInputField()
                             .accessibilityLabel(l10n.p4FolderLabel)
                             .onChange(of: vm.config.exportFolderPath) { _, _ in
                                 vm.markExportFolderEdited()
@@ -226,7 +241,8 @@ struct Step4ClientsExportView: View {
                         DZBadge(
                             l10n.p4ExportFolderNotWritableWarn,
                             icon: "exclamationmark.triangle.fill",
-                            tone: .error
+                            tone: .error,
+                            lineLimit: 2
                         )
                     }
                 }
@@ -238,35 +254,42 @@ struct Step4ClientsExportView: View {
                             isOn: $vm.config.saveServerAccessFile
                         )
                         if !vm.config.saveServerAccessFile && vm.config.changeRootPassword {
-                            HStack(alignment: .center, spacing: 10) {
-                                DZBadge(
-                                    l10n.p4PasswordSaveDisabledWarning,
-                                    icon: "exclamationmark.triangle.fill",
-                                    tone: .warning
-                                )
-                                Button {
-                                    vm.copyToClipboard(vm.config.newRootPassword, toast: .copiedPassword)
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: "doc.on.doc")
-                                            .font(.system(size: 11, weight: .semibold))
-                                        Text(l10n.p4CopyNewPasswordButton)
-                                            .lineLimit(1)
+                            DZStatusBanner(tone: .warning) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(DZTheme.warnColor(for: scheme))
+                                            .padding(.top, 1)
+                                        Text(l10n.p4PasswordSaveDisabledWarning)
+                                            .font(DZFont.captionMedium)
+                                            .foregroundStyle(DZTheme.warnColor(for: scheme))
+                                            .fixedSize(horizontal: false, vertical: true)
                                     }
+                                    Button {
+                                        vm.copyToClipboard(vm.config.newRootPassword, toast: .copiedPassword)
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "doc.on.doc")
+                                                .font(.system(size: 12, weight: .semibold))
+                                            Text(l10n.p4CopyNewPasswordButton)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    .buttonStyle(DZSecondaryButtonStyle())
+                                    .disabled(vm.config.newRootPassword.isEmpty)
+                                    .fixedSize()
                                 }
-                                .buttonStyle(DZSecondaryButtonStyle())
-                                .disabled(vm.config.newRootPassword.isEmpty)
-                                .fixedSize()
                             }
                         }
                         Divider()
-                            .overlay(DZTheme.border(for: scheme))
+                            .overlay(dividerColor)
                         DZToggleRow(
                             title: l10n.p4SaveConfToggle,
                             isOn: $vm.config.saveConfFiles
                         )
                         Divider()
-                            .overlay(DZTheme.border(for: scheme))
+                            .overlay(dividerColor)
                         DZToggleRow(
                             title: l10n.p4SaveQRVpnToggle,
                             isOn: $vm.config.saveQRAndVpnURI
@@ -317,14 +340,14 @@ struct Step4ClientsExportView: View {
                         mono: true
                     )
                     Divider()
-                        .overlay(DZTheme.border(for: scheme))
+                        .overlay(dividerColor)
                     summaryRow(
                         label: l10n.p4LaunchSummarySSH,
                         value: "\(sshPortText) · \(passText)",
                         mono: false
                     )
                     Divider()
-                        .overlay(DZTheme.border(for: scheme))
+                        .overlay(dividerColor)
                     summaryRow(
                         label: l10n.p4LaunchSummaryProtocol,
                         value: "AmneziaWG \(vm.config.protocolVersion.rawValue) · \(udpText)",
@@ -337,7 +360,7 @@ struct Step4ClientsExportView: View {
                 DZSubtleCard(padding: 10) {
                     Text(l10n.p4LaunchSummaryCleanupNote)
                         .font(DZFont.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(subtleTextColor)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -349,12 +372,12 @@ struct Step4ClientsExportView: View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(label)
                 .font(DZFont.fieldLabel)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(secondaryColor)
                 .fixedSize()
             Spacer(minLength: 6)
             Text(verbatim: value)
                 .font(mono ? DZFont.metaMono : DZFont.captionMedium)
-                .foregroundStyle(.primary)
+                .foregroundStyle(primaryColor)
                 .multilineTextAlignment(.trailing)
                 .lineLimit(1)
                 .truncationMode(.middle)

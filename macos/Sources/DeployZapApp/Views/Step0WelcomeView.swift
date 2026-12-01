@@ -3,6 +3,7 @@ import DeployZapCore
 
 struct Step0WelcomeView: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Bindable var vm: AppViewModel
 
     private var l10n: L10n { L10n(vm.language) }
@@ -25,7 +26,7 @@ struct Step0WelcomeView: View {
 
                 Text(l10n.welcomeRequirements)
                     .font(DZFont.body)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(DZTheme.textPrimary(for: scheme, contrast: contrast))
                     .fixedSize(horizontal: false, vertical: true)
 
                 Spacer(minLength: 8)
@@ -39,16 +40,18 @@ struct Step0WelcomeView: View {
     // MARK: - Equal-Height 2x2 Feature Cards Grid
 
     private var featuresGrid: some View {
-        Grid(horizontalSpacing: 12, verticalSpacing: 12) {
+        let secondary = DZTheme.textSecondary(for: scheme, contrast: contrast)
+        let accent = DZTheme.accent(for: scheme, contrast: contrast)
+        return Grid(horizontalSpacing: 12, verticalSpacing: 12) {
             GridRow {
                 featureCard(
                     icon: "lock.shield.fill",
-                    tint: DZTheme.accent(for: scheme),
+                    tint: accent,
                     title: l10n.welcomeCard1Title
                 ) {
                     Text(l10n.welcomeCard1Desc)
                         .font(DZFont.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
@@ -59,8 +62,8 @@ struct Step0WelcomeView: View {
                 ) {
                     Text(card2AttributedDescription)
                         .font(DZFont.caption)
-                        .foregroundStyle(.secondary)
-                        .tint(DZTheme.accent(for: scheme))
+                        .foregroundStyle(secondary)
+                        .tint(accent)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -73,18 +76,18 @@ struct Step0WelcomeView: View {
                 ) {
                     Text(l10n.welcomeCard3Desc)
                         .font(DZFont.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
                 featureCard(
                     icon: "laptopcomputer.and.iphone",
-                    tint: DZTheme.accent(for: scheme),
+                    tint: accent,
                     title: l10n.welcomeCard4Title
                 ) {
                     Text(l10n.welcomeCard4Desc)
                         .font(DZFont.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -110,6 +113,7 @@ struct Step0WelcomeView: View {
 
                     Text(title)
                         .font(DZFont.cardTitle)
+                        .foregroundStyle(DZTheme.textPrimary(for: scheme, contrast: contrast))
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
@@ -123,7 +127,7 @@ struct Step0WelcomeView: View {
         var result = AttributedString(l10n.welcomeCard2DescPrefix)
         var link = AttributedString(l10n.welcomeCard2LinkLabel)
         link.link = L10n.bivlkedURL
-        link.foregroundColor = DZTheme.accent(for: scheme)
+        link.foregroundColor = DZTheme.accent(for: scheme, contrast: contrast)
         link.underlineStyle = .single
         result.append(link)
         result.append(AttributedString(l10n.welcomeCard2DescSuffix))

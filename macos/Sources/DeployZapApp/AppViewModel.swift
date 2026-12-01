@@ -49,7 +49,12 @@ public final class AppViewModel {
     public var showCleanupConfirm: Bool = false
 
     // Server History (max 5 recent servers for resuming after network drops; passwords never stored on disk)
-    public var historyEntries: [ServerHistoryEntry] = []
+    public var historyEntries: [ServerHistoryEntry] = [] {
+        didSet {
+            refreshHistoryLogURLCache()
+        }
+    }
+    public private(set) var historyLogURLs: [UUID: URL] = [:]
     public var historyPersistenceWarning: String?
     public var pendingResumeTarget: PendingResumeTarget?
     public var pendingResumeStage: PipelineStageID? {
@@ -104,10 +109,11 @@ public final class AppViewModel {
     public var showAdvancedSettings: Bool = false
 
     public var hasAdvancedStep3Error: Bool {
-        !DeployConfig.isValidTunnelCIDR(config.tunnelSubnet)
+        !DeployConfig.isValidTunnelCIDR(config.tunnelSubnet, protocolVersion: config.protocolVersion)
             || !DeployConfig.isValidDNSList(config.clientDNS)
+            || !DeployConfig.isValidCustomEndpoint(config.customEndpoint)
             || !DeployConfig.isValidFail2banDuration(config.fail2banBanTime)
-            || !DeployConfig.isValidFail2banDuration(config.fail2banFindTime)
+            || !DeployConfig.isValidFail2banDuration(config.fail2banFindTime, allowPermanent: false)
             || !DeployConfig.isValidFail2banIgnoreList(config.fail2banExtraIgnoreIPs)
     }
 
@@ -179,29 +185,70 @@ public final class AppViewModel {
         if loaded.loadError != nil || loaded.legacyScrubError != nil {
             self.historyPersistenceWarning = L10n(language).historyPersistenceFailedBanner
         }
+        refreshHistoryLogURLCache()
     }
 
     // MARK: - Step Navigation & Validation
 
+    public var isStep1Verified: Bool {
+        Step1VerificationGate.canProceed(
+            isStep1Valid: config.isStep1Valid,
+            isTestingSSH: isTestingSSH,
+            isCleaningServer: isCleaningServer,
+            sshTestError: sshTestError,
+            serverInspection: serverInspection
+        )
+    }
+
+    public var isStep1ResumeVerified: Bool {
+        Step1VerificationGate.canResumePending(
+            isStep1Valid: config.isStep1Valid,
+            isTestingSSH: isTestingSSH,
+            isCleaningServer: isCleaningServer,
+            sshTestError: sshTestError,
+            serverInspection: serverInspection,
+            hasPendingResume: pendingResumeStage != nil
+        )
+    }
+
+    public var step1PrimaryAction: Step1PrimaryAction {
+        Step1VerificationGate.primaryAction(
+            isStep1Valid: config.isStep1Valid,
+            isTestingSSH: isTestingSSH,
+            isCleaningServer: isCleaningServer,
+            sshTestError: sshTestError,
+            serverInspection: serverInspection,
+            hasPendingResume: pendingResumeStage != nil
+        )
+    }
+
+    public var isStep1PrimaryActionEnabled: Bool {
+        Step1VerificationGate.isPrimaryActionEnabled(
+            isStep1Valid: config.isStep1Valid,
+            isStep1Busy: isStep1Busy,
+            action: step1PrimaryAction
+        )
+    }
+
+    public func performStep1PrimaryAction() {
+        switch step1PrimaryAction {
+        case .testing:
+            break
+        case .testConnection:
+            testSSHConnection()
+        case .trustChangedHostKey:
+            trustChangedHostKey()
+        case .resumeDeployment:
+            resumePendingDeployment()
+        case .proceedNext:
+            goNext()
+        }
+    }
+
     public var canProceedCurrentStep: Bool {
         switch currentStep {
         case .welcome: return true
-        case .serverAccess:
-            guard config.isStep1Valid && sshTestError == nil && !isTestingSSH && !isCleaningServer else {
-                return false
-            }
-            if let info = serverInspection {
-                if !info.isRootUser || !info.isSupportedOS {
-                    return false
-                }
-                if info.existingInstallation.kind == .thirdPartyAWG || info.existingInstallation.kind == .bivlkedInstaller {
-                    return false
-                }
-                if info.existingInstallation.kind == .bivlkedIncomplete && !info.existingInstallation.hasDeployZapInstaller {
-                    return false
-                }
-            }
-            return true
+        case .serverAccess: return isStep1Verified
         case .hardening: return config.isStep2Valid
         case .vpnConfig: return config.isStep3Valid
         case .clientsExport: return config.isStep4Valid && isExportFolderWritable
@@ -212,9 +259,16 @@ public final class AppViewModel {
 
     public func canJumpToStep(_ target: WizardStep) -> Bool {
         if isDeploying { return target == .deployment }
+        if isStep1Busy { return target == currentStep }
+        if pendingResumeTarget != nil && target.rawValue > WizardStep.serverAccess.rawValue {
+            return false
+        }
         let hostSession = DeploymentHostSession(host: lastDeploymentHost, failedStage: failedStage)
         if target == .summary { return deploymentResult != nil && hostSession.matches(host: config.host) }
         if target == .deployment { return (failedStage != nil || deploymentResult != nil) && hostSession.matches(host: config.host) }
+        if target.rawValue > WizardStep.serverAccess.rawValue && !isStep1Verified {
+            return false
+        }
         if target.rawValue <= currentStep.rawValue { return true }
         // Allow jumping forward only to steps whose predecessors are already confirmed (or immediate next step if valid)
         if target.rawValue == currentStep.rawValue + 1 {
@@ -412,51 +466,20 @@ public final class AppViewModel {
     // MARK: - Step 1: Test SSH Connection & OS
 
     public func testSSHConnection() {
+        runSSHConnectionCheck(resetHostKeyFirst: false)
+    }
+
+    public func trustChangedHostKey() {
+        runSSHConnectionCheck(resetHostKeyFirst: true)
+    }
+
+    private func runSSHConnectionCheck(resetHostKeyFirst: Bool, autoResumeIfVerified: Bool = false) {
         guard !isStep1Busy,
               let port = effectiveStep1SSHPort,
               !config.trimmedHost.isEmpty,
               !config.currentPassword.isEmpty else {
             return
         }
-        dismissTextFieldFocus()
-        isTestingSSH = true
-        sshTestError = nil
-        serverInspection = nil
-
-        let creds = SSHCredentials(
-            host: config.trimmedHost,
-            port: port,
-            username: config.sshUser.trimmingCharacters(in: .whitespacesAndNewlines),
-            password: config.currentPassword
-        )
-
-        step1Task?.cancel()
-        step1Task = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let info = try await self.sshService.inspectServer(credentials: creds)
-                guard !Task.isCancelled else { return }
-                self.serverInspection = info
-                self.sshTestError = nil
-                self.syncDefaultExportFolderIfUnmodified()
-            } catch is CancellationError {
-                return
-            } catch let err as SSHError {
-                self.sshTestError = err.userFacingError
-            } catch let uf as UserFacingError {
-                self.sshTestError = uf
-            } catch {
-                self.sshTestError = UserFacingError.classifySSHStderr(error.localizedDescription, host: creds.host, port: creds.port)
-            }
-            self.isTestingSSH = false
-        }
-    }
-
-    public func trustChangedHostKey() {
-        guard !isStep1Busy,
-              let port = effectiveStep1SSHPort,
-              !config.trimmedHost.isEmpty,
-              !config.currentPassword.isEmpty else { return }
 
         let host = config.trimmedHost
         dismissTextFieldFocus()
@@ -475,13 +498,28 @@ public final class AppViewModel {
         step1Task = Task { [weak self] in
             guard let self else { return }
             do {
-                try await self.sshService.resetHostKey(host: host, port: port)
-                let info = try await self.sshService.inspectServer(credentials: creds, allowTrustOnFirstUse: true)
+                let info: ServerInspection
+                if resetHostKeyFirst {
+                    try await self.sshService.resetHostKey(host: host, port: port)
+                    info = try await self.sshService.inspectServer(credentials: creds, allowTrustOnFirstUse: true)
+                } else if self.pendingResumeTarget != nil {
+                    if let initialPort = self.config.initialSSHPortNumber,
+                       port != initialPort,
+                       try await !self.sshService.hasPinnedHostKey(host: host, port: port),
+                       try await self.sshService.hasPinnedHostKey(host: host, port: initialPort) {
+                        try await self.sshService.migrateHostKey(host: host, fromPort: initialPort, toPort: port)
+                    }
+                    info = try await self.sshService.inspectServer(credentials: creds, allowTrustOnFirstUse: false)
+                } else {
+                    info = try await self.sshService.inspectServer(credentials: creds)
+                }
                 guard !Task.isCancelled else { return }
                 self.serverInspection = info
                 self.sshTestError = nil
                 self.syncDefaultExportFolderIfUnmodified()
-                self.showToast(.hostKeyReset)
+                if resetHostKeyFirst {
+                    self.showToast(.hostKeyReset)
+                }
             } catch is CancellationError {
                 return
             } catch let err as SSHError {
@@ -492,6 +530,9 @@ public final class AppViewModel {
                 self.sshTestError = UserFacingError.classifySSHStderr(error.localizedDescription, host: host, port: port)
             }
             self.isTestingSSH = false
+            if autoResumeIfVerified && self.isStep1ResumeVerified {
+                self.resumePendingDeployment()
+            }
         }
     }
 
@@ -501,6 +542,7 @@ public final class AppViewModel {
         cleanupError = nil
         cleanupLogs = []
         fullCleanupLogLines = []
+        confirmedSteps.remove(.serverAccess)
     }
 
     public func clearPendingResume(resetRunFlags: Bool = true) {
@@ -577,15 +619,26 @@ public final class AppViewModel {
                         return
                     }
                     guard let parsed = HardeningScripts.parseInstallerHashAndMinisig(dlRes.stdout),
-                          MinisignVerifier.verifyPrehashed(
+                          case .valid(let trustedComment) = MinisignVerifier.verifyPrehashed(
                             blake2b512Hex: parsed.blake2b512Hex,
                             minisigText: parsed.minisigText,
                             requiredTrustedCommentSubstrings: ["amneziawg-installer ", " install_amneziawg.sh"]
-                          ).isValid else {
+                          ) else {
                         _ = try? await self.sshService.run(credentials: creds, command: "rm -f /root/deployzap/install_amneziawg.sh.pending /root/deployzap/install_amneziawg.sh.minisig")
                         self.cleanupError = .installerSignatureInvalid
                         self.isCleaningServer = false
                         return
+                    }
+                    let scriptVersion = HardeningScripts.parseInstallerScriptVersion(dlRes.stdout)
+                    let verifyLine = "[DeployZap] " + L10n(self.language).logText(.installerSignatureVerified(
+                        trustedComment: trustedComment,
+                        scriptVersion: scriptVersion,
+                        blake2b512Hex: parsed.blake2b512Hex
+                    ))
+                    self.fullCleanupLogLines.append(verifyLine)
+                    self.cleanupLogs.append(DZMiniLogLine(verifyLine))
+                    if self.cleanupLogs.count > 200 {
+                        self.cleanupLogs.removeFirst(self.cleanupLogs.count - 200)
                     }
                     let promoteRes = try await self.sshService.run(
                         credentials: creds,
@@ -621,10 +674,21 @@ public final class AppViewModel {
                 guard !Task.isCancelled else { return }
                 self.serverInspection = fresh
                 self.sshTestError = nil
-                self.cleanupError = nil
                 self.isCleaningServer = false
                 if fresh.existingInstallation.isClean {
+                    self.cleanupError = nil
                     self.showToast(.serverCleaned)
+                } else {
+                    let residualError = UserFacingError.cleanupResidualArtifactsDetected(
+                        artifacts: fresh.existingInstallation.artifacts
+                    )
+                    self.cleanupError = residualError
+                    let residualLine = "[DeployZap] \(L10n(self.language).errorMessage(residualError))"
+                    self.fullCleanupLogLines.append(residualLine)
+                    self.cleanupLogs.append(DZMiniLogLine(residualLine))
+                    if self.cleanupLogs.count > 200 {
+                        self.cleanupLogs.removeFirst(self.cleanupLogs.count - 200)
+                    }
                 }
             } catch is CancellationError {
                 self.isCleaningServer = false
@@ -965,18 +1029,31 @@ public final class AppViewModel {
     }
 
     public func resumeFromHistoryEntry(_ entry: ServerHistoryEntry) {
-        guard let resumeStage = entry.status.resumeStage else { return }
+        guard !isStep1Busy, let resumeStage = entry.status.resumeStage else { return }
         dismissTextFieldFocus()
         var loaded = entry.config.withoutPasswords()
         let hostKey = loaded.trimmedHost.lowercased()
         if let cached = sessionPasswords[hostKey] {
             loaded.currentPassword = cached.current
             loaded.newRootPassword = cached.new
+            if (resumeStage.rawValue > PipelineStageID.hardening.rawValue || entry.passwordChanged)
+                && !loaded.activePasswordAfterHardening.isEmpty {
+                loaded.currentPassword = loaded.activePasswordAfterHardening
+            }
         } else if loaded.changeRootPassword && !entry.passwordChanged {
             loaded.newRootPassword = DeployConfig.generateStrongPassword()
         }
+        if lastDeploymentHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != hostKey {
+            lastDeploymentHost = nil
+            failedStage = nil
+            deploymentError = nil
+            deploymentResult = nil
+            liveDetectedAWGProtocol = nil
+        }
         config = loaded
         hasUserEditedExportFolder = true
+        showCurrentPassword = false
+        showSummaryPassword = false
         serverInspection = nil
         sshTestError = nil
         cleanupError = nil
@@ -987,26 +1064,35 @@ public final class AppViewModel {
         passwordChangedInRun = entry.passwordChanged
         sshPortChangedInRun = entry.sshPortChanged
 
-        let hasPassword = !config.currentPassword.isEmpty
-            || ((resumeStage.rawValue > PipelineStageID.hardening.rawValue || entry.passwordChanged)
-                && !config.activePasswordAfterHardening.isEmpty)
-        if hasPassword {
-            clearPendingResume(resetRunFlags: false)
-            launchResumedDeployment(from: resumeStage)
-        } else {
-            // Passwords are never stored on disk — ask user to enter root password on Step 1 before resuming.
-            // Keep `config.currentSSHPort` as the initial port so `previousSSHPort` survives app restarts,
-            // while probing/testing SSH over the already-migrated port via `activeSSHPortOverride`.
-            let portOverride = PendingResumeTarget.resolvePortOverride(for: entry, resumeStage: resumeStage)
-            pendingResumeTarget = PendingResumeTarget(
-                entryID: entry.id,
-                host: loaded.trimmedHost,
-                stage: resumeStage,
-                activeSSHPortOverride: portOverride
-            )
-            confirmedSteps = [.welcome]
-            currentStep = .serverAccess
+        // Always verify Step 1 (reachable port + strict host key) before resuming, even when cached passwords exist.
+        let portOverride = PendingResumeTarget.resolvePortOverride(for: entry, resumeStage: resumeStage)
+        pendingResumeTarget = PendingResumeTarget(
+            entryID: entry.id,
+            host: loaded.trimmedHost,
+            stage: resumeStage,
+            activeSSHPortOverride: portOverride
+        )
+        confirmedSteps = [.welcome]
+        currentStep = .serverAccess
+
+        if !config.currentPassword.isEmpty {
+            runSSHConnectionCheck(resetHostKeyFirst: false, autoResumeIfVerified: true)
         }
+    }
+
+    public func cachedHistoryLogURL(for entry: ServerHistoryEntry) -> URL? {
+        historyLogURLs[entry.id]
+    }
+
+    private func refreshHistoryLogURLCache() {
+        var resolved: [UUID: URL] = [:]
+        resolved.reserveCapacity(historyEntries.count)
+        for entry in historyEntries {
+            if let url = historyLogURL(for: entry) {
+                resolved[entry.id] = url
+            }
+        }
+        historyLogURLs = resolved
     }
 
     public func historyLogURL(for entry: ServerHistoryEntry) -> URL? {
@@ -1038,7 +1124,7 @@ public final class AppViewModel {
             clearPendingResume(resetRunFlags: true)
             return
         }
-        guard config.isStep1Valid else { return }
+        guard isStep1ResumeVerified else { return }
         let resumeStage = target.stage
         if (resumeStage.rawValue > PipelineStageID.hardening.rawValue || passwordChangedInRun) && config.changeRootPassword {
             // User entered the active root password on Step 1; align `newRootPassword` so resumed stages use it.
@@ -1325,6 +1411,9 @@ public final class AppViewModel {
         finishSessionLogFile()
         currentSessionLogPath = nil
         config = DeployConfig()
+        showCurrentPassword = false
+        showNewPassword = true
+        showSummaryPassword = false
         confirmedSteps = []
         hasUserEditedExportFolder = false
         clearPendingResume(resetRunFlags: true)

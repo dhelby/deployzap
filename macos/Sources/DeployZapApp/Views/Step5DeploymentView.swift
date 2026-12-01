@@ -3,10 +3,15 @@ import DeployZapCore
 
 struct Step5DeploymentView: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var vm: AppViewModel
 
     private var l10n: L10n { L10n(vm.language) }
+    private var primaryColor: Color { DZTheme.textPrimary(for: scheme, contrast: contrast) }
+    private var secondaryColor: Color { DZTheme.textSecondary(for: scheme, contrast: contrast) }
+    private var dividerColor: Color { DZTheme.border(for: scheme, highContrast: contrast == .increased) }
 
     private var activeStageIndex: Int {
         if let running = vm.stages.first(where: {
@@ -54,6 +59,7 @@ struct Step5DeploymentView: View {
                             : l10n.p5ProgressHeader(activeStageIndex, total: PipelineStageID.allCases.count)
                     )
                     .font(DZFont.cardTitle)
+                    .foregroundStyle(primaryColor)
                     .lineLimit(1)
 
                     Spacer()
@@ -61,13 +67,17 @@ struct Step5DeploymentView: View {
                     HStack(spacing: 8) {
                         Text(verbatim: vm.formattedElapsedTime)
                             .font(DZFont.metaMono)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(secondaryColor)
 
                         Text(verbatim: "\(Int(vm.deploymentProgress * 100))%")
                             .font(DZFont.metaMonoBold)
                             .monospacedDigit()
                             .frame(minWidth: 38, alignment: .trailing)
-                            .foregroundStyle(vm.failedStage != nil ? DZTheme.errColor(for: scheme) : DZTheme.accent(for: scheme))
+                            .foregroundStyle(
+                                vm.failedStage != nil
+                                    ? DZTheme.errColor(for: scheme)
+                                    : DZTheme.accent(for: scheme, contrast: contrast)
+                            )
                     }
 
                     if vm.isDeploying {
@@ -93,13 +103,17 @@ struct Step5DeploymentView: View {
         let glowColor: Color = {
             if vm.failedStage != nil { return DZTheme.errColor(for: scheme) }
             if vm.deploymentResult != nil { return DZTheme.okColor(for: scheme) }
-            return DZTheme.accent(for: scheme)
+            return DZTheme.accentFill(for: scheme)
         }()
 
         return GeometryReader { geo in
             ZStack(alignment: .leading) {
                 Capsule(style: .continuous)
-                    .fill(DZTheme.border(for: scheme))
+                    .fill(DZTheme.subtleCardBackground(for: scheme))
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(dividerColor, lineWidth: 0.75)
+                    )
 
                 if clamped > 0 {
                     Capsule(style: .continuous)
@@ -113,7 +127,7 @@ struct Step5DeploymentView: View {
                 }
             }
         }
-        .frame(height: 7)
+        .frame(height: 8)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: clamped)
     }
 
@@ -124,14 +138,14 @@ struct Step5DeploymentView: View {
         if vm.deploymentResult != nil {
             return AnyShapeStyle(DZTheme.okColor(for: scheme))
         }
-        return AnyShapeStyle(DZTheme.accentGradient(for: scheme))
+        return AnyShapeStyle(DZTheme.accentGradient(for: scheme, contrast: contrast))
     }
 
     private var statusDot: some View {
         let color: Color = {
             if vm.failedStage != nil { return DZTheme.errColor(for: scheme) }
             if vm.deploymentResult != nil { return DZTheme.okColor(for: scheme) }
-            return DZTheme.accent(for: scheme)
+            return DZTheme.accent(for: scheme, contrast: contrast)
         }()
 
         return ZStack {
@@ -177,7 +191,7 @@ struct Step5DeploymentView: View {
                         if let err = vm.deploymentError {
                             Text(l10n.errorMessage(err))
                                 .font(DZFont.captionMedium)
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(primaryColor)
                                 .textSelection(.enabled)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
@@ -194,7 +208,7 @@ struct Step5DeploymentView: View {
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "terminal")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold))
                             Text(l10n.p5ShowLog)
                                 .lineLimit(1)
                         }
@@ -210,7 +224,7 @@ struct Step5DeploymentView: View {
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold))
                             Text(l10n.retryFromCurrentStep)
                                 .lineLimit(1)
                         }
@@ -244,21 +258,23 @@ struct Step5DeploymentView: View {
             if case .failed = stage.status { return true }
             return false
         }()
+        let isHighContrast = contrast == .increased
+        let isOpaque = reduceTransparency || isHighContrast
 
         let topConnectorColor: Color = {
             guard index > 0 else { return .clear }
             if case .completed = vm.stages[index - 1].status {
-                return DZTheme.okColor(for: scheme).opacity(0.55)
+                return DZTheme.okColor(for: scheme).opacity(0.65)
             }
-            return DZTheme.border(for: scheme)
+            return dividerColor
         }()
 
         let bottomConnectorColor: Color = {
             guard index < vm.stages.count - 1 else { return .clear }
             if case .completed = stage.status {
-                return DZTheme.okColor(for: scheme).opacity(0.55)
+                return DZTheme.okColor(for: scheme).opacity(0.65)
             }
-            return DZTheme.border(for: scheme)
+            return dividerColor
         }()
 
         return HStack(alignment: .center, spacing: 12) {
@@ -285,11 +301,11 @@ struct Step5DeploymentView: View {
                 if case .running(let detail) = stage.status, let detail {
                     HStack(spacing: 5) {
                         Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                         Text(l10n.stageDetail(detail))
                             .font(DZFont.caption)
                     }
-                    .foregroundStyle(DZTheme.accent(for: scheme))
+                    .foregroundStyle(DZTheme.accent(for: scheme, contrast: contrast))
                 }
             }
             .padding(.vertical, 8)
@@ -299,18 +315,21 @@ struct Step5DeploymentView: View {
             if case .completed(let seconds) = stage.status {
                 Text(verbatim: formatDuration(seconds))
                     .font(DZFont.microMonoMedium)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondaryColor)
             }
         }
         .fixedSize(horizontal: false, vertical: true)
         .background {
             if isRunning || isFailed {
-                let tint = isFailed ? DZTheme.errColor(for: scheme) : DZTheme.accent(for: scheme)
+                let rowTone: DZBadgeTone = isFailed ? .error : .accent
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(tint.opacity(scheme == .dark ? 0.12 : 0.08))
+                    .fill(DZTheme.toneSurface(for: rowTone, scheme: scheme, opaque: isOpaque))
                     .overlay(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(tint.opacity(0.26), lineWidth: 1)
+                            .strokeBorder(
+                                DZTheme.toneBorder(for: rowTone, scheme: scheme, highContrast: isHighContrast),
+                                lineWidth: isHighContrast ? 1.25 : 1
+                            )
                     )
                     .padding(.horizontal, -8)
                     .padding(.vertical, 2)
@@ -320,35 +339,48 @@ struct Step5DeploymentView: View {
 
     @ViewBuilder
     private func stageIcon(for stage: PipelineStageState) -> some View {
+        let isHighContrast = contrast == .increased
+        let isOpaque = reduceTransparency || isHighContrast
         switch stage.status {
         case .completed:
             ZStack {
                 Circle()
-                    .fill(DZTheme.okColor(for: scheme).opacity(0.16))
-                    .overlay(Circle().strokeBorder(DZTheme.okColor(for: scheme).opacity(0.38), lineWidth: 1))
+                    .fill(DZTheme.toneSurface(for: .ok, scheme: scheme, opaque: isOpaque))
+                    .overlay(
+                        Circle().strokeBorder(
+                            DZTheme.toneBorder(for: .ok, scheme: scheme, highContrast: isHighContrast),
+                            lineWidth: 1
+                        )
+                    )
                 Image(systemName: "checkmark")
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
                     .foregroundStyle(DZTheme.okColor(for: scheme))
             }
             .frame(width: 24, height: 24)
 
         case .running:
+            let accent = DZTheme.accent(for: scheme, contrast: contrast)
             ZStack {
                 Circle()
-                    .fill(DZTheme.accent(for: scheme).opacity(0.15))
+                    .fill(DZTheme.toneSurface(for: .accent, scheme: scheme, opaque: isOpaque))
                 ProgressView()
                     .controlSize(.small)
-                    .tint(DZTheme.accent(for: scheme))
+                    .tint(accent)
             }
             .frame(width: 24, height: 24)
 
         case .failed:
             ZStack {
                 Circle()
-                    .fill(DZTheme.errColor(for: scheme).opacity(0.18))
-                    .overlay(Circle().strokeBorder(DZTheme.errColor(for: scheme).opacity(0.45), lineWidth: 1))
+                    .fill(DZTheme.toneSurface(for: .error, scheme: scheme, opaque: isOpaque))
+                    .overlay(
+                        Circle().strokeBorder(
+                            DZTheme.toneBorder(for: .error, scheme: scheme, highContrast: isHighContrast),
+                            lineWidth: 1
+                        )
+                    )
                 Image(systemName: "exclamationmark")
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
                     .foregroundStyle(DZTheme.errColor(for: scheme))
             }
             .frame(width: 24, height: 24)
@@ -356,10 +388,10 @@ struct Step5DeploymentView: View {
         case .pending:
             ZStack {
                 Circle()
-                    .strokeBorder(DZTheme.strongBorder(for: scheme), lineWidth: 1)
+                    .strokeBorder(DZTheme.strongBorder(for: scheme, highContrast: isHighContrast), lineWidth: 1)
                 Text(verbatim: "\(stage.id.rawValue + 1)")
                     .font(DZFont.microMonoMedium)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondaryColor)
             }
             .frame(width: 24, height: 24)
         }
@@ -367,9 +399,9 @@ struct Step5DeploymentView: View {
 
     private func stageTitleColor(for status: StageStatus) -> Color {
         switch status {
-        case .pending: return .secondary
-        case .running: return .primary
-        case .completed: return .primary
+        case .pending: return secondaryColor
+        case .running: return primaryColor
+        case .completed: return primaryColor
         case .failed: return DZTheme.errColor(for: scheme)
         }
     }
@@ -393,21 +425,21 @@ struct Step5DeploymentView: View {
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(.secondary)
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(secondaryColor)
                                 .rotationEffect(.degrees(vm.showTerminalLog ? 90 : 0))
 
                             Image(systemName: "terminal.fill")
                                 .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(DZTheme.accent(for: scheme))
+                                .foregroundStyle(DZTheme.accent(for: scheme, contrast: contrast))
 
                             Text(l10n.p5LogTitle)
                                 .font(DZFont.cardTitle)
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(primaryColor)
 
                             Text(verbatim: "(\(vm.totalLogLineCount))")
                                 .font(DZFont.microMono)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(secondaryColor)
 
                             Spacer(minLength: 8)
                         }
@@ -421,7 +453,7 @@ struct Step5DeploymentView: View {
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "square.and.arrow.down")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold))
                             Text(l10n.p5SaveLogTxtButton)
                                 .lineLimit(1)
                         }
@@ -435,7 +467,7 @@ struct Step5DeploymentView: View {
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "doc.on.doc")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold))
                             Text(l10n.p5CopyLog)
                                 .lineLimit(1)
                         }
@@ -449,7 +481,7 @@ struct Step5DeploymentView: View {
 
                 if vm.showTerminalLog {
                     Divider()
-                        .overlay(DZTheme.border(for: scheme))
+                        .overlay(dividerColor)
 
                     ScrollViewReader { proxy in
                         ScrollView {
@@ -465,6 +497,11 @@ struct Step5DeploymentView: View {
                         }
                         .frame(height: 220)
                         .background(DZTheme.terminalBackground(for: scheme))
+                        .onAppear {
+                            if let lastID = vm.logs.last?.id {
+                                proxy.scrollTo(lastID, anchor: .bottom)
+                            }
+                        }
                         .onChange(of: vm.logs.last?.id) { _, lastID in
                             if let lastID {
                                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
@@ -490,7 +527,7 @@ struct Step5DeploymentView: View {
     private func logLine(_ entry: LogEntry) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Text(Self.timeFormatter.string(from: entry.timestamp))
-                .foregroundStyle(Color.white.opacity(0.42))
+                .foregroundStyle(DZTheme.terminalTimestamp)
             Text(l10n.logText(entry.message))
                 .foregroundStyle(logColor(for: entry.level))
                 .fixedSize(horizontal: false, vertical: true)
@@ -501,15 +538,15 @@ struct Step5DeploymentView: View {
     private func logColor(for level: LogLevel) -> Color {
         switch level {
         case .info:
-            return Color.white.opacity(0.86)
+            return DZTheme.terminalInfo
         case .command:
-            return Color(red: 0.451, green: 0.722, blue: 1.000)
+            return DZTheme.terminalCommand
         case .success:
-            return Color(red: 0.204, green: 0.827, blue: 0.600)
+            return DZTheme.terminalSuccess
         case .warning:
-            return Color(red: 0.984, green: 0.749, blue: 0.141)
+            return DZTheme.terminalWarning
         case .error:
-            return Color(red: 0.973, green: 0.443, blue: 0.443)
+            return DZTheme.terminalError
         }
     }
 

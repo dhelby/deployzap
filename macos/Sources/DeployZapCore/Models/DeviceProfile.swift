@@ -32,14 +32,6 @@ public enum ClientDeviceType: String, CaseIterable, Identifiable, Sendable, Coda
         }
     }
 
-    public var formatSummary: String {
-        switch self {
-        case .ios, .android: return ".conf + QR + vpn://"
-        case .macos, .windows: return ".conf + vpn://"
-        case .linux, .router: return ".conf"
-        }
-    }
-
     public struct ClientExportRequirements: Equatable, Sendable {
         public let requiresConf: Bool
         public let requiresVpnURI: Bool
@@ -114,11 +106,11 @@ public enum ClientDeviceType: String, CaseIterable, Identifiable, Sendable, Coda
             return "Tip: If AmneziaVPN on macOS won't connect, enable \"For macOS (no CPS)\" in Advanced settings on Step 3."
         case (.router, .ru):
             return protocolVersion == .v31
-                ? "Для AWG 3.1 нужна актуальная прошивка роутера (KeeneticOS 5.2+, OpenWrt с AWG 3.1 или MikroTik). Для старых прошивок выберите AWG 2.0."
+                ? "Для AWG 3.1 нужна актуальная прошивка роутера (KeeneticOS 5.2 dev, community-сборки OpenWrt, GL.iNet 4.11.1+ — кроме 4.11.x-op25 — или MikroTik). Для стабильных/старых прошивок выберите AWG 2.0."
                 : "AWG 2.0 поддерживается большинством прошивок роутеров (Keenetic, OpenWrt, GL.iNet)."
         case (.router, .en):
             return protocolVersion == .v31
-                ? "AWG 3.1 requires recent router firmware (KeeneticOS 5.2+, OpenWrt with AWG 3.1, or MikroTik). For older firmware, choose AWG 2.0."
+                ? "AWG 3.1 requires recent router firmware (KeeneticOS 5.2 dev, OpenWrt community builds, GL.iNet 4.11.1+ except 4.11.x-op25, or MikroTik). For stable/older firmware, choose AWG 2.0."
                 : "AWG 2.0 is widely supported on Keenetic, OpenWrt, and GL.iNet routers."
         default:
             return nil
@@ -137,16 +129,20 @@ public struct ClientDevice: Identifiable, Equatable, Sendable, Codable {
         self.type = type
     }
 
-    /// Validated per manage_amneziawg.sh rules: ^[a-zA-Z0-9_-]+$, max 63 chars.
+    /// Validated per manage_amneziawg.sh rules: ^[a-zA-Z0-9_-]+$ without leading `-`, max 63 chars.
     public var isValidName: Bool {
-        guard !name.isEmpty, name.count <= 63 else { return false }
+        guard !name.isEmpty, name.count <= 63, !name.hasPrefix("-") else { return false }
         let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
         return name.unicodeScalars.allSatisfy { allowed.contains($0) }
     }
 
     public static func sanitizeName(_ raw: String) -> String {
         let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
-        let filtered = raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
-        return String(filtered.prefix(63))
+        var filtered = String(raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }.prefix(63))
+        if filtered.hasPrefix("-") {
+            let tail = filtered.drop(while: { $0 == "-" })
+            filtered = String(repeating: "_", count: filtered.count - tail.count) + tail
+        }
+        return filtered
     }
 }

@@ -137,17 +137,13 @@ public struct ServerHistoryStore: Sendable {
         let data: Data
         do {
             data = try Data(contentsOf: fileURL)
-        } catch let nsError as NSError {
-            if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError {
-                return ServerHistoryLoadResult(entries: [])
-            }
-            if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError,
-               underlying.domain == NSPOSIXErrorDomain && underlying.code == ENOENT {
+        } catch {
+            if SecureFileWriter.isFileNotFoundError(error) {
                 return ServerHistoryLoadResult(entries: [])
             }
             return ServerHistoryLoadResult(
                 entries: [],
-                loadError: .unreadableFile(path: fileURL.path, detail: nsError.localizedDescription)
+                loadError: .unreadableFile(path: fileURL.path, detail: error.localizedDescription)
             )
         }
 
@@ -191,11 +187,6 @@ public struct ServerHistoryStore: Sendable {
     }
 
     @discardableResult
-    public func upsert(_ entry: ServerHistoryEntry) -> [ServerHistoryEntry] {
-        (try? upsertPersisting(entry)) ?? load()
-    }
-
-    @discardableResult
     public func upsertPersisting(_ entry: ServerHistoryEntry) throws -> [ServerHistoryEntry] {
         var sanitizedEntry = entry
         sanitizedEntry.config = entry.config.withoutPasswords()
@@ -216,11 +207,6 @@ public struct ServerHistoryStore: Sendable {
     }
 
     @discardableResult
-    public func remove(id: UUID) -> [ServerHistoryEntry] {
-        (try? removePersisting(id: id)) ?? load()
-    }
-
-    @discardableResult
     public func removePersisting(id: UUID) throws -> [ServerHistoryEntry] {
         let loaded = loadDetailed()
         if let loadError = loaded.loadError {
@@ -230,10 +216,6 @@ public struct ServerHistoryStore: Sendable {
         list.removeAll { $0.id == id }
         try save(list)
         return list
-    }
-
-    public func clearAll() {
-        try? clearAllPersisting()
     }
 
     public func clearAllPersisting() throws {

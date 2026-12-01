@@ -13,12 +13,14 @@ public actor SessionLogWriter {
 
     private let fileTimestampFormatter: DateFormatter = {
         let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "yyyy-MM-dd_HH-mm-ss"
         return df
     }()
 
     private let lineTimestampFormatter: DateFormatter = {
         let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "HH:mm:ss"
         return df
     }()
@@ -219,7 +221,9 @@ public actor SessionLogWriter {
 
         let logFiles = urls.filter { url in
             let name = url.lastPathComponent
-            return name.hasPrefix("deploy_") && name.hasSuffix(".txt")
+            guard name.hasPrefix("deploy_") && name.hasSuffix(".txt") else { return false }
+            var st = stat()
+            return Darwin.lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
         }
         guard logFiles.count > maxFiles else { return }
 
@@ -228,12 +232,13 @@ public actor SessionLogWriter {
             let bDate = (try? b.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey]))
             let da = aDate?.contentModificationDate ?? aDate?.creationDate ?? .distantPast
             let db = bDate?.contentModificationDate ?? bDate?.creationDate ?? .distantPast
-            return da < db
+            if da != db { return da < db }
+            return a.lastPathComponent < b.lastPathComponent
         }
 
         var toDeleteCount = logFiles.count - maxFiles
         for url in sortedOldestFirst where toDeleteCount > 0 {
-            if url == activeURL { continue }
+            if url.lastPathComponent == activeURL.lastPathComponent { continue }
             if (try? fm.removeItem(at: url)) != nil {
                 toDeleteCount -= 1
             }

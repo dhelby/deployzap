@@ -12,19 +12,202 @@ public enum HardeningScripts {
         input.replacingOccurrences(of: "\u{001B}\\[[0-9;?]*[ -/]*[@-~]", with: "", options: .regularExpression)
     }
 
-    /// Creates all requested client profiles and streams their exported artifacts (`conf`, `png`, `vpnuri`, `vpnuri.png`)
-    /// in a single SSH connection so post-UFW runs stay well below `ufw limit`'s 6-connections/30s threshold.
+    /// Creates all requested client profiles, records ONLY DeployZap-confirmed `name|pubkey` identities
+    /// (verified via per-client `"status":"created"` in `manage_amneziawg.sh add --json` output and matching
+    /// server peer key in `awg0.conf`) in `/root/deployzap/managed_clients`, and streams their exported artifacts
+    /// (`conf`, `png`, `vpnuri`, `vpnuri.png`) in a single SSH connection.
     public static func buildAddAndFetchClientsScript(clientNames: [String], disablePSK: Bool) -> String {
         let quotedNames = clientNames.map(shellQuote).joined(separator: " ")
         let pskFlag = disablePSK ? "--no-psk" : "--psk"
         return """
         set -euo pipefail
-        bash /root/awg/manage_amneziawg.sh add \(quotedNames) \(pskFlag) --no-color --json
+        SERVER_CONF="/etc/amnezia/amneziawg/awg0.conf"
+        MANAGED_FILE="/root/deployzap/managed_clients"
+        umask 077
+        if [ -L /root/deployzap ] || [ -L "$MANAGED_FILE" ]; then
+          echo "ERROR: managed_clients path is a symlink" >&2
+          exit 1
+        fi
+        mkdir -p /root/deployzap && chmod 700 /root/deployzap
+        touch "$MANAGED_FILE" && chmod 600 "$MANAGED_FILE"
+
+        ADD_STDOUT_FILE=$(mktemp /root/deployzap/.add_stdout.tmp.XXXXXX)
+        ADD_STDERR_FILE=$(mktemp /root/deployzap/.add_stderr.tmp.XXXXXX)
+        MAN_TMP=""
+        cleanup_add_tmp() {
+          rm -f "$ADD_STDOUT_FILE" "$ADD_STDERR_FILE" ${MAN_TMP:+"$MAN_TMP"} 2>/dev/null || true
+        }
+        trap cleanup_add_tmp EXIT
+
+        # Ignore SIGHUP while creating clients and committing confirmed pubkeys so an SSH drop
+        # during bundle streaming does not prevent recording verified status=created clients.
+        trap '' HUP
+
+        ADD_RC=0
+        bash /root/awg/manage_amneziawg.sh add \(quotedNames) \(pskFlag) --no-color --json >"$ADD_STDOUT_FILE" 2>"$ADD_STDERR_FILE" || ADD_RC=$?
+
+        extract_created_clients() {
+          local json_file="$1"
+          shift
+          if command -v python3 >/dev/null 2>&1; then
+            python3 - "$json_file" "$@" <<'DZ_PY_EOF'
+        import json, sys
+
+        path = sys.argv[1]
+        allowed = set(sys.argv[2:])
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            raw = f.read()
+
+        def extract(obj):
+            if not isinstance(obj, dict):
+                return None
+            res = obj.get("results")
+            if not isinstance(res, list):
+                return None
+            out = []
+            for item in res:
+                if not isinstance(item, dict):
+                    continue
+                name = item.get("name")
+                status = item.get("status")
+                if isinstance(name, str) and name in allowed and status == "created":
+                    out.append(name)
+            return out
+
+        dec = json.JSONDecoder()
+        candidates = []
+        pos = 0
+        while True:
+            idx = raw.find("{", pos)
+            if idx < 0:
+                break
+            try:
+                obj, end = dec.raw_decode(raw, idx)
+                res = extract(obj)
+                if res is not None:
+                    candidates.append(res)
+                pos = end
+            except Exception:
+                pos = idx + 1
+
+        found = candidates[-1] if candidates else []
+        seen = set()
+        for n in found:
+            if n not in seen:
+                seen.add(n)
+                print(n)
+        DZ_PY_EOF
+          else
+            awk '
+              { buf = buf $0 "\\n" }
+              END {
+                if (!match(buf, /"results"[[:space:]]*:[[:space:]]*\\[/)) exit 0
+                s = substr(buf, RSTART + RLENGTH)
+                len = length(s)
+                in_str = 0; esc = 0; obj_depth = 0; arr_depth = 1; obj = ""
+                for (i = 1; i <= len; i++) {
+                  c = substr(s, i, 1)
+                  if (obj_depth > 0) obj = obj c
+                  if (in_str) {
+                    if (esc) { esc = 0 }
+                    else if (c == "\\\\") { esc = 1 }
+                    else if (c == "\\"") { in_str = 0 }
+                    continue
+                  }
+                  if (c == "\\"") { in_str = 1; continue }
+                  if (c == "[") { arr_depth++; continue }
+                  if (c == "]") {
+                    arr_depth--
+                    if (arr_depth == 0) break
+                    continue
+                  }
+                  if (c == "{") {
+                    if (obj_depth == 0) obj = "{"
+                    obj_depth++
+                    continue
+                  }
+                  if (c == "}") {
+                    obj_depth--
+                    if (obj_depth == 0) {
+                      if (obj ~ /"status"[[:space:]]*:[[:space:]]*"created"/) {
+                        if (match(obj, /"name"[[:space:]]*:[[:space:]]*"[^"]+"/)) {
+                          seg = substr(obj, RSTART, RLENGTH)
+                          sub(/^"name"[[:space:]]*:[[:space:]]*"/, "", seg)
+                          sub(/"$/, "", seg)
+                          if (seg != "" && !seen[seg]++) print seg
+                        }
+                      }
+                      obj = ""
+                    }
+                    continue
+                  }
+                }
+              }
+            ' "$json_file"
+          fi
+        }
+
+        REQ_NAMES_SET="|"
+        for _rn in \(quotedNames); do
+          REQ_NAMES_SET="${REQ_NAMES_SET}${_rn}|"
+        done
+
+        CREATED_NAMES=$(extract_created_clients "$ADD_STDOUT_FILE" \(quotedNames) 2>/dev/null || true)
+        CONFIRMED_CREATED_SET="|"
+        if [ -n "$CREATED_NAMES" ]; then
+          while IFS= read -r name; do
+            [ -n "$name" ] || continue
+            case "$REQ_NAMES_SET" in
+              *"|${name}|"*) ;;
+              *) continue ;;
+            esac
+            CONF_FILE="/root/awg/${name}.conf"
+            if [ -s "$CONF_FILE" ] && [ ! -L "$CONF_FILE" ]; then
+              PRIV=$(awk '/^[[:space:]]*PrivateKey[[:space:]]*=/{v=$0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]*$/, "", v); print v; exit}' "$CONF_FILE" 2>/dev/null || true)
+              PUB=""
+              if [ -n "$PRIV" ] && command -v awg >/dev/null 2>&1; then
+                PUB=$(printf '%s\\n' "$PRIV" | awg pubkey 2>/dev/null || true)
+              elif [ -n "$PRIV" ] && command -v wg >/dev/null 2>&1; then
+                PUB=$(printf '%s\\n' "$PRIV" | wg pubkey 2>/dev/null || true)
+              fi
+              if [ -n "$PUB" ] && [ -f "$SERVER_CONF" ] && [ ! -L "$SERVER_CONF" ] && awk -v pub="$PUB" '/^[[:space:]]*PublicKey[[:space:]]*=/{v=$0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]*$/, "", v); if (v == pub) { found=1; exit 0 }} END { exit(found ? 0 : 1) }' "$SERVER_CONF"; then
+                MAN_TMP=$(mktemp /root/deployzap/.managed.tmp.XXXXXX)
+                awk -v n="$name" -F'|' '$1 != n { print }' "$MANAGED_FILE" > "$MAN_TMP" 2>/dev/null || true
+                printf '%s|%s\\n' "$name" "$PUB" >> "$MAN_TMP"
+                chmod 600 "$MAN_TMP"
+                mv -f "$MAN_TMP" "$MANAGED_FILE"
+                MAN_TMP=""
+                CONFIRMED_CREATED_SET="${CONFIRMED_CREATED_SET}${name}|"
+              fi
+            fi
+          done <<< "$CREATED_NAMES"
+        fi
+        rm -f /root/deployzap/pending_add_clients 2>/dev/null || true
+
+        trap - HUP
+
+        [ -s "$ADD_STDOUT_FILE" ] && cat "$ADD_STDOUT_FILE"
+        [ -s "$ADD_STDERR_FILE" ] && cat "$ADD_STDERR_FILE" >&2
+
+        if [ "$ADD_RC" -ne 0 ]; then
+          exit "$ADD_RC"
+        fi
+
+        for name in \(quotedNames); do
+          case "$CONFIRMED_CREATED_SET" in
+            *"|${name}|"*) ;;
+            *)
+              echo "ERROR: client '${name}' was not confirmed as status=created with a matching server peer key" >&2
+              exit 1
+              ;;
+          esac
+        done
+
         echo '===DZ_BUNDLE_START==='
         for name in \(quotedNames); do
           for ext in conf png vpnuri vpnuri.png; do
             f="/root/awg/${name}.${ext}"
-            if [ -f "$f" ]; then
+            if [ -f "$f" ] && [ ! -L "$f" ]; then
               printf '===DZ_BEGIN:%s:%s===\\n' "$name" "$ext"
               base64 "$f"
               printf '\\n===DZ_END:%s:%s===\\n' "$name" "$ext"
@@ -38,51 +221,83 @@ public enum HardeningScripts {
         public let hasConf: Bool
         public let isServerPeer: Bool
         public let hasPSK: Bool
+        /// `true` ONLY when `name|pubkey` matches `/root/deployzap/managed_clients`,
+        /// `false` when foreign, unconfirmed, or key-replaced, `nil` only if omitted by mock output.
+        public let isManaged: Bool?
 
-        public init(hasConf: Bool, isServerPeer: Bool, hasPSK: Bool) {
+        public init(hasConf: Bool, isServerPeer: Bool, hasPSK: Bool, isManaged: Bool? = nil) {
             self.hasConf = hasConf
             self.isServerPeer = isServerPeer
             self.hasPSK = hasPSK
+            self.isManaged = isManaged
         }
     }
 
-    /// Read-only verification script used after an ambiguous SSH drop (exit 255) during client creation.
-    /// Checks each client's `.conf`, matching peer presence in `awg0.conf`, and `PresharedKey` status before streaming existing files.
+    /// Read-only verification script used after an ambiguous SSH drop (exit 255), mixed/exists retry, or resumed Stage 6 export.
+    /// Checks each client's `.conf`, matching peer presence in BOTH `awg0.conf` and live `awg0` interface peers,
+    /// `PresharedKey` status, and strict `name|pubkey` ownership in `/root/deployzap/managed_clients`
+    /// (never trusting unconfirmed planned names) before streaming files ONLY for managed clients.
     public static func buildVerifyAndFetchClientsScript(clientNames: [String]) -> String {
         let quotedNames = clientNames.map(shellQuote).joined(separator: " ")
         return """
         set -euo pipefail
         SERVER_CONF="/etc/amnezia/amneziawg/awg0.conf"
+        MANAGED_FILE="/root/deployzap/managed_clients"
+        LIVE_PEERS=""
+        HAS_LIVE_CHECK=0
+        if command -v awg >/dev/null 2>&1; then
+          HAS_LIVE_CHECK=1
+          LIVE_PEERS=$(awg show awg0 peers 2>/dev/null || true)
+        elif command -v wg >/dev/null 2>&1; then
+          HAS_LIVE_CHECK=1
+          LIVE_PEERS=$(wg show awg0 peers 2>/dev/null || true)
+        fi
+        MANAGED_BUNDLE_NAMES=""
         for name in \(quotedNames); do
           CONF_FILE="/root/awg/${name}.conf"
           HAS_CONF=0
           IS_PEER=0
           HAS_PSK=0
-          if [ -s "$CONF_FILE" ]; then
+          IS_MANAGED=0
+          PUB=""
+          if [ -s "$CONF_FILE" ] && [ ! -L "$CONF_FILE" ]; then
             HAS_CONF=1
             if grep -Eq '^[[:space:]]*PresharedKey[[:space:]]*=[[:space:]]*[^[:space:]]+' "$CONF_FILE"; then
               HAS_PSK=1
             fi
             if [ -f "$SERVER_CONF" ]; then
               PRIV=$(awk '/^[[:space:]]*PrivateKey[[:space:]]*=/{v=$0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]*$/, "", v); print v; exit}' "$CONF_FILE" 2>/dev/null || true)
-              PUB=""
               if [ -n "$PRIV" ] && command -v awg >/dev/null 2>&1; then
                 PUB=$(printf '%s\\n' "$PRIV" | awg pubkey 2>/dev/null || true)
               elif [ -n "$PRIV" ] && command -v wg >/dev/null 2>&1; then
                 PUB=$(printf '%s\\n' "$PRIV" | wg pubkey 2>/dev/null || true)
               fi
               if [ -n "$PUB" ] && awk -v pub="$PUB" '/^[[:space:]]*PublicKey[[:space:]]*=/{v=$0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]*$/, "", v); if (v == pub) { found=1; exit 0 }} END { exit(found ? 0 : 1) }' "$SERVER_CONF"; then
-                IS_PEER=1
+                if [ "$HAS_LIVE_CHECK" -eq 0 ] || grep -Fxq "$PUB" <<< "$LIVE_PEERS"; then
+                  IS_PEER=1
+                fi
               fi
             fi
           fi
-          printf 'DZ_CLIENT_STATUS:%s:CONF=%s:PEER=%s:PSK=%s\\n' "$name" "$HAS_CONF" "$IS_PEER" "$HAS_PSK"
+          if [ -n "$PUB" ] && [ ! -L /root/deployzap ] && [ -f "$MANAGED_FILE" ] && [ ! -L "$MANAGED_FILE" ]; then
+            if grep -Fxq "${name}|${PUB}" "$MANAGED_FILE" 2>/dev/null; then
+              IS_MANAGED=1
+            fi
+          fi
+          if [ "$IS_MANAGED" -eq 1 ]; then
+            MANAGED_BUNDLE_NAMES="${MANAGED_BUNDLE_NAMES}|${name}|"
+          fi
+          printf 'DZ_CLIENT_STATUS:%s:CONF=%s:PEER=%s:PSK=%s:MANAGED=%s\\n' "$name" "$HAS_CONF" "$IS_PEER" "$HAS_PSK" "$IS_MANAGED"
         done
         echo '===DZ_BUNDLE_START==='
         for name in \(quotedNames); do
+          case "$MANAGED_BUNDLE_NAMES" in
+            *"|${name}|"*) ;;
+            *) continue ;;
+          esac
           for ext in conf png vpnuri vpnuri.png; do
             f="/root/awg/${name}.${ext}"
-            if [ -f "$f" ]; then
+            if [ -f "$f" ] && [ ! -L "$f" ]; then
               printf '===DZ_BEGIN:%s:%s===\\n' "$name" "$ext"
               base64 "$f"
               printf '\\n===DZ_END:%s:%s===\\n' "$name" "$ext"
@@ -103,12 +318,15 @@ public enum HardeningScripts {
             var hasConf = false
             var isPeer = false
             var hasPSK = false
+            var isManaged: Bool? = nil
             for token in parts.dropFirst(2) {
                 if token == "CONF=1" { hasConf = true }
                 else if token == "PEER=1" { isPeer = true }
                 else if token == "PSK=1" { hasPSK = true }
+                else if token == "MANAGED=1" { isManaged = true }
+                else if token == "MANAGED=0" { isManaged = false }
             }
-            statuses[name] = RemoteClientStatus(hasConf: hasConf, isServerPeer: isPeer, hasPSK: hasPSK)
+            statuses[name] = RemoteClientStatus(hasConf: hasConf, isServerPeer: isPeer, hasPSK: hasPSK, isManaged: isManaged)
         }
         return statuses
     }
@@ -298,6 +516,7 @@ public enum HardeningScripts {
         printf 'DZ_AWG_DOCKER=%s\\n' "$HAS_DOCKER_AWG"
         printf 'DZ_AWG_TUNNELS=%s\\n' "$AWG_TUNNELS"
         printf 'DZ_INSTALLER_PRESENT=%s\\n' "$HAS_DZ_INSTALLER"
+        printf 'DZ_INSPECT_DONE=1\\n'
         """
     }
 
@@ -310,16 +529,33 @@ public enum HardeningScripts {
             values[key] = val
         }
         let ipv4 = extractIPv4FromSSHClient(values["DZ_SSH_CLIENT"] ?? "")
-        let isRoot = (values["DZ_UID"] ?? "0") == "0"
+        let uid = values["DZ_UID"].flatMap { Int($0) }
+        let isRoot = (uid == 0)
+        let osID = values["DZ_OS_ID"] ?? ""
+        let osVersion = values["DZ_OS_VERSION"] ?? ""
+        let requiredFlags = [
+            "DZ_AWG_IF", "DZ_AWG_CONF", "DZ_AWG_SVC",
+            "DZ_BIV_INIT", "DZ_BIV_MANAGE", "DZ_BIV_HELPERS",
+            "DZ_AWG_KMOD", "DZ_AWG_PKGS", "DZ_AWG_DOCKER", "DZ_INSTALLER_PRESENT"
+        ]
+        let hasMandatoryFlags = requiredFlags.allSatisfy { key in
+            values[key] == "0" || values[key] == "1"
+        }
+        let isComplete = (values["DZ_INSPECT_DONE"] == "1")
+            && uid != nil
+            && !osID.isEmpty
+            && !osVersion.isEmpty
+            && hasMandatoryFlags
         let existing = parseExistingInstallation(values)
         return ServerInspection(
-            osID: values["DZ_OS_ID"] ?? "unknown",
-            osVersion: values["DZ_OS_VERSION"] ?? "unknown",
+            osID: osID.isEmpty ? "unknown" : osID,
+            osVersion: osVersion.isEmpty ? "unknown" : osVersion,
             osPrettyName: values["DZ_OS_PRETTY"] ?? "Linux",
             kernel: values["DZ_KERNEL"] ?? "unknown",
             arch: values["DZ_ARCH"] ?? "unknown",
             clientPublicIPv4: ipv4,
             isRootUser: isRoot,
+            isComplete: isComplete,
             existingInstallation: existing
         )
     }
@@ -401,8 +637,8 @@ public enum HardeningScripts {
         PENDING="/root/deployzap/install_amneziawg.sh.pending"
         SIG="/root/deployzap/install_amneziawg.sh.minisig"
         rm -f "$PENDING" "$SIG"
-        curl --retry 4 --retry-delay 3 --retry-connrefused --connect-timeout 20 --max-time 120 -fLs -o "$PENDING" \(shellQuote(installerURL))
-        curl --retry 4 --retry-delay 3 --retry-connrefused --connect-timeout 20 --max-time 120 -fLs -o "$SIG" \(shellQuote(minisigURL))
+        curl -4 --retry 4 --retry-delay 3 --retry-connrefused --connect-timeout 20 --max-time 120 -fLs -o "$PENDING" \(shellQuote(installerURL))
+        curl -4 --retry 4 --retry-delay 3 --retry-connrefused --connect-timeout 20 --max-time 120 -fLs -o "$SIG" \(shellQuote(minisigURL))
         if command -v b2sum >/dev/null 2>&1; then
           B2HEX=$(b2sum "$PENDING" | awk '{print $1}')
         elif command -v python3 >/dev/null 2>&1; then
@@ -442,8 +678,62 @@ public enum HardeningScripts {
         return (b2Hex, sigLines.joined(separator: "\n"))
     }
 
+    public static func parseInstallerScriptVersion(_ output: String) -> String? {
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            var line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            if line.hasPrefix("readonly ") {
+                line = String(line.dropFirst("readonly ".count)).trimmingCharacters(in: .whitespaces)
+            } else if line.hasPrefix("export ") {
+                line = String(line.dropFirst("export ".count)).trimmingCharacters(in: .whitespaces)
+            }
+            guard line.hasPrefix("SCRIPT_VERSION=") else { continue }
+            var value = String(line.dropFirst("SCRIPT_VERSION=".count)).trimmingCharacters(in: .whitespaces)
+            if let hashIdx = value.firstIndex(of: "#") {
+                value = String(value[..<hashIdx]).trimmingCharacters(in: .whitespaces)
+            }
+            if ((value.hasPrefix("\"") && value.hasSuffix("\"")) || (value.hasPrefix("'") && value.hasSuffix("'"))),
+               value.count >= 2 {
+                value = String(value.dropFirst().dropLast())
+            }
+            value = value.trimmingCharacters(in: .whitespaces)
+            if !value.isEmpty {
+                return value
+            }
+        }
+        return nil
+    }
+
+    /// Parses semantic `vX.Y.Z` version from a Minisign-authenticated trusted comment
+    /// (e.g., `"amneziawg-installer v6.4.0 install_amneziawg.sh"` -> `(6, 4, 0)`).
+    public static func parseInstallerTrustedCommentVersion(_ trustedComment: String) -> (major: Int, minor: Int, patch: Int)? {
+        for token in trustedComment.split(whereSeparator: \.isWhitespace) {
+            let str = String(token)
+            guard str.hasPrefix("v") else { continue }
+            let parts = str.dropFirst().split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count == 3,
+                  let maj = Int(parts[0]),
+                  let min = Int(parts[1]),
+                  let pat = Int(parts[2]) else {
+                continue
+            }
+            return (maj, min, pat)
+        }
+        return nil
+    }
+
+    public static func isInstallerVersionAtLeast(
+        _ version: (major: Int, minor: Int, patch: Int),
+        minimum: (major: Int, minor: Int, patch: Int)
+    ) -> Bool {
+        if version.major != minimum.major { return version.major > minimum.major }
+        if version.minor != minimum.minor { return version.minor > minimum.minor }
+        return version.patch >= minimum.patch
+    }
+
     /// Runs official `bivlked/amneziawg-installer --uninstall --yes` after creating and verifying
-    /// a mandatory DeployZap backup archive (since upstream `--uninstall` only warns on tar errors).
+    /// a mandatory DeployZap backup archive as defense-in-depth (since `v6.3.13`, upstream
+    /// `--uninstall --yes` also aborts with exit code 1 if its own backup fails).
     public static func buildBivlkedUninstallScript() -> String {
         """
         set -euo pipefail
@@ -506,7 +796,17 @@ public enum HardeningScripts {
           REQ_FILES+=("root/awg/setup_state")
         fi
 
-        if [ "${#REQ_FILES[@]}" -gt 0 ] || find "$BACKUP_STAGE" -type f 2>/dev/null | grep -q .; then
+        HAS_ANY_STAGED_FILE=0
+        if [ "${#REQ_FILES[@]}" -gt 0 ]; then
+          HAS_ANY_STAGED_FILE=1
+        else
+          if ! FIND_FIRST=$(find "$BACKUP_STAGE" -type f -print -quit 2>/dev/null); then
+            echo "ERROR: Failed to scan backup staging directory; aborting without deleting configs." >&2
+            exit 1
+          fi
+          [ -n "$FIND_FIRST" ] && HAS_ANY_STAGED_FILE=1
+        fi
+        if [ "$HAS_ANY_STAGED_FILE" -eq 1 ]; then
           BACKUP="/root/awg_bivlked_backup_$(date +%F_%H-%M-%S).tar.gz"
           umask 077
           if ! tar -czf "$BACKUP" -C "$BACKUP_STAGE" .; then
@@ -526,7 +826,7 @@ public enum HardeningScripts {
           fi
           NORM_LISTING=$(printf '%s\\n' "$LISTING" | sed 's|^\\./||')
           for rel in "${REQ_FILES[@]+${REQ_FILES[@]}}"; do
-            if ! printf '%s\\n' "$NORM_LISTING" | grep -Fxq "$rel"; then
+            if ! grep -Fxq "$rel" <<< "$NORM_LISTING"; then
               echo "ERROR: Backup archive missing required file '$rel'; aborting without deleting configs." >&2
               rm -f "$BACKUP" 2>/dev/null || true
               exit 1
@@ -545,7 +845,7 @@ public enum HardeningScripts {
           ip link delete dev awg0 2>/dev/null || true
         fi
         rm -rf /root/awg 2>/dev/null || true
-        echo "DZ_CLEANUP_OK=1"
+        echo "DZ_CLEANUP_SCRIPT_DONE=1"
         """
     }
 
@@ -632,7 +932,7 @@ public enum HardeningScripts {
                 "    if err_out=$(docker cp \"${cid}:${cpath}\" \"$dst\" 2>&1); then",
                 "      return 0",
                 "    fi",
-                "    if printf '%s\\n' \"$err_out\" | grep -qiE '(Could not find the file|No such container:path|lstat .*no such file or directory)' && [ ! -e \"$dst\" ]; then",
+                "    if grep -qiE '(Could not find the file|No such container:path|lstat .*no such file or directory)' <<< \"$err_out\" && [ ! -e \"$dst\" ]; then",
                 "      return 0",
                 "    fi",
                 "    echo \"ERROR: Failed to back up '${cpath}' from Docker container '${cname}' (${cid}): ${err_out}. Aborting without deleting configs or containers.\" >&2",
@@ -685,7 +985,17 @@ public enum HardeningScripts {
         }
 
         lines.append(contentsOf: [
-            "if [ \"${#REQ_FILES[@]}\" -gt 0 ] || find \"$BACKUP_STAGE\" -type f 2>/dev/null | grep -q .; then",
+            "HAS_ANY_STAGED_FILE=0",
+            "if [ \"${#REQ_FILES[@]}\" -gt 0 ]; then",
+            "  HAS_ANY_STAGED_FILE=1",
+            "else",
+            "  if ! FIND_FIRST=$(find \"$BACKUP_STAGE\" -type f -print -quit 2>/dev/null); then",
+            "    echo 'ERROR: Failed to scan backup staging directory; aborting without deleting configs.' >&2",
+            "    exit 1",
+            "  fi",
+            "  [ -n \"$FIND_FIRST\" ] && HAS_ANY_STAGED_FILE=1",
+            "fi",
+            "if [ \"$HAS_ANY_STAGED_FILE\" -eq 1 ]; then",
             "  BACKUP=\"/root/awg_thirdparty_backup_$(date +%F_%H-%M-%S).tar.gz\"",
             "  umask 077",
             "  if ! tar -czf \"$BACKUP\" -C \"$BACKUP_STAGE\" .; then",
@@ -705,7 +1015,7 @@ public enum HardeningScripts {
             "  fi",
             "  NORM_LISTING=$(printf '%s\\n' \"$LISTING\" | sed 's|^\\./||')",
             "  for rel in \"${REQ_FILES[@]+${REQ_FILES[@]}}\"; do",
-            "    if ! printf '%s\\n' \"$NORM_LISTING\" | grep -Fxq \"$rel\"; then",
+            "    if ! grep -Fxq \"$rel\" <<< \"$NORM_LISTING\"; then",
             "      echo \"ERROR: Backup archive missing required file '$rel'; aborting without deleting configs.\" >&2",
             "      rm -f \"$BACKUP\" 2>/dev/null || true",
             "      exit 1",
@@ -835,7 +1145,7 @@ public enum HardeningScripts {
             "# 7. Clean residual AmneziaWG runtime files",
             "rm -rf /var/lib/amneziawg /run/amneziawg /etc/sysctl.d/99-amneziawg-*.conf /etc/logrotate.d/amneziawg* 2>/dev/null || true",
             "echo '[DeployZap] Third-party AmneziaWG cleanup finished.'",
-            "echo 'DZ_CLEANUP_OK=1'"
+            "echo 'DZ_CLEANUP_SCRIPT_DONE=1'"
         ])
 
         return lines.joined(separator: "\n")
@@ -846,44 +1156,94 @@ public enum HardeningScripts {
     /// Ubuntu/Launchpad 503 bursts, HTTP/1.1 pipelining stalls, slow mirrors, and first-boot dpkg locks.
     /// Optionally repairs interrupted dpkg state, refreshes APT package lists (`apt-get update`) with retries,
     /// and cleans orphaned dependency packages (`apt-get autoremove -y -qq`).
+    private static var aptPatchCheckShellFunctions: String {
+        """
+        dz_write_apt_resilience_dropin() {
+          cat > /etc/apt/apt.conf.d/99-deployzap-resilience.conf <<'DZ_APT_EOF'
+        Acquire::Retries "0";
+        Acquire::http::Timeout "60";
+        Acquire::https::Timeout "60";
+        Acquire::http::Pipeline-Depth "0";
+        Acquire::https::Pipeline-Depth "0";
+        DPkg::Lock::Timeout "300";
+        DZ_APT_EOF
+          if [ -n "$(ip -4 route show default 2>/dev/null || true)" ]; then
+            printf 'Acquire::ForceIPv4 "true";\\n' >> /etc/apt/apt.conf.d/99-deployzap-resilience.conf
+          fi
+        }
+
+        dz_is_apt_patched() {
+          DZ_APT_VER="$(dpkg-query -W -f='${Version}' apt 2>/dev/null || true)"
+          DZ_OS_VER=""
+          if [ -r /etc/os-release ]; then
+            DZ_OS_VER="$(. /etc/os-release && printf '%s' "${VERSION_ID:-}")"
+          fi
+          DZ_APT_MIN=""
+          case "$DZ_OS_VER" in
+            24.04) DZ_APT_MIN="2.8.4ubuntu0.1" ;;
+            26.04) DZ_APT_MIN="3.2.1ubuntu0.1" ;;
+          esac
+          if [ -z "$DZ_APT_MIN" ] || [ -z "$DZ_APT_VER" ] || ! dpkg --compare-versions "$DZ_APT_VER" ge "$DZ_APT_MIN"; then
+            return 1
+          fi
+          return 0
+        }
+        """
+    }
+
     public static func buildAptPrepareScript(
-        forceIPv4: Bool,
         refreshLists: Bool,
-        temporaryIPv4Fallback: Bool = false,
-        autoremoveOrphans: Bool = false,
-        prewarmAmneziaPackages: Bool = false
+        repairDpkgState: Bool = false,
+        prewarmAmneziaPackages: Bool = false,
+        upgradeAptSafely: Bool = false
     ) -> String {
         var lines: [String] = [
             "set -euo pipefail",
             "export DEBIAN_FRONTEND=noninteractive",
             "mkdir -p /etc/apt/apt.conf.d",
-            "cat > /etc/apt/apt.conf.d/99-deployzap-resilience.conf <<'DZ_APT_EOF'",
-            "Acquire::Retries \"5\";",
-            "Acquire::http::Timeout \"60\";",
-            "Acquire::https::Timeout \"60\";",
-            "Acquire::http::Pipeline-Depth \"0\";",
-            "Acquire::https::Pipeline-Depth \"0\";",
-            "DPkg::Lock::Timeout \"300\";",
-            "DZ_APT_EOF"
+            aptPatchCheckShellFunctions,
+            // Write Acquire::Retries "0" + ForceIPv4 BEFORE any apt-get call so failures never remove protection.
+            "dz_write_apt_resilience_dropin",
+            "test -s /etc/apt/apt.conf.d/99-deployzap-resilience.conf && grep -q 'Acquire::Retries \"0\";' /etc/apt/apt.conf.d/99-deployzap-resilience.conf"
         ]
 
-        if forceIPv4 {
+        if upgradeAptSafely {
+            // CVE-2026-109518: upgrade `apt` itself with retries explicitly disabled while keeping
+            // /etc/apt/apt.conf.d/99-deployzap-resilience.conf intact even if all update attempts fail.
             lines.append(contentsOf: [
-                "if ip -4 route show default 2>/dev/null | grep -q .; then",
-                "  printf 'Acquire::ForceIPv4 \"true\";\\n' >> /etc/apt/apt.conf.d/99-deployzap-resilience.conf",
-                "fi"
+                "if ! apt-get check >/dev/null 2>&1; then",
+                "  echo \"[DeployZap] Repairing interrupted dpkg state...\"",
+                "  dpkg --configure -a --force-confdef --force-confold || true",
+                "fi",
+                "APT_UPG_OK=0",
+                "for attempt in 1 2 3; do",
+                "  DZ_APT_OPTS=(-o DPkg::Lock::Timeout=300 -o Acquire::Retries=0 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 -o Acquire::http::Pipeline-Depth=0 -o Acquire::https::Pipeline-Depth=0)",
+                "  if [ -n \"$(ip -4 route show default 2>/dev/null || true)\" ]; then DZ_APT_OPTS+=(-o Acquire::ForceIPv4=true); fi",
+                "  if apt-get \"${DZ_APT_OPTS[@]}\" update --error-on=any && apt-get \"${DZ_APT_OPTS[@]}\" install -y --only-upgrade apt; then",
+                "    APT_UPG_OK=1",
+                "    break",
+                "  fi",
+                "  if [ \"$attempt\" -lt 3 ]; then",
+                "    WAIT=$((attempt * 5))",
+                "    echo \"[DeployZap] Safe apt self-upgrade failed (attempt ${attempt}/3), retrying in ${WAIT}s...\"",
+                "    sleep \"$WAIT\"",
+                "  fi",
+                "done",
+                "if [ \"$APT_UPG_OK\" -ne 1 ]; then",
+                "  echo \"ERROR: safe apt self-upgrade (Acquire::Retries=0) failed after 3 attempts\" >&2",
+                "  exit 1",
+                "fi",
+                "DZ_APT_PATCHED=1",
+                "if ! dz_is_apt_patched; then",
+                "  DZ_APT_PATCHED=0",
+                "  echo \"[DeployZap] WARNING: apt version '${DZ_APT_VER:-unknown}' is below CVE-2026-109518 threshold '${DZ_APT_MIN}' — keeping Acquire::Retries=0\"",
+                "fi",
+                "echo \"DZ_APT_VERSION=${DZ_APT_VER:-unknown}\"",
+                "echo \"DZ_APT_PATCHED=${DZ_APT_PATCHED}\""
             ])
         }
 
-        if temporaryIPv4Fallback {
-            lines.append(contentsOf: [
-                "if ip -4 route show default 2>/dev/null | grep -q .; then",
-                "  printf 'Acquire::ForceIPv4 \"true\";\\n' > /etc/apt/apt.conf.d/99-deployzap-ipv4-fallback.conf",
-                "fi"
-            ])
-        }
-
-        if refreshLists || autoremoveOrphans {
+        if (refreshLists || repairDpkgState) && !upgradeAptSafely {
             lines.append(contentsOf: [
                 "if ! apt-get check >/dev/null 2>&1; then",
                 "  echo \"[DeployZap] Repairing interrupted dpkg state...\"",
@@ -899,13 +1259,13 @@ public enum HardeningScripts {
             lines.append(contentsOf: [
                 "APT_OK=0",
                 "for attempt in 1 2 3; do",
-                "  if [ \"$attempt\" -ge 2 ] && ip -4 route show default 2>/dev/null | grep -q .; then",
-                "    if apt-get -o DPkg::Lock::Timeout=300 -o Acquire::ForceIPv4=true update --error-on=any; then",
+                "  if [ -n \"$(ip -4 route show default 2>/dev/null || true)\" ]; then",
+                "    if apt-get -o DPkg::Lock::Timeout=300 -o Acquire::Retries=0 -o Acquire::ForceIPv4=true update --error-on=any; then",
                 "      APT_OK=1",
                 "      break",
                 "    fi",
                 "  else",
-                "    if apt-get -o DPkg::Lock::Timeout=300 update --error-on=any; then",
+                "    if apt-get -o DPkg::Lock::Timeout=300 -o Acquire::Retries=0 update --error-on=any; then",
                 "      APT_OK=1",
                 "      break",
                 "    fi",
@@ -936,7 +1296,7 @@ public enum HardeningScripts {
                 "done",
                 "if [ -n \"$PREWARM_PKGS\" ]; then",
                 "  for _dz_dl in 1 2 3 4 5 6; do",
-                "    if apt-get -o DPkg::Lock::Timeout=300 install -y -d --fix-missing $PREWARM_PKGS; then",
+                "    if apt-get -o DPkg::Lock::Timeout=300 -o Acquire::Retries=0 -o Acquire::ForceIPv4=true install -y -d --fix-missing $PREWARM_PKGS; then",
                 "      break",
                 "    fi",
                 "    if [ \"$_dz_dl\" -lt 6 ]; then",
@@ -948,17 +1308,75 @@ public enum HardeningScripts {
             ])
         }
 
-        if autoremoveOrphans {
-            lines.append("DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 autoremove -y -qq >/dev/null 2>&1 || true")
-        }
-
         lines.append("echo 'DZ_APT_READY=1'")
         return lines.joined(separator: "\n")
     }
 
-    /// Removes temporary IPv4-only APT fallback drop-in after an IPv6-enabled host recovers from a PPA IPv6 outage.
-    public static func buildAptCleanupTemporaryFallbackScript() -> String {
-        "rm -f /etc/apt/apt.conf.d/99-deployzap-ipv4-fallback.conf 2>/dev/null || true"
+    /// Verifies Stage 4 final completion state (`setup_state` absent + all 4 live AWG artifacts present),
+    /// optionally updates `CLIENT_DNS`, removes pending reboot markers, and removes the temporary APT resilience drop-in
+    /// ONLY if `apt` is patched against CVE-2026-109518 (otherwise preserves `Acquire::Retries "0";`).
+    public static func buildFinalizeBaseArtifactsScript(dnsCmd: String?) -> String {
+        var lines: [String] = [
+            "set -euo pipefail",
+            aptPatchCheckShellFunctions,
+            "if [ -e /root/awg/setup_state ]; then",
+            "  echo \"DZ_FINALIZE_STATE_PRESENT=$(tr -cd '0-9' < /root/awg/setup_state 2>/dev/null || echo 1)\"",
+            "  exit 42",
+            "fi",
+            "DZ_IM=$([ -f /root/awg/manage_amneziawg.sh ] && echo 1 || echo 0)",
+            "DZ_IC=$([ -s /etc/amnezia/amneziawg/awg0.conf ] && echo 1 || echo 0)",
+            "DZ_IS=$(systemctl is-active --quiet awg-quick@awg0 2>/dev/null && echo 1 || echo 0)",
+            "DZ_II=$(ip link show awg0 >/dev/null 2>&1 && echo 1 || echo 0)",
+            "if [ \"$DZ_IM\" != \"1\" ] || [ \"$DZ_IC\" != \"1\" ] || [ \"$DZ_IS\" != \"1\" ] || [ \"$DZ_II\" != \"1\" ]; then",
+            "  printf 'DZ_INSTALL_MANAGE=%s\\nDZ_INSTALL_CONF=%s\\nDZ_INSTALL_SVC=%s\\nDZ_INSTALL_IFACE=%s\\n' \"$DZ_IM\" \"$DZ_IC\" \"$DZ_IS\" \"$DZ_II\"",
+            "  echo \"DZ_FINALIZE_INCOMPLETE=1\"",
+            "  exit 43",
+            "fi"
+        ]
+        if let dnsCmd, !dnsCmd.isEmpty {
+            lines.append(dnsCmd)
+        }
+        lines.append(contentsOf: [
+            "rm -f /etc/apt/apt.conf.d/99-deployzap-ipv4-fallback.conf /root/deployzap/pending_reboot_1_boot_id /root/deployzap/pending_reboot_2_boot_id",
+            "if dz_is_apt_patched; then",
+            "  rm -f /etc/apt/apt.conf.d/99-deployzap-resilience.conf",
+            "  test ! -e /etc/apt/apt.conf.d/99-deployzap-resilience.conf && test ! -e /etc/apt/apt.conf.d/99-deployzap-ipv4-fallback.conf",
+            "else",
+            "  mkdir -p /etc/apt/apt.conf.d",
+            "  if [ ! -s /etc/apt/apt.conf.d/99-deployzap-resilience.conf ] || ! grep -q 'Acquire::Retries \"0\";' /etc/apt/apt.conf.d/99-deployzap-resilience.conf 2>/dev/null; then",
+            "    dz_write_apt_resilience_dropin",
+            "  fi",
+            "  echo 'DZ_APT_RETRIES_LOCKED_UNPATCHED=1'",
+            "fi"
+        ])
+        return lines.joined(separator: "\n")
+    }
+
+    /// Triggers a controlled server reboot after `install_amneziawg.sh --yes --no-reboot` exits with code 75.
+    /// On systemd hosts, schedules a detached reboot (1s delay) so SSH exits cleanly with `DZ_REBOOT_TRIGGERED=1`.
+    /// On non-systemd hosts, runs `reboot` directly so permission/init failures abort immediately.
+    public static func buildControlledRebootScript() -> String {
+        """
+        set -euo pipefail
+        sync
+        if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+          nohup sh -c 'sleep 1; systemctl reboot || reboot' >/dev/null 2>&1 </dev/null &
+          echo "DZ_REBOOT_TRIGGERED=1"
+          exit 0
+        fi
+        if command -v reboot >/dev/null 2>&1; then
+          if [ -d /run/systemd/system ]; then
+            nohup sh -c 'sleep 1; reboot' >/dev/null 2>&1 </dev/null &
+            echo "DZ_REBOOT_TRIGGERED=1"
+            exit 0
+          fi
+          reboot
+          echo "DZ_REBOOT_TRIGGERED=1"
+          exit 0
+        fi
+        echo "ERROR: Neither systemctl nor reboot command is available." >&2
+        exit 1
+        """
     }
 
     /// Detects transient upstream APT / Launchpad PPA / Ubuntu mirror fetch or lock errors
@@ -1004,100 +1422,539 @@ public enum HardeningScripts {
         return false
     }
 
-    /// Detects exact, unambiguous `reboot` command failure strings (such as `v6.3.8` "Команда reboot не удалась.")
-    /// that must abort immediately even if SSH transport drops alongside them.
-    public static func containsExactRebootCommandFailure(_ output: String) -> Bool {
-        let lower = output.lowercased()
-        let exactMarkers = [
-            "команда reboot не удалась",
-            "команда reboot не найдена",
-            "не удалось выполнить перезагрузку",
-            "не удалось перезагрузить",
-            "ошибка перезагрузки",
-            "reboot command failed",
-            "failed to reboot",
-            "failed to execute reboot",
-            "reboot: command not found",
-            "reboot: operation not permitted",
-            "reboot: must be superuser",
-            "error: reboot failed"
-        ]
-        return exactMarkers.contains(where: { lower.contains($0) })
-    }
+    private static var sshSnapshotAndWatchdogHelpers: String {
+        """
+        DZ_SSH_STATE_ROOT="/root/deployzap/ssh-migration"
+        DZ_SSH_LOCK_KIND=""
 
-    /// Detects explicit `reboot` command failures as well as broader non-systemd/manual reboot fallback messages
-    /// when SSH remained connected cleanly without a normal reboot transport drop.
-    public static func containsExplicitRebootFailure(_ output: String) -> Bool {
-        if containsExactRebootCommandFailure(output) {
-            return true
+        dz_ensure_ssh_state_root() {
+          if [ -L /root/deployzap ] || [ -L "$DZ_SSH_STATE_ROOT" ]; then
+            echo "ERROR: SSH migration state path is a symlink" >&2
+            return 1
+          fi
+          mkdir -p /root/deployzap "$DZ_SSH_STATE_ROOT" || return 1
+          chmod 700 /root/deployzap "$DZ_SSH_STATE_ROOT" || return 1
         }
-        let lower = output.lowercased()
-        let broaderMarkers = [
-            "перезагрузите сервер вручную",
-            "перезагрузите систему вручную",
-            "выполните перезагрузку вручную",
-            "failed to connect to bus",
-            "failed to talk to init daemon",
-            "system has not been booted with systemd",
-            "reboot manually",
-            "please reboot the server manually"
-        ]
-        return broaderMarkers.contains(where: { lower.contains($0) })
+
+        dz_ssh_acquire_lock() {
+          [ "${DZ_SSH_LOCK_HELD:-0}" -eq 1 ] && return 0
+          dz_ensure_ssh_state_root || return 1
+          if [ -L "$DZ_SSH_STATE_ROOT/lock" ] || [ -L "$DZ_SSH_STATE_ROOT/lock.d" ]; then
+            echo "ERROR: SSH migration lock path is a symlink" >&2
+            return 1
+          fi
+          if command -v flock >/dev/null 2>&1; then
+            exec 9>"$DZ_SSH_STATE_ROOT/lock" || return 1
+            flock -w 30 9 || { echo "ERROR: timed out acquiring SSH migration lock" >&2; return 1; }
+            DZ_SSH_LOCK_KIND="flock"
+          else
+            local waited=0
+            while ! mkdir "$DZ_SSH_STATE_ROOT/lock.d" 2>/dev/null; do
+              waited=$((waited + 1))
+              [ "$waited" -lt 300 ] || { echo "ERROR: timed out acquiring SSH migration lock" >&2; return 1; }
+              sleep 0.1
+            done
+            DZ_SSH_LOCK_KIND="mkdir"
+          fi
+          DZ_SSH_LOCK_HELD=1
+        }
+
+        dz_ssh_release_lock() {
+          if [ "$DZ_SSH_LOCK_KIND" = "flock" ]; then
+            flock -u 9 2>/dev/null || true
+            { exec 9>&-; } 2>/dev/null || true
+          elif [ "$DZ_SSH_LOCK_KIND" = "mkdir" ]; then
+            rmdir "$DZ_SSH_STATE_ROOT/lock.d" 2>/dev/null || true
+          fi
+          DZ_SSH_LOCK_KIND=""
+          DZ_SSH_LOCK_HELD=0
+        }
+
+        dz_write_state_file() {
+          local target="$1"
+          local val="$2"
+          local tmp
+          tmp=$(mktemp "${target}.tmp.XXXXXX")
+          printf '%s\\n' "$val" > "$tmp"
+          chmod 600 "$tmp"
+          mv -f "$tmp" "$target"
+        }
+
+        dz_read_snap_field() {
+          local dir="$1"
+          local key="$2"
+          [ -f "$dir/meta.env" ] && [ ! -L "$dir/meta.env" ] || return 0
+          grep -E "^${key}=" "$dir/meta.env" 2>/dev/null | tail -n1 | cut -d'=' -f2- || true
+        }
+
+        # Reads listening TCP sockets once; returns 1 (with diagnostics) if `ss` fails so callers never
+        # mistake a read failure for a closed port. Ports are then checked against the same snapshot.
+        dz_ss_snapshot() {
+          DZ_SS_OUT=""
+          if ! DZ_SS_OUT=$(ss -H -tln 2>/dev/null); then
+            DZ_SS_OUT=""
+            echo "ERROR: failed to read listening sockets (ss)" >&2
+            echo "DZ_SS_READ_FAILED=1" >&2
+            return 1
+          fi
+        }
+
+        dz_ss_has_port() {
+          grep -Eq ":${1}([[:space:]]|$)" <<< "$DZ_SS_OUT"
+        }
+
+        dz_has_legacy_ssh_migration() {
+          if [ -e /tmp/dz-ssh-active-snap ] || [ -L /tmp/dz-ssh-active-snap ]; then
+            return 0
+          fi
+          if command -v systemctl >/dev/null 2>&1; then
+            local wd_units
+            wd_units=$(systemctl list-units --plain --all --no-legend 'deployzap-ssh-wd-*' 2>/dev/null || true)
+            if grep -q 'deployzap-ssh-wd-' <<< "$wd_units"; then
+              return 0
+            fi
+          fi
+          return 1
+        }
+
+        dz_has_any_orphan_snap_dir() {
+          local d
+          for d in "$DZ_SSH_STATE_ROOT"/snap.*; do
+            [ -d "$d" ] && return 0
+          done
+          return 1
+        }
+
+        dz_write_ssh_snap_meta() {
+          cat > "$SNAP_DIR/meta.env" <<DZ_META_EOF
+        MIG_ID=${MIG_ID}
+        PHASE=${PHASE:-dual_listen}
+        OLD_PORT=${OLD_PORT}
+        NEW_PORT=${NEW_PORT}
+        USE_SSH_SOCKET=${USE_SSH_SOCKET}
+        HAD_SSHD_CONFIG=${HAD_SSHD_CONFIG}
+        HAD_DZ_PORT_CONF=${HAD_DZ_PORT_CONF}
+        HAD_SOCKET_OVERRIDE=${HAD_SOCKET_OVERRIDE}
+        UFW_ADDED=${UFW_ADDED}
+        DZ_META_EOF
+          chmod 600 "$SNAP_DIR/meta.env"
+        }
+
+        dz_load_active_ssh_snap() {
+          SNAP_DIR=""
+          MIG_ID=""
+          [ -d "$DZ_SSH_STATE_ROOT" ] && [ ! -L "$DZ_SSH_STATE_ROOT" ] || return 1
+          [ -f "$DZ_SSH_STATE_ROOT/active" ] && [ ! -L "$DZ_SSH_STATE_ROOT/active" ] || return 1
+          local cand_id
+          cand_id=$(tr -d '\\r\\n' < "$DZ_SSH_STATE_ROOT/active" 2>/dev/null || true)
+          case "$cand_id" in
+            snap.*) ;;
+            *) return 1 ;;
+          esac
+          if ! grep -Eq '^snap\\.[A-Za-z0-9]+$' <<< "$cand_id"; then
+            return 1
+          fi
+          local cand_dir="${DZ_SSH_STATE_ROOT}/${cand_id}"
+          [ -d "$cand_dir" ] && [ ! -L "$cand_dir" ] || return 1
+          [ -f "$cand_dir/meta.env" ] && [ ! -L "$cand_dir/meta.env" ] || return 1
+          [ -x "$cand_dir/restore.sh" ] && [ ! -L "$cand_dir/restore.sh" ] || return 1
+          SNAP_DIR="$cand_dir"
+          MIG_ID="$cand_id"
+          return 0
+        }
+
+        dz_disarm_ssh_watchdog() {
+          local snap="${1:-}"
+          [ -n "$snap" ] || return 0
+          rm -f "$snap/watchdog.armed" 2>/dev/null || true
+          if [ -f "$snap/watchdog.unit" ] && command -v systemctl >/dev/null 2>&1; then
+            local wd_unit
+            wd_unit=$(cat "$snap/watchdog.unit" 2>/dev/null || true)
+            if [ -n "$wd_unit" ]; then
+              systemctl stop "${wd_unit}.timer" "${wd_unit}.service" "$wd_unit" >/dev/null 2>&1 || true
+              systemctl reset-failed "${wd_unit}.timer" "${wd_unit}.service" "$wd_unit" >/dev/null 2>&1 || true
+            fi
+            rm -f "$snap/watchdog.unit" 2>/dev/null || true
+          fi
+          if [ -f "$snap/watchdog.pid" ]; then
+            local wd_pid
+            wd_pid=$(cat "$snap/watchdog.pid" 2>/dev/null || true)
+            if [ -n "$wd_pid" ]; then
+              kill "$wd_pid" >/dev/null 2>&1 || true
+            fi
+            rm -f "$snap/watchdog.pid" 2>/dev/null || true
+          fi
+        }
+
+        dz_clear_active_snap_pointer() {
+          local expected_id="${1:-}"
+          if [ -f "$DZ_SSH_STATE_ROOT/active" ] && [ ! -L "$DZ_SSH_STATE_ROOT/active" ]; then
+            local cur_id
+            cur_id=$(tr -d '\\r\\n' < "$DZ_SSH_STATE_ROOT/active" 2>/dev/null || true)
+            if [ -z "$expected_id" ] || [ "$cur_id" = "$expected_id" ] || [ "${DZ_SSH_STATE_ROOT}/${cur_id}" = "$expected_id" ]; then
+              rm -f "$DZ_SSH_STATE_ROOT/active" 2>/dev/null || true
+            fi
+          fi
+        }
+
+        dz_create_ssh_snapshot() {
+          dz_ensure_ssh_state_root
+          SNAP_DIR=$(mktemp -d "${DZ_SSH_STATE_ROOT}/snap.XXXXXX")
+          MIG_ID=$(basename "$SNAP_DIR")
+          PHASE="${PHASE:-dual_listen}"
+          chmod 700 "$SNAP_DIR"
+          mkdir -p "$SNAP_DIR/sshd_config.d"
+          HAD_SSHD_CONFIG=0
+          if [ -f /etc/ssh/sshd_config ]; then
+            HAD_SSHD_CONFIG=1
+            cp -a /etc/ssh/sshd_config "$SNAP_DIR/sshd_config"
+          fi
+          HAD_DZ_PORT_CONF=0
+          [ -f /etc/ssh/sshd_config.d/99-deployzap-port.conf ] && HAD_DZ_PORT_CONF=1
+          for f in /etc/ssh/sshd_config.d/*.conf; do
+            [ -e "$f" ] || continue
+            cp -a "$f" "$SNAP_DIR/sshd_config.d/"
+          done
+          HAD_SOCKET_OVERRIDE=0
+          if [ -f /etc/systemd/system/ssh.socket.d/override.conf ]; then
+            HAD_SOCKET_OVERRIDE=1
+            cp -a /etc/systemd/system/ssh.socket.d/override.conf "$SNAP_DIR/override.conf"
+          fi
+          dz_write_ssh_snap_meta
+          cat > "$SNAP_DIR/restore.sh" <<'DZ_RESTORE_EOF'
+        #!/usr/bin/env bash
+        set +e
+        SNAP_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+        STATE_ROOT=$(dirname -- "$SNAP_DIR")
+        MIG_ID=$(basename -- "$SNAP_DIR")
+
+        RB_LOCK_KIND=""
+        if [ "${DZ_SSH_CALLER_LOCK_HELD:-0}" -ne 1 ]; then
+          if command -v flock >/dev/null 2>&1; then
+            exec 9>"$STATE_ROOT/lock"
+            flock -w 30 9 || exit 1
+            RB_LOCK_KIND="flock"
+          else
+            _w=0
+            while ! mkdir "$STATE_ROOT/lock.d" 2>/dev/null; do
+              _w=$((_w + 1))
+              [ "$_w" -lt 300 ] || exit 1
+              sleep 0.1
+            done
+            RB_LOCK_KIND="mkdir"
+          fi
+        fi
+        rb_unlock() {
+          if [ "$RB_LOCK_KIND" = "flock" ]; then
+            flock -u 9 2>/dev/null || true
+            { exec 9>&-; } 2>/dev/null || true
+          elif [ "$RB_LOCK_KIND" = "mkdir" ]; then
+            rmdir "$STATE_ROOT/lock.d" 2>/dev/null || true
+          fi
+        }
+        trap rb_unlock EXIT
+
+        if [ ! -f "$SNAP_DIR/meta.env" ]; then
+          echo "ERROR: missing snapshot metadata in ${SNAP_DIR}" >&2
+          echo "DZ_SSH_ROLLBACK_FAILED=${SNAP_DIR}" >&2
+          exit 1
+        fi
+        read_meta() {
+          grep -E "^${1}=" "$SNAP_DIR/meta.env" 2>/dev/null | tail -n1 | cut -d'=' -f2- || true
+        }
+        PHASE=$(read_meta PHASE)
+        OLD_PORT=$(read_meta OLD_PORT)
+        NEW_PORT=$(read_meta NEW_PORT)
+        USE_SSH_SOCKET=$(read_meta USE_SSH_SOCKET)
+        HAD_SSHD_CONFIG=$(read_meta HAD_SSHD_CONFIG)
+        HAD_DZ_PORT_CONF=$(read_meta HAD_DZ_PORT_CONF)
+        HAD_SOCKET_OVERRIDE=$(read_meta HAD_SOCKET_OVERRIDE)
+        UFW_ADDED=$(read_meta UFW_ADDED)
+
+        if [ "${PHASE:-}" = "confirmed" ]; then
+          exit 0
+        fi
+        if [ "${PHASE:-}" = "rolled_back" ]; then
+          echo "DZ_SSH_ALREADY_ROLLED_BACK=${OLD_PORT}"
+          exit 0
+        fi
+
+        RB_OK=1
+        RB_REASON=""
+        if [ "${USE_SSH_SOCKET:-0}" -eq 1 ]; then
+          journalctl -u ssh.socket -n 10 --no-pager >&2 2>/dev/null || true
+        fi
+
+        if [ "${HAD_SSHD_CONFIG:-0}" -eq 1 ] && [ -f "$SNAP_DIR/sshd_config" ]; then
+          cp -a "$SNAP_DIR/sshd_config" /etc/ssh/sshd_config || { RB_OK=0; RB_REASON="${RB_REASON:+$RB_REASON; }restore sshd_config failed"; }
+        fi
+        for f in "$SNAP_DIR"/sshd_config.d/*.conf; do
+          [ -e "$f" ] || continue
+          cp -a "$f" "/etc/ssh/sshd_config.d/$(basename "$f")" || { RB_OK=0; RB_REASON="${RB_REASON:+$RB_REASON; }restore sshd_config.d failed"; }
+        done
+        if [ "${HAD_DZ_PORT_CONF:-0}" -eq 0 ]; then
+          rm -f /etc/ssh/sshd_config.d/99-deployzap-port.conf || { RB_OK=0; RB_REASON="${RB_REASON:+$RB_REASON; }remove 99-deployzap-port.conf failed"; }
+        fi
+        if [ "${HAD_SOCKET_OVERRIDE:-0}" -eq 1 ] && [ -f "$SNAP_DIR/override.conf" ]; then
+          mkdir -p /etc/systemd/system/ssh.socket.d && cp -a "$SNAP_DIR/override.conf" /etc/systemd/system/ssh.socket.d/override.conf || { RB_OK=0; RB_REASON="${RB_REASON:+$RB_REASON; }restore override.conf failed"; }
+        else
+          rm -f /etc/systemd/system/ssh.socket.d/override.conf || { RB_OK=0; RB_REASON="${RB_REASON:+$RB_REASON; }remove override.conf failed"; }
+        fi
+
+        if [ "${UFW_ADDED:-0}" -eq 1 ] && command -v ufw >/dev/null 2>&1; then
+          ufw --force delete limit "${NEW_PORT}/tcp" >/dev/null 2>&1 || true
+        fi
+
+        mkdir -p /run/sshd && chmod 0755 /run/sshd
+        if ! SSHD_RB_ERR=$(sshd -t 2>&1); then
+          RB_OK=0
+          RB_REASON="${RB_REASON:+$RB_REASON; }sshd -t failed after restore: ${SSHD_RB_ERR}"
+        fi
+
+        if [ "${USE_SSH_SOCKET:-0}" -eq 1 ]; then
+          if ! systemctl daemon-reload >/dev/null 2>&1; then
+            RB_OK=0
+            RB_REASON="${RB_REASON:+$RB_REASON; }systemctl daemon-reload failed"
+          fi
+          if ! systemctl stop ssh.socket ssh.service >/dev/null 2>&1; then
+            RB_OK=0
+            RB_REASON="${RB_REASON:+$RB_REASON; }systemctl stop ssh.socket ssh.service failed"
+          fi
+          systemctl reset-failed ssh.socket ssh.service >/dev/null 2>&1 || true
+          if ! systemctl start ssh.socket >/dev/null 2>&1; then
+            RB_OK=0
+            RB_REASON="${RB_REASON:+$RB_REASON; }systemctl start ssh.socket failed"
+          fi
+        else
+          if ! (systemctl restart ssh.service >/dev/null 2>&1 || systemctl restart sshd.service >/dev/null 2>&1 || service ssh restart >/dev/null 2>&1); then
+            RB_OK=0
+            RB_REASON="${RB_REASON:+$RB_REASON; }ssh service restart failed"
+          fi
+        fi
+
+        sleep 1
+        if ! SS_RB_OUT=$(ss -H -tln 2>/dev/null); then
+          RB_OK=0
+          RB_REASON="${RB_REASON:+$RB_REASON; }failed to read listening sockets (ss)"
+        elif ! grep -Eq ":${OLD_PORT}([[:space:]]|$)" <<< "$SS_RB_OUT"; then
+          RB_OK=0
+          RB_REASON="${RB_REASON:+$RB_REASON; }old port ${OLD_PORT} not listening after rollback"
+        fi
+
+        if [ "$RB_OK" -eq 1 ]; then
+          ACTIVE_ID=""
+          if [ -f "$STATE_ROOT/active" ] && [ ! -L "$STATE_ROOT/active" ]; then
+            ACTIVE_ID=$(tr -d '\\r\\n' < "$STATE_ROOT/active" 2>/dev/null || true)
+          fi
+          if [ "$ACTIVE_ID" = "$MIG_ID" ]; then
+            rm -f "$STATE_ROOT/active"
+          fi
+          rm -rf "$SNAP_DIR"
+          echo "DZ_SSH_RESTORED=${OLD_PORT}"
+          exit 0
+        else
+          echo "ERROR: SSH rollback failed (${RB_REASON}); snapshot preserved at ${SNAP_DIR}" >&2
+          echo "DZ_SSH_ROLLBACK_FAILED=${SNAP_DIR}" >&2
+          exit 1
+        fi
+        DZ_RESTORE_EOF
+          chmod 700 "$SNAP_DIR/restore.sh"
+          dz_write_state_file "$DZ_SSH_STATE_ROOT/active" "$MIG_ID"
+        }
+        """
     }
 
-    /// Detects whether an APT repository fetch error occurred over an IPv6 endpoint (e.g. `[IP: 2620:2d:4000:1009::15f 443]`).
-    public static func containsIPv6RepositoryError(_ output: String) -> Bool {
-        output.range(
-            of: #"\[IP:\s*[0-9a-fA-F:]*:[0-9a-fA-F:]+\s+[0-9]+\]"#,
-            options: [.regularExpression, .caseInsensitive]
-        ) != nil
+    private static func ufwPruneOldPortShellBlock(oldPort: Int) -> String {
+        """
+        OLD_PORT=\(oldPort)
+        if command -v ufw >/dev/null 2>&1; then
+          if ! UFW_ST_RAW=$(ufw status 2>&1); then
+            echo "ERROR: Failed to read UFW status before cleanup: ${UFW_ST_RAW}" >&2
+            echo "DZ_UFW_STATUS_READ_FAILED=1" >&2
+            exit 1
+          fi
+          if ! SS_PRUNE_OUT=$(ss -H -tln 2>/dev/null); then
+            echo "ERROR: failed to read listening sockets (ss) before UFW cleanup" >&2
+            echo "DZ_SS_READ_FAILED=1" >&2
+            exit 1
+          fi
+          if grep -qi "Status: active" <<< "$UFW_ST_RAW" && ! grep -Eq ":${OLD_PORT}([[:space:]]|$)" <<< "$SS_PRUNE_OUT"; then
+            \(Self.ufwAuditShellFunctions)
+            if ! PRE_UFW=$(ufw status numbered); then
+              echo "ERROR: Failed to read numbered UFW rules before cleanup" >&2
+              echo "DZ_UFW_STATUS_READ_FAILED=1" >&2
+              exit 1
+            fi
+            load_ufw_unified_rules numbered "$PRE_UFW" || exit 1
+            check_ufw_unified_policy "${NEW_PORT}" "tcp" 0 || exit 1
+            if [ "$UFW_PORT_ALREADY_ALLOWED" -ne 1 ]; then
+              check_ufw_unified_no_exact_deny "${NEW_PORT}" "tcp" || exit 1
+              ufw limit "${NEW_PORT}/tcp" comment "SSH Rate Limit"
+            fi
+
+            ufw --force delete limit "${OLD_PORT}/tcp" 2>/dev/null || true
+            ufw --force delete allow "${OLD_PORT}/tcp" 2>/dev/null || true
+            ufw --force delete limit "${OLD_PORT}" 2>/dev/null || true
+            ufw --force delete allow "${OLD_PORT}" 2>/dev/null || true
+            while true; do
+              if ! SWEEP_UFW=$(ufw status numbered); then
+                echo "ERROR: Failed to read numbered UFW rules during cleanup" >&2
+                echo "DZ_UFW_STATUS_READ_FAILED=1" >&2
+                exit 1
+              fi
+              NUM=$(awk '/^\\[[[:space:]]*[0-9]+\\][[:space:]]+\(oldPort)(\\/tcp)?([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)/ { sub(/^\\[[[:space:]]*/, ""); sub(/\\].*$/, ""); n=$0+0; if (n > max) max=n } END { if (max > 0) print max }' <<< "$SWEEP_UFW")
+              [ -n "$NUM" ] || break
+              ufw --force delete "$NUM" >/dev/null 2>&1 || { echo "ERROR: failed to delete UFW rule #$NUM" >&2; exit 1; }
+            done
+            if [ "$OLD_PORT" -eq 22 ]; then
+              if ! CUR_CLEAN_UFW=$(ufw status numbered); then
+                echo "ERROR: Failed to read numbered UFW rules before OpenSSH cleanup" >&2
+                echo "DZ_UFW_STATUS_READ_FAILED=1" >&2
+                exit 1
+              fi
+              load_ufw_unified_rules numbered "$CUR_CLEAN_UFW" || exit 1
+              DEL_OS_NUMS=$(list_deletable_openssh_rule_numbers "${NEW_PORT}" "" | sort -rn || true)
+              if [ -n "$DEL_OS_NUMS" ]; then
+                for NUM in $DEL_OS_NUMS; do
+                  ufw --force delete "$NUM" >/dev/null 2>&1 || { echo "ERROR: failed to delete UFW rule #$NUM" >&2; exit 1; }
+                done
+              fi
+            fi
+            ufw reload >/dev/null 2>&1 || true
+            if ! FINAL_UFW=$(ufw status numbered); then
+              echo "ERROR: Failed to read final UFW rules after cleanup" >&2
+              echo "DZ_UFW_STATUS_READ_FAILED=1" >&2
+              exit 1
+            fi
+            if grep -qE '^\\[[[:space:]]*[0-9]+\\][[:space:]]+\(oldPort)(\\/tcp)?([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)' <<< "$FINAL_UFW"; then
+              echo "ERROR: stale SSH port \(oldPort)/tcp rule remains in UFW" >&2
+              exit 1
+            fi
+            load_ufw_unified_rules numbered "$FINAL_UFW" || exit 1
+            if [ "$OLD_PORT" -eq 22 ]; then
+              OS_FIN_AUDIT=$(audit_ufw_openssh_port22 "${NEW_PORT}" "")
+              if [ "$OS_FIN_AUDIT" = "STALE_DELETABLE" ]; then
+                echo "ERROR: stale OpenSSH rule remains in UFW" >&2
+                exit 1
+              fi
+            fi
+            check_ufw_unified_policy "${NEW_PORT}" "tcp" 1 || exit 1
+            echo "DZ_UFW_OLD_PORT_PRUNED=1"
+          fi
+        fi
+        """
     }
 
-    /// Phase 1 of safe two-phase SSH port migration: opens BOTH `oldPort` and `newPort`
-    /// so the Mac client can verify end-to-end reachability (including cloud provider firewalls)
-    /// before closing `oldPort`.
+    private static var sshCommentExistingPortsShellBlock: String {
+        """
+        mkdir -p /etc/ssh/sshd_config.d
+        if [ -f /etc/ssh/sshd_config ]; then
+          [ -f /etc/ssh/sshd_config.deployzap.bak ] || cp /etc/ssh/sshd_config /etc/ssh/sshd_config.deployzap.bak
+          sed -i -E 's/^[[:space:]]*Port[[:space:]]+/#Port /g' /etc/ssh/sshd_config
+        fi
+        for f in /etc/ssh/sshd_config.d/*.conf; do
+          [ -e "$f" ] || continue
+          [ "$f" = "/etc/ssh/sshd_config.d/99-deployzap-port.conf" ] && continue
+          sed -i -E 's/^[[:space:]]*Port[[:space:]]+/#Port /g' "$f" || true
+        done
+        """
+    }
+
+    private static func sshApplyPortsAndRestartShellBlock(portVars: [String], socketCondition: String) -> String {
+        let portFormat = portVars.map { _ in #"Port %s\n"# }.joined()
+        let portArgs = portVars.map { "\"$\($0)\"" }.joined(separator: " ")
+        let listenStreams = portVars.map { "ListenStream=0.0.0.0:${\($0)}" }.joined(separator: "\n")
+        return """
+        mkdir -p /etc/ssh/sshd_config.d
+        printf 'AddressFamily inet\\n\(portFormat)' \(portArgs) > /etc/ssh/sshd_config.d/99-deployzap-port.conf
+        mkdir -p /run/sshd && chmod 0755 /run/sshd
+        sshd -t
+
+        if \(socketCondition); then
+          mkdir -p /etc/systemd/system/ssh.socket.d
+          cat > /etc/systemd/system/ssh.socket.d/override.conf <<EOF
+        [Socket]
+        ListenStream=
+        \(listenStreams)
+        EOF
+          systemctl daemon-reload
+          systemctl stop ssh.socket ssh.service
+          systemctl reset-failed ssh.socket ssh.service >/dev/null 2>&1 || true
+          systemctl start ssh.socket
+        else
+          systemctl restart ssh.service 2>/dev/null || systemctl restart sshd.service 2>/dev/null || service ssh restart
+        fi
+        """
+    }
+
+    /// Phase 1 of safe two-phase SSH port migration: acquires the root-only migration lock BEFORE checking
+    /// listeners or modifying configs, refuses legacy/conflicting active operations, opens BOTH `oldPort`
+    /// and `newPort` so Mac can verify end-to-end reachability, and preserves the original snapshot.
     public static func buildSSHPortDualListenScript(oldPort: Int, newPort: Int) -> String {
         """
         set -euo pipefail
         OLD_PORT=\(oldPort)
         NEW_PORT=\(newPort)
+        \(Self.sshSnapshotAndWatchdogHelpers)
 
-        # 0. Fail fast BEFORE modifying any SSH or systemd config if newPort is already bound
-        if ss -H -tln 2>/dev/null | grep -Eq ":${NEW_PORT}([[:space:]]|$)"; then
+        dz_ssh_acquire_lock
+        trap dz_ssh_release_lock EXIT
+
+        if dz_has_legacy_ssh_migration; then
+          echo "ERROR: legacy unfinished SSH migration or watchdog detected; resolve before starting a new migration" >&2
+          echo "DZ_SSH_LEGACY_MIGRATION=1" >&2
+          exit 1
+        fi
+
+        SNAP_DIR=""
+        MIG_ID=""
+        REUSING_SNAP=0
+        if dz_load_active_ssh_snap; then
+          CUR_PHASE=$(dz_read_snap_field "$SNAP_DIR" PHASE)
+          CUR_OLD=$(dz_read_snap_field "$SNAP_DIR" OLD_PORT)
+          CUR_NEW=$(dz_read_snap_field "$SNAP_DIR" NEW_PORT)
+          if [ "$CUR_PHASE" != "confirmed" ] && [ "$CUR_PHASE" != "rolled_back" ]; then
+            if [ "$CUR_OLD" != "$OLD_PORT" ] || [ "$CUR_NEW" != "$NEW_PORT" ] || [ "$CUR_PHASE" != "dual_listen" ]; then
+              echo "ERROR: active SSH migration (${CUR_OLD:-?}->${CUR_NEW:-?}, phase=${CUR_PHASE:-?}) blocks starting (${OLD_PORT}->${NEW_PORT})" >&2
+              exit 1
+            fi
+            REUSING_SNAP=1
+          fi
+        elif dz_has_any_orphan_snap_dir; then
+          echo "ERROR: orphan SSH migration snapshot exists without active pointer; resolve before starting a new migration" >&2
+          exit 1
+        fi
+
+        # Fail fast BEFORE modifying any SSH or systemd config if newPort is already bound by an unrelated service
+        if [ "$REUSING_SNAP" -eq 0 ] && ! dz_ss_snapshot; then
+          echo "DZ_SSH_PRECHECK_ABORTED=1" >&2
+          exit 1
+        fi
+        if [ "$REUSING_SNAP" -eq 0 ] && dz_ss_has_port "${NEW_PORT}"; then
           echo "ERROR: Port ${NEW_PORT} is already in use" >&2
           echo "DZ_SSH_PORT_IN_USE=${NEW_PORT}" >&2
           exit 1
         fi
 
-        # Capture activation mode before any edits so rollback uses the exact original mode
-        USE_SSH_SOCKET=0
-        if systemctl list-unit-files ssh.socket >/dev/null 2>&1 && (systemctl is-active --quiet ssh.socket || systemctl is-enabled --quiet ssh.socket); then
-          USE_SSH_SOCKET=1
+        if [ "$REUSING_SNAP" -eq 1 ]; then
+          USE_SSH_SOCKET=$(dz_read_snap_field "$SNAP_DIR" USE_SSH_SOCKET)
+          HAD_SSHD_CONFIG=$(dz_read_snap_field "$SNAP_DIR" HAD_SSHD_CONFIG)
+          HAD_DZ_PORT_CONF=$(dz_read_snap_field "$SNAP_DIR" HAD_DZ_PORT_CONF)
+          HAD_SOCKET_OVERRIDE=$(dz_read_snap_field "$SNAP_DIR" HAD_SOCKET_OVERRIDE)
+          UFW_ADDED=$(dz_read_snap_field "$SNAP_DIR" UFW_ADDED)
+          PHASE="dual_listen"
+        else
+          # Capture activation mode before any edits so rollback uses the exact original mode
+          USE_SSH_SOCKET=0
+          if systemctl list-unit-files ssh.socket >/dev/null 2>&1 && (systemctl is-active --quiet ssh.socket || systemctl is-enabled --quiet ssh.socket); then
+            USE_SSH_SOCKET=1
+          fi
+          UFW_ADDED=0
+          PHASE="dual_listen"
+          dz_create_ssh_snapshot
         fi
 
-        # Snapshot existing SSH / ssh.socket configs so any failure restores the working oldPort state immediately
-        SNAP_DIR=$(mktemp -d /tmp/dz-ssh-snap.XXXXXX)
-        chmod 700 "$SNAP_DIR"
-        mkdir -p "$SNAP_DIR/sshd_config.d"
-        HAD_SSHD_CONFIG=0
-        if [ -f /etc/ssh/sshd_config ]; then
-          HAD_SSHD_CONFIG=1
-          cp -a /etc/ssh/sshd_config "$SNAP_DIR/sshd_config"
-        fi
-        HAD_DZ_PORT_CONF=0
-        [ -f /etc/ssh/sshd_config.d/99-deployzap-port.conf ] && HAD_DZ_PORT_CONF=1
-        for f in /etc/ssh/sshd_config.d/*.conf; do
-          [ -e "$f" ] || continue
-          cp -a "$f" "$SNAP_DIR/sshd_config.d/"
-        done
-        HAD_SOCKET_OVERRIDE=0
-        if [ -f /etc/systemd/system/ssh.socket.d/override.conf ]; then
-          HAD_SOCKET_OVERRIDE=1
-          cp -a /etc/systemd/system/ssh.socket.d/override.conf "$SNAP_DIR/override.conf"
-        fi
-        UFW_ADDED=0
         ROLLBACK_STARTED=0
-
         rollback_dual_listen() {
           if [ "${ROLLBACK_STARTED:-0}" -eq 1 ]; then
             return 0
@@ -1105,64 +1962,10 @@ public enum HardeningScripts {
           ROLLBACK_STARTED=1
           trap - ERR
           set +e
-          RB_OK=1
-          RB_REASON=""
-
-          if [ "$HAD_SSHD_CONFIG" -eq 1 ] && [ -f "$SNAP_DIR/sshd_config" ]; then
-            cp -a "$SNAP_DIR/sshd_config" /etc/ssh/sshd_config || { RB_OK=0; RB_REASON="${RB_REASON:+$RB_REASON; }restore sshd_config failed"; }
-          fi
-          for f in "$SNAP_DIR"/sshd_config.d/*.conf; do
-            [ -e "$f" ] || continue
-            cp -a "$f" "/etc/ssh/sshd_config.d/$(basename "$f")" || { RB_OK=0; RB_REASON="${RB_REASON:+$RB_REASON; }restore sshd_config.d failed"; }
-          done
-          if [ "$HAD_DZ_PORT_CONF" -eq 0 ]; then
-            rm -f /etc/ssh/sshd_config.d/99-deployzap-port.conf || { RB_OK=0; RB_REASON="${RB_REASON:+$RB_REASON; }remove 99-deployzap-port.conf failed"; }
-          fi
-          if [ "$HAD_SOCKET_OVERRIDE" -eq 1 ] && [ -f "$SNAP_DIR/override.conf" ]; then
-            mkdir -p /etc/systemd/system/ssh.socket.d && cp -a "$SNAP_DIR/override.conf" /etc/systemd/system/ssh.socket.d/override.conf || { RB_OK=0; RB_REASON="${RB_REASON:+$RB_REASON; }restore override.conf failed"; }
-          else
-            rm -f /etc/systemd/system/ssh.socket.d/override.conf || { RB_OK=0; RB_REASON="${RB_REASON:+$RB_REASON; }remove override.conf failed"; }
-          fi
-
-          if [ "$UFW_ADDED" -eq 1 ] && command -v ufw >/dev/null 2>&1; then
-            ufw --force delete limit "${NEW_PORT}/tcp" >/dev/null 2>&1 || true
-          fi
-
-          if ! sshd -t >/dev/null 2>&1; then
-            RB_OK=0
-            RB_REASON="${RB_REASON:+$RB_REASON; }sshd -t failed after restore"
-          fi
-
-          if [ "$USE_SSH_SOCKET" -eq 1 ]; then
-            if ! systemctl daemon-reload >/dev/null 2>&1; then
-              RB_OK=0
-              RB_REASON="${RB_REASON:+$RB_REASON; }systemctl daemon-reload failed"
-            fi
-            if ! systemctl restart ssh.socket >/dev/null 2>&1; then
-              RB_OK=0
-              RB_REASON="${RB_REASON:+$RB_REASON; }systemctl restart ssh.socket failed"
-            fi
-            systemctl restart ssh.service >/dev/null 2>&1 || true
-          else
-            if ! (systemctl restart ssh.service >/dev/null 2>&1 || systemctl restart sshd.service >/dev/null 2>&1 || service ssh restart >/dev/null 2>&1); then
-              RB_OK=0
-              RB_REASON="${RB_REASON:+$RB_REASON; }ssh service restart failed"
-            fi
-          fi
-
-          sleep 1
-          if ! ss -H -tln 2>/dev/null | grep -Eq ":${OLD_PORT}([[:space:]]|$)"; then
-            RB_OK=0
-            RB_REASON="${RB_REASON:+$RB_REASON; }old port ${OLD_PORT} not listening after rollback"
-          fi
-
-          if [ "$RB_OK" -eq 1 ]; then
-            rm -rf "$SNAP_DIR"
+          if DZ_SSH_CALLER_LOCK_HELD=1 bash "$SNAP_DIR/restore.sh"; then
             echo "DZ_SSH_DUAL_ROLLED_BACK=${OLD_PORT}" >&2
             return 0
           else
-            echo "ERROR: SSH dual-listen rollback failed (${RB_REASON}); snapshot preserved at ${SNAP_DIR}" >&2
-            echo "DZ_SSH_ROLLBACK_FAILED=${SNAP_DIR}" >&2
             return 1
           fi
         }
@@ -1170,209 +1973,609 @@ public enum HardeningScripts {
 
         \(Self.ufwAuditShellFunctions)
 
+        abort_dual_precheck() {
+          trap - ERR
+          if [ "$REUSING_SNAP" -eq 0 ]; then
+            dz_clear_active_snap_pointer "$MIG_ID"
+            rm -rf "$SNAP_DIR" 2>/dev/null || true
+          fi
+          exit 1
+        }
+
         # Ensure new port is not blocked by an existing UFW policy and allow it before dual-listen
         if command -v ufw >/dev/null 2>&1; then
           if ! UFW_STATUS_RAW=$(ufw status 2>&1); then
             echo "ERROR: Failed to read UFW status: ${UFW_STATUS_RAW}" >&2
             echo "DZ_UFW_STATUS_READ_FAILED=1" >&2
             echo "DZ_SSH_PRECHECK_ABORTED=1" >&2
-            trap - ERR
-            rm -rf "$SNAP_DIR" 2>/dev/null || true
-            exit 1
+            abort_dual_precheck
           fi
-          if printf '%s\\n' "$UFW_STATUS_RAW" | grep -qi "Status: active"; then
+          if grep -qi "Status: active" <<< "$UFW_STATUS_RAW"; then
             if ! CURRENT_UFW=$(ufw status numbered); then
               echo "ERROR: Failed to read numbered UFW rules" >&2
               echo "DZ_UFW_STATUS_READ_FAILED=1" >&2
               echo "DZ_SSH_PRECHECK_ABORTED=1" >&2
-              trap - ERR
-              rm -rf "$SNAP_DIR" 2>/dev/null || true
-              exit 1
+              abort_dual_precheck
             fi
             if ! load_ufw_unified_rules numbered "$CURRENT_UFW" || ! check_ufw_unified_policy "${NEW_PORT}" "tcp" 0; then
               echo "DZ_SSH_PRECHECK_ABORTED=1" >&2
-              trap - ERR
-              rm -rf "$SNAP_DIR" 2>/dev/null || true
-              exit 1
+              abort_dual_precheck
             fi
             if [ "$UFW_PORT_ALREADY_ALLOWED" -ne 1 ]; then
               if ! check_ufw_unified_no_exact_deny "${NEW_PORT}" "tcp"; then
                 echo "DZ_SSH_PRECHECK_ABORTED=1" >&2
-                trap - ERR
-                rm -rf "$SNAP_DIR" 2>/dev/null || true
-                exit 1
+                abort_dual_precheck
               fi
               UFW_ADDED=1
+              dz_write_ssh_snap_meta
               ufw limit "${NEW_PORT}/tcp" comment "SSH Rate Limit"
             fi
           fi
         fi
 
-        # 1. Configure sshd to listen on BOTH oldPort and newPort temporarily
-        mkdir -p /etc/ssh/sshd_config.d
-        if [ -f /etc/ssh/sshd_config ]; then
-          [ -f /etc/ssh/sshd_config.deployzap.bak ] || cp /etc/ssh/sshd_config /etc/ssh/sshd_config.deployzap.bak
-          sed -i -E 's/^[[:space:]]*Port[[:space:]]+/#Port /g' /etc/ssh/sshd_config
-        fi
-        for f in /etc/ssh/sshd_config.d/*.conf; do
-          [ -e "$f" ] || continue
-          [ "$f" = "/etc/ssh/sshd_config.d/99-deployzap-port.conf" ] && continue
-          sed -i -E 's/^[[:space:]]*Port[[:space:]]+/#Port /g' "$f" || true
-        done
-        printf 'Port %s\\nPort %s\\n' "$OLD_PORT" "$NEW_PORT" > /etc/ssh/sshd_config.d/99-deployzap-port.conf
-
-        sshd -t
-
-        # 2. Ubuntu 24.04 / 26.04 uses systemd ssh.socket activation by default
-        if [ "$USE_SSH_SOCKET" -eq 1 ]; then
-          mkdir -p /etc/systemd/system/ssh.socket.d
-          cat > /etc/systemd/system/ssh.socket.d/override.conf <<EOF
-        [Socket]
-        ListenStream=
-        ListenStream=0.0.0.0:${OLD_PORT}
-        ListenStream=[::]:${OLD_PORT}
-        ListenStream=0.0.0.0:${NEW_PORT}
-        ListenStream=[::]:${NEW_PORT}
-        EOF
-          systemctl daemon-reload
-          systemctl restart ssh.socket
-          systemctl restart ssh.service || true
-        else
-          systemctl restart ssh.service 2>/dev/null || systemctl restart sshd.service 2>/dev/null || service ssh restart
-        fi
+        # 1. Configure sshd to listen on BOTH oldPort and newPort temporarily & 2. Restart ssh.socket / sshd (IPv4-only)
+        \(Self.sshCommentExistingPortsShellBlock)
+        \(Self.sshApplyPortsAndRestartShellBlock(portVars: ["OLD_PORT", "NEW_PORT"], socketCondition: #"[ "$USE_SSH_SOCKET" -eq 1 ]"#))
 
         sleep 1
-        if ! ss -H -tln 2>/dev/null | grep -Eq ":${OLD_PORT}([[:space:]]|$)"; then
+        if ! dz_ss_snapshot; then
+          rollback_dual_listen || true
+          exit 1
+        fi
+        if ! dz_ss_has_port "${OLD_PORT}"; then
           echo "ERROR: sshd lost old port ${OLD_PORT}" >&2
           rollback_dual_listen || true
           exit 1
         fi
-        if ! ss -H -tln 2>/dev/null | grep -Eq ":${NEW_PORT}([[:space:]]|$)"; then
+        if ! dz_ss_has_port "${NEW_PORT}"; then
           echo "ERROR: sshd is not listening on port ${NEW_PORT}" >&2
           rollback_dual_listen || true
           exit 1
         fi
         trap - ERR
-        rm -rf "$SNAP_DIR"
+        echo "DZ_SSH_SNAP_DIR=${SNAP_DIR}"
         echo "DZ_SSH_DUAL_LISTENING=${OLD_PORT},${NEW_PORT}"
         """
     }
 
-    /// Probes whether the VPS SSH daemon is still dual-listening on `oldPort` (e.g., if interrupted
-    /// between `buildSSHPortDualListenScript` and `buildSSHPortFinalizeScript`).
-    public static func buildSSHPortDualListenProbeScript(oldPort: Int) -> String {
-        """
-        echo DZ_OK
+    public enum SSHMigrationProbeState: Equatable, Sendable {
+        case completed
+        case active(phase: String, oldPortOpen: Bool, watchdogArmed: Bool)
+        case error(reason: String)
+    }
+
+    /// Strictly parses `buildSSHPortDualListenProbeScript` stdout, distinguishing verified completion,
+    /// an active migration/snapshot requiring finalize/confirm, and any read/corruption/legacy/unknown error.
+    public static func parseSSHMigrationProbeOutput(_ output: String) -> SSHMigrationProbeState {
+        var markers: [String: String] = [:]
+        var hasDZOK = false
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            if line == "DZ_OK" {
+                hasDZOK = true
+                continue
+            }
+            if let eq = line.firstIndex(of: "=") {
+                let key = String(line[..<eq])
+                let val = String(line[line.index(after: eq)...])
+                if key.hasPrefix("DZ_") {
+                    markers[key] = val
+                }
+            }
+        }
+
+        let migState = markers["DZ_SSH_MIG_STATE"]
+        let migPhase = markers["DZ_SSH_MIG_PHASE"] ?? ""
+        let readError = markers["DZ_SSH_READ_ERROR"] == "1"
+        let readReason = markers["DZ_SSH_READ_ERROR_REASON"] ?? ""
+        let legacyMig = markers["DZ_SSH_LEGACY_MIGRATION"] == "1"
+        let wdArmed = markers["DZ_SSH_WATCHDOG_ARMED"] == "1"
+        let oldOpenRaw = markers["DZ_OLD_SSH_PORT_OPEN"]
+
+        if readError
+            || migState == "error"
+            || legacyMig
+            || migPhase == "orphan_armed"
+            || migPhase == "orphan"
+            || migPhase == "state_error"
+            || migPhase == "lock_error" {
+            let reason: String
+            if legacyMig {
+                reason = "Legacy or orphaned SSH migration watchdog detected; resolve before retrying"
+            } else if migPhase == "orphan_armed" || migPhase == "orphan" {
+                reason = "Orphaned SSH migration snapshot detected without valid active pointer; resolve before retrying"
+            } else if !readReason.isEmpty {
+                reason = "Failed to verify SSH migration state (\(readReason)); resolve before retrying"
+            } else {
+                reason = "Unknown or corrupted SSH migration state detected; resolve before retrying"
+            }
+            return .error(reason: reason)
+        }
+
+        // Fail closed: a truncated or partial probe reply must never drive finalize/confirm.
+        let isFlag: (String?) -> Bool = { $0 == "0" || $0 == "1" }
+        guard hasDZOK,
+              isFlag(oldOpenRaw),
+              isFlag(markers["DZ_SSH_WATCHDOG_ARMED"]),
+              isFlag(markers["DZ_SSH_LEGACY_MIGRATION"]),
+              markers["DZ_SSH_READ_ERROR"] == "0",
+              markers["DZ_SSH_MIG_PHASE"] != nil,
+              migState == "active" || migState == "completed" else {
+            return .error(reason: "Incomplete SSH migration probe output; resolve before retrying")
+        }
+
+        let oldPortOpen = oldOpenRaw == "1"
+        if migState == "active" {
+            let isActivePhase = (migPhase == "dual_listen" || migPhase == "finalizing" || migPhase == "awaiting_confirm")
+            let effectivePhase = isActivePhase ? migPhase : (oldPortOpen ? "dual_listen" : "awaiting_confirm")
+            return .active(phase: effectivePhase, oldPortOpen: oldPortOpen, watchdogArmed: wdArmed)
+        }
+
+        if !oldPortOpen && !wdArmed {
+            return .completed
+        }
+
+        return .error(reason: "SSH migration probe did not confirm a clean completed state")
+    }
+
+    /// Probes SSH migration state under the root-only migration lock (`dz_ssh_acquire_lock`),
+    /// explicitly distinguishing `DZ_SSH_MIG_STATE=completed`, `active`, and `error` (corrupt `active` pointer,
+    /// orphan snapshots, legacy/stray watchdog units, port mismatch, or `ss`/config/systemd read errors).
+    public static func buildSSHPortDualListenProbeScript(oldPort: Int, newPort: Int? = nil) -> String {
+        let reqNewPort = newPort.map(String.init) ?? ""
+        return """
+        set -euo pipefail
+        OLD_PORT=\(oldPort)
+        REQ_NEW_PORT=\(shellQuote(reqNewPort))
+        \(Self.sshSnapshotAndWatchdogHelpers)
+
+        if ! dz_ssh_acquire_lock; then
+          echo "DZ_SSH_MIG_STATE=error"
+          echo "DZ_SSH_MIG_PHASE=lock_error"
+          echo "DZ_SSH_WATCHDOG_ARMED=0"
+          echo "DZ_SSH_LEGACY_MIGRATION=0"
+          echo "DZ_SSH_READ_ERROR=1"
+          echo "DZ_SSH_READ_ERROR_REASON=lock_acquire_failed"
+          exit 1
+        fi
+        trap dz_ssh_release_lock EXIT
+
         OLD_OPEN=0
-        if ss -H -tln 2>/dev/null | grep -Eq ':\(oldPort)([[:space:]]|$)'; then OLD_OPEN=1; fi
-        if [ -f /etc/ssh/sshd_config.d/99-deployzap-port.conf ] && grep -Eq '^[[:space:]]*Port[[:space:]]+\(oldPort)([[:space:]]|$)' /etc/ssh/sshd_config.d/99-deployzap-port.conf; then OLD_OPEN=1; fi
-        if [ -f /etc/systemd/system/ssh.socket.d/override.conf ] && grep -Eq 'ListenStream=.*:\(oldPort)([[:space:]]|$)' /etc/systemd/system/ssh.socket.d/override.conf; then OLD_OPEN=1; fi
+        READ_ERR=0
+        READ_REASON=""
+        add_read_err() {
+          READ_ERR=1
+          READ_REASON="${READ_REASON:+$READ_REASON;}$1"
+        }
+
+        if ! SS_OUT=$(ss -H -tln 2>/dev/null); then
+          add_read_err "ss_read_failed"
+        elif grep -Eq ":${OLD_PORT}([[:space:]]|$)" <<< "$SS_OUT"; then
+          OLD_OPEN=1
+        fi
+        if [ -e /etc/ssh/sshd_config.d/99-deployzap-port.conf ]; then
+          if ! PORT_CONF_OUT=$(cat /etc/ssh/sshd_config.d/99-deployzap-port.conf 2>/dev/null); then
+            add_read_err "sshd_port_conf_read_failed"
+          elif grep -Eq "^[[:space:]]*Port[[:space:]]+${OLD_PORT}([[:space:]]|$)" <<< "$PORT_CONF_OUT"; then
+            OLD_OPEN=1
+          fi
+        fi
+        if [ -e /etc/systemd/system/ssh.socket.d/override.conf ]; then
+          if ! OVERRIDE_OUT=$(cat /etc/systemd/system/ssh.socket.d/override.conf 2>/dev/null); then
+            add_read_err "socket_override_read_failed"
+          elif grep -Eq "ListenStream=(.*:)?${OLD_PORT}([[:space:]]|$)" <<< "$OVERRIDE_OUT"; then
+            OLD_OPEN=1
+          fi
+        fi
+
+        MIG_STATE="error"
+        MIG_PHASE="none"
+        WD_ARMED=0
+        LEGACY_MIG=0
+        ACTIVE_VALID=0
+        ACTIVE_SNAP_DIR=""
+
+        if [ -e /tmp/dz-ssh-active-snap ] || [ -L /tmp/dz-ssh-active-snap ]; then
+          LEGACY_MIG=1
+        fi
+
+        if [ -e "$DZ_SSH_STATE_ROOT/active" ] || [ -L "$DZ_SSH_STATE_ROOT/active" ]; then
+          if [ ! -f "$DZ_SSH_STATE_ROOT/active" ] || [ -L "$DZ_SSH_STATE_ROOT/active" ]; then
+            add_read_err "invalid_active_pointer"
+          elif ! RAW_ACTIVE=$(cat "$DZ_SSH_STATE_ROOT/active" 2>/dev/null); then
+            add_read_err "active_read_failed"
+          else
+            ACTIVE_ID=$(printf '%s' "$RAW_ACTIVE" | tr -d '\\r\\n')
+            if ! grep -Eq '^snap\\.[A-Za-z0-9]+$' <<< "$ACTIVE_ID"; then
+              add_read_err "corrupt_active_id"
+            else
+              CAND_DIR="${DZ_SSH_STATE_ROOT}/${ACTIVE_ID}"
+              if [ ! -d "$CAND_DIR" ] || [ -L "$CAND_DIR" ] || [ ! -f "$CAND_DIR/meta.env" ] || [ -L "$CAND_DIR/meta.env" ] || [ ! -x "$CAND_DIR/restore.sh" ] || [ -L "$CAND_DIR/restore.sh" ]; then
+                add_read_err "corrupt_active_snapshot"
+              elif ! META_CONTENT=$(cat "$CAND_DIR/meta.env" 2>/dev/null); then
+                add_read_err "meta_read_failed"
+              else
+                SNAP_PHASE=$(grep -E '^PHASE=' <<< "$META_CONTENT" | tail -n1 | cut -d'=' -f2- || true)
+                SNAP_OLD=$(grep -E '^OLD_PORT=' <<< "$META_CONTENT" | tail -n1 | cut -d'=' -f2- || true)
+                SNAP_NEW=$(grep -E '^NEW_PORT=' <<< "$META_CONTENT" | tail -n1 | cut -d'=' -f2- || true)
+                case "$SNAP_PHASE" in
+                  dual_listen|finalizing|awaiting_confirm)
+                    ACTIVE_VALID=1
+                    ACTIVE_SNAP_DIR="$CAND_DIR"
+                    MIG_PHASE="$SNAP_PHASE"
+                    ;;
+                  confirmed|rolled_back)
+                    add_read_err "uncleaned_terminal_snapshot"
+                    ;;
+                  *)
+                    add_read_err "invalid_snap_phase"
+                    ;;
+                esac
+                if [ "$ACTIVE_VALID" -eq 1 ]; then
+                  if [ "$SNAP_OLD" != "$OLD_PORT" ]; then
+                    add_read_err "snap_old_port_mismatch"
+                  fi
+                  if [ -n "$REQ_NEW_PORT" ] && [ "$SNAP_NEW" != "$REQ_NEW_PORT" ]; then
+                    add_read_err "snap_new_port_mismatch"
+                  fi
+                  [ -f "$CAND_DIR/watchdog.armed" ] && WD_ARMED=1
+                fi
+              fi
+            fi
+          fi
+        fi
+
+        # Unconditionally inspect ALL snap.* entries so a corrupt active file never hides an orphan/armed snapshot.
+        ORPHAN_SNAP=0
+        ORPHAN_ARMED=0
+        for _od in "$DZ_SSH_STATE_ROOT"/snap.*; do
+          [ -e "$_od" ] || [ -L "$_od" ] || continue
+          if [ "$ACTIVE_VALID" -eq 1 ] && [ "$_od" = "$ACTIVE_SNAP_DIR" ]; then
+            continue
+          fi
+          ORPHAN_SNAP=1
+          if [ -d "$_od" ] && [ ! -L "$_od" ] && [ -f "$_od/watchdog.armed" ]; then
+            ORPHAN_ARMED=1
+            WD_ARMED=1
+          fi
+        done
+
+        EXPECTED_WD_UNIT=""
+        if [ "$ACTIVE_VALID" -eq 1 ] && [ -f "$ACTIVE_SNAP_DIR/watchdog.unit" ] && [ ! -L "$ACTIVE_SNAP_DIR/watchdog.unit" ]; then
+          EXPECTED_WD_UNIT=$(tr -d '\\r\\n' < "$ACTIVE_SNAP_DIR/watchdog.unit" 2>/dev/null || true)
+        fi
+        if command -v systemctl >/dev/null 2>&1; then
+          if WD_UNITS_OUT=$(systemctl list-units --plain --all --no-legend 'deployzap-ssh-wd-*' 2>/dev/null); then
+            while IFS= read -r _uline; do
+              [ -n "$_uline" ] || continue
+              _uname=$(awk '{for(i=1;i<=NF;i++) if ($i ~ /^deployzap-ssh-wd-/) { print $i; exit }}' <<< "$_uline")
+              [ -n "$_uname" ] || continue
+              case "$_uname" in
+                deployzap-ssh-wd-*)
+                  if [ -n "$EXPECTED_WD_UNIT" ] && { [ "$_uname" = "${EXPECTED_WD_UNIT}.timer" ] || [ "$_uname" = "${EXPECTED_WD_UNIT}.service" ] || [ "$_uname" = "$EXPECTED_WD_UNIT" ]; }; then
+                    WD_ARMED=1
+                  else
+                    LEGACY_MIG=1
+                    WD_ARMED=1
+                  fi
+                  ;;
+              esac
+            done <<< "$WD_UNITS_OUT"
+          elif [ -d /run/systemd/system ]; then
+            add_read_err "systemctl_units_read_failed"
+          fi
+        fi
+
+        if [ -e "$DZ_SSH_STATE_ROOT/last_confirmed" ] || [ -L "$DZ_SSH_STATE_ROOT/last_confirmed" ]; then
+          if [ ! -f "$DZ_SSH_STATE_ROOT/last_confirmed" ] || [ -L "$DZ_SSH_STATE_ROOT/last_confirmed" ]; then
+            add_read_err "invalid_last_confirmed"
+          elif ! LAST_CONF_RAW=$(cat "$DZ_SSH_STATE_ROOT/last_confirmed" 2>/dev/null); then
+            add_read_err "last_confirmed_read_failed"
+          else
+            LAST_CONF=$(printf '%s' "$LAST_CONF_RAW" | tr -d '\\r\\n')
+          fi
+        else
+          LAST_CONF=""
+        fi
+
+        if [ "$ORPHAN_ARMED" -eq 1 ]; then
+          MIG_STATE="error"
+          MIG_PHASE="orphan_armed"
+        elif [ "$ORPHAN_SNAP" -eq 1 ]; then
+          MIG_STATE="error"
+          MIG_PHASE="orphan"
+        elif [ "$READ_ERR" -eq 1 ]; then
+          MIG_STATE="error"
+          MIG_PHASE="state_error"
+        elif [ "$LEGACY_MIG" -eq 1 ]; then
+          MIG_STATE="error"
+          MIG_PHASE="legacy"
+        elif [ "$ACTIVE_VALID" -eq 1 ]; then
+          MIG_STATE="active"
+        elif [ "$OLD_OPEN" -eq 1 ]; then
+          MIG_STATE="active"
+          MIG_PHASE="dual_listen"
+        else
+          MIG_STATE="completed"
+          if [ -n "$LAST_CONF" ] && { { [ -n "$REQ_NEW_PORT" ] && [ "$LAST_CONF" = "${OLD_PORT}:${REQ_NEW_PORT}" ]; } || { [ -z "$REQ_NEW_PORT" ] && [ "${LAST_CONF%%:*}" = "$OLD_PORT" ]; }; }; then
+            MIG_PHASE="confirmed"
+          else
+            MIG_PHASE="none"
+          fi
+        fi
+
+        echo "DZ_OK"
         echo "DZ_OLD_SSH_PORT_OPEN=${OLD_OPEN}"
+        echo "DZ_SSH_MIG_STATE=${MIG_STATE}"
+        echo "DZ_SSH_MIG_PHASE=${MIG_PHASE}"
+        echo "DZ_SSH_WATCHDOG_ARMED=${WD_ARMED}"
+        echo "DZ_SSH_LEGACY_MIGRATION=${LEGACY_MIG}"
+        echo "DZ_SSH_READ_ERROR=${READ_ERR}"
+        if [ -n "$READ_REASON" ]; then
+          echo "DZ_SSH_READ_ERROR_REASON=${READ_REASON}"
+        fi
         """
     }
 
     /// Phase 2 of safe two-phase SSH port migration (called AFTER Mac authenticates on `newPort`):
-    /// closes the old port so SSH listens exclusively on `newPort`, and prunes the old port's UFW rule if provided.
-    public static func buildSSHPortFinalizeScript(newPort: Int, oldPort: Int? = nil) -> String {
+    /// acquires the root-only migration lock, verifies port pair & phase match, arms a server-side auto-rollback
+    /// watchdog with `--timer-property=AccuracySec=1s`, switches SSH to `newPort` only with coordinated
+    /// `ssh.socket`/`ssh.service` restart, and either leaves `PHASE=awaiting_confirm` or finalizes immediately.
+    public static func buildSSHPortFinalizeScript(
+        newPort: Int,
+        oldPort: Int? = nil,
+        watchdogSeconds: Int = 45,
+        pruneOldPortUFW: Bool = true
+    ) -> String {
         var script = """
         set -euo pipefail
-        NEW_PORT=\(newPort)
+        REQ_NEW_PORT=\(newPort)
+        REQ_OLD_PORT=\(oldPort.map(String.init) ?? "")
+        NEW_PORT="$REQ_NEW_PORT"
+        OLD_PORT="$REQ_OLD_PORT"
+        WATCHDOG_SECONDS=\(max(0, watchdogSeconds))
+        \(Self.sshSnapshotAndWatchdogHelpers)
 
-        mkdir -p /etc/ssh/sshd_config.d
-        if [ -f /etc/ssh/sshd_config ]; then
-          [ -f /etc/ssh/sshd_config.deployzap.bak ] || cp /etc/ssh/sshd_config /etc/ssh/sshd_config.deployzap.bak
-          sed -i -E 's/^[[:space:]]*Port[[:space:]]+/#Port /g' /etc/ssh/sshd_config
-        fi
-        for f in /etc/ssh/sshd_config.d/*.conf; do
-          [ -e "$f" ] || continue
-          [ "$f" = "/etc/ssh/sshd_config.d/99-deployzap-port.conf" ] && continue
-          sed -i -E 's/^[[:space:]]*Port[[:space:]]+/#Port /g' "$f" || true
-        done
-        printf 'Port %s\\n' "$NEW_PORT" > /etc/ssh/sshd_config.d/99-deployzap-port.conf
+        dz_ssh_acquire_lock
+        trap dz_ssh_release_lock EXIT
 
-        sshd -t
-
+        USE_SSH_SOCKET=0
         if systemctl list-unit-files ssh.socket >/dev/null 2>&1 && (systemctl is-active --quiet ssh.socket || systemctl is-enabled --quiet ssh.socket); then
-          mkdir -p /etc/systemd/system/ssh.socket.d
-          cat > /etc/systemd/system/ssh.socket.d/override.conf <<EOF
-        [Socket]
-        ListenStream=
-        ListenStream=0.0.0.0:${NEW_PORT}
-        ListenStream=[::]:${NEW_PORT}
-        EOF
-          systemctl daemon-reload
-          systemctl restart ssh.socket
-          systemctl restart ssh.service || true
-        else
-          systemctl restart ssh.service 2>/dev/null || systemctl restart sshd.service 2>/dev/null || service ssh restart
+          USE_SSH_SOCKET=1
         fi
+
+        SNAP_DIR=""
+        MIG_ID=""
+        if dz_load_active_ssh_snap; then
+          SNAP_PHASE=$(dz_read_snap_field "$SNAP_DIR" PHASE)
+          SNAP_OLD=$(dz_read_snap_field "$SNAP_DIR" OLD_PORT)
+          SNAP_NEW=$(dz_read_snap_field "$SNAP_DIR" NEW_PORT)
+          if [ "$SNAP_NEW" != "$REQ_NEW_PORT" ]; then
+            echo "ERROR: active SSH migration targets port ${SNAP_NEW}, expected ${REQ_NEW_PORT}" >&2
+            exit 1
+          fi
+          if [ -n "$REQ_OLD_PORT" ] && [ -n "$SNAP_OLD" ] && [ "$SNAP_OLD" != "$REQ_OLD_PORT" ]; then
+            echo "ERROR: active SSH migration old port ${SNAP_OLD} does not match expected ${REQ_OLD_PORT}" >&2
+            exit 1
+          fi
+          if [ "$SNAP_PHASE" != "dual_listen" ] && [ "$SNAP_PHASE" != "finalizing" ]; then
+            echo "ERROR: cannot finalize SSH migration from phase '${SNAP_PHASE:-unknown}'" >&2
+            exit 1
+          fi
+          OLD_PORT="$SNAP_OLD"
+          NEW_PORT="$REQ_NEW_PORT"
+          USE_SSH_SOCKET=$(dz_read_snap_field "$SNAP_DIR" USE_SSH_SOCKET)
+          [ -n "$USE_SSH_SOCKET" ] || USE_SSH_SOCKET=0
+          HAD_SSHD_CONFIG=$(dz_read_snap_field "$SNAP_DIR" HAD_SSHD_CONFIG)
+          HAD_DZ_PORT_CONF=$(dz_read_snap_field "$SNAP_DIR" HAD_DZ_PORT_CONF)
+          HAD_SOCKET_OVERRIDE=$(dz_read_snap_field "$SNAP_DIR" HAD_SOCKET_OVERRIDE)
+          UFW_ADDED=$(dz_read_snap_field "$SNAP_DIR" UFW_ADDED)
+          [ -n "$UFW_ADDED" ] || UFW_ADDED=0
+        else
+          if dz_has_legacy_ssh_migration || dz_has_any_orphan_snap_dir; then
+            echo "ERROR: legacy or orphan SSH migration snapshot exists without active pointer; refusing finalize" >&2
+            exit 1
+          fi
+        fi
+
+        if [ -z "$SNAP_DIR" ] && [ -n "$OLD_PORT" ] && [ "$OLD_PORT" != "$NEW_PORT" ]; then
+          UFW_ADDED=0
+          PHASE="finalizing"
+          dz_create_ssh_snapshot
+        elif [ -n "$SNAP_DIR" ]; then
+          PHASE="finalizing"
+          dz_write_ssh_snap_meta
+        fi
+
+        if [ -n "$SNAP_DIR" ] && [ -x "$SNAP_DIR/restore.sh" ] && [ "$WATCHDOG_SECONDS" -gt 0 ]; then
+          OLD_WD_UNIT=""
+          OLD_WD_PID=""
+          HAD_PREV_WD=0
+          if [ -f "$SNAP_DIR/watchdog.unit" ] && [ ! -L "$SNAP_DIR/watchdog.unit" ]; then
+            OLD_WD_UNIT=$(tr -d '\\r\\n' < "$SNAP_DIR/watchdog.unit" 2>/dev/null || true)
+            [ -n "$OLD_WD_UNIT" ] && HAD_PREV_WD=1
+          fi
+          if [ -f "$SNAP_DIR/watchdog.pid" ] && [ ! -L "$SNAP_DIR/watchdog.pid" ]; then
+            OLD_WD_PID=$(tr -d '\\r\\n' < "$SNAP_DIR/watchdog.pid" 2>/dev/null || true)
+            [ -n "$OLD_WD_PID" ] && HAD_PREV_WD=1
+          fi
+          [ -f "$SNAP_DIR/watchdog.armed" ] && HAD_PREV_WD=1
+
+          dz_write_state_file "$SNAP_DIR/watchdog.armed" "1"
+          WD_SH_TMP=$(mktemp "$SNAP_DIR/.watchdog.sh.tmp.XXXXXX")
+          cat > "$WD_SH_TMP" <<'DZ_WD_EOF'
+        #!/usr/bin/env bash
+        set +e
+        unset DZ_SSH_LOCK_HELD DZ_SSH_CALLER_LOCK_HELD
+        exec 9>&- 2>/dev/null || true
+        SNAP_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+        WAIT_SEC="${1:-45}"
+        SLEEP_PID=""
+        trap '[ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" >/dev/null 2>&1 || true; exit 0' TERM INT
+        [ -f "$SNAP_DIR/watchdog.armed" ] || exit 0
+        if [ "$WAIT_SEC" -gt 0 ] 2>/dev/null; then
+          sleep "$WAIT_SEC" &
+          SLEEP_PID=$!
+          [ -f "$SNAP_DIR/watchdog.armed" ] || { kill "$SLEEP_PID" >/dev/null 2>&1 || true; exit 0; }
+          wait "$SLEEP_PID" 2>/dev/null || true
+        fi
+        [ -f "$SNAP_DIR/watchdog.armed" ] || exit 0
+        exec /bin/bash "$SNAP_DIR/restore.sh" >/dev/null 2>&1
+        DZ_WD_EOF
+          chmod 700 "$WD_SH_TMP"
+          mv -f "$WD_SH_TMP" "$SNAP_DIR/watchdog.sh"
+
+          WD_ARMED_OK=0
+          NEW_WD_UNIT=""
+          NEW_WD_PID=""
+          if command -v systemd-run >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+            WD_UNIT="deployzap-ssh-wd-$$-$(date +%s)-${RANDOM}"
+            if systemd-run --quiet --unit="$WD_UNIT" --on-active="${WATCHDOG_SECONDS}s" --timer-property=AccuracySec=1s /bin/bash "$SNAP_DIR/watchdog.sh" 0 >/dev/null 2>&1 </dev/null; then
+              NEW_WD_UNIT="$WD_UNIT"
+              WD_ARMED_OK=1
+            fi
+          fi
+          if [ "$WD_ARMED_OK" -eq 0 ]; then
+            nohup /bin/bash "$SNAP_DIR/watchdog.sh" "$WATCHDOG_SECONDS" >/dev/null 2>&1 </dev/null 9>&- &
+            WD_PID=$!
+            if [ -n "$WD_PID" ] && (kill -0 "$WD_PID" 2>/dev/null || [ ! -f "$SNAP_DIR/watchdog.armed" ]); then
+              NEW_WD_PID="$WD_PID"
+              WD_ARMED_OK=1
+            fi
+          fi
+          if [ "$WD_ARMED_OK" -ne 1 ]; then
+            echo "ERROR: failed to arm SSH rollback watchdog before closing old port" >&2
+            if [ "$HAD_PREV_WD" -eq 0 ]; then
+              rm -f "$SNAP_DIR/watchdog.armed" 2>/dev/null || true
+            fi
+            exit 1
+          fi
+
+          cancel_new_wd() {
+            if [ -n "$NEW_WD_UNIT" ] && command -v systemctl >/dev/null 2>&1; then
+              systemctl stop "${NEW_WD_UNIT}.timer" "${NEW_WD_UNIT}.service" "$NEW_WD_UNIT" >/dev/null 2>&1 || true
+              systemctl reset-failed "${NEW_WD_UNIT}.timer" "${NEW_WD_UNIT}.service" "$NEW_WD_UNIT" >/dev/null 2>&1 || true
+            fi
+            if [ -n "$NEW_WD_PID" ]; then
+              kill -TERM "$NEW_WD_PID" >/dev/null 2>&1 || true
+              sleep 0.1
+              kill -KILL "$NEW_WD_PID" >/dev/null 2>&1 || true
+            fi
+          }
+
+          # Guaranteed replacement of any prior watchdog (e.g. repeated finalize from phase=finalizing)
+          if [ -n "$OLD_WD_UNIT" ] && [ "$OLD_WD_UNIT" != "$NEW_WD_UNIT" ]; then
+            if ! command -v systemctl >/dev/null 2>&1; then
+              echo "ERROR: systemctl unavailable to replace previous SSH watchdog unit ${OLD_WD_UNIT}" >&2
+              cancel_new_wd
+              exit 1
+            fi
+            systemctl stop "${OLD_WD_UNIT}.timer" "${OLD_WD_UNIT}.service" "$OLD_WD_UNIT" >/dev/null 2>&1 || true
+            systemctl reset-failed "${OLD_WD_UNIT}.timer" "${OLD_WD_UNIT}.service" "$OLD_WD_UNIT" >/dev/null 2>&1 || true
+            if ! OLD_WD_CHECK=$(systemctl list-units --plain --all --no-legend "${OLD_WD_UNIT}*" 2>/dev/null) \
+               || awk -v u="$OLD_WD_UNIT" '{for(i=1;i<=NF;i++) if ($i==u || $i==u".timer" || $i==u".service") {found=1; exit 0}} END {exit(found ? 0 : 1)}' <<< "$OLD_WD_CHECK"; then
+              echo "ERROR: failed to replace previous SSH watchdog unit ${OLD_WD_UNIT}" >&2
+              cancel_new_wd
+              exit 1
+            fi
+          fi
+          if [ -n "$OLD_WD_PID" ] && [ "$OLD_WD_PID" != "$NEW_WD_PID" ]; then
+            if kill -0 "$OLD_WD_PID" 2>/dev/null; then
+              OLD_WD_CMD=""
+              if command -v ps >/dev/null 2>&1; then
+                OLD_WD_CMD=$(ps -p "$OLD_WD_PID" -o args= 2>/dev/null || true)
+              fi
+              if [ -z "$OLD_WD_CMD" ] || [[ "$OLD_WD_CMD" == *watchdog.sh* ]] || [[ "$OLD_WD_CMD" == *"$SNAP_DIR"* ]]; then
+                kill -TERM "$OLD_WD_PID" >/dev/null 2>&1 || true
+                _kw=0
+                while [ "$_kw" -lt 10 ] && kill -0 "$OLD_WD_PID" 2>/dev/null; do
+                  sleep 0.1
+                  _kw=$((_kw + 1))
+                done
+                if kill -0 "$OLD_WD_PID" 2>/dev/null; then
+                  kill -KILL "$OLD_WD_PID" >/dev/null 2>&1 || true
+                  _kw=0
+                  while [ "$_kw" -lt 5 ] && kill -0 "$OLD_WD_PID" 2>/dev/null; do
+                    sleep 0.1
+                    _kw=$((_kw + 1))
+                  done
+                fi
+                if kill -0 "$OLD_WD_PID" 2>/dev/null; then
+                  echo "ERROR: failed to stop previous SSH watchdog pid ${OLD_WD_PID}" >&2
+                  cancel_new_wd
+                  exit 1
+                fi
+              fi
+            fi
+          fi
+
+          if [ -n "$NEW_WD_UNIT" ]; then
+            dz_write_state_file "$SNAP_DIR/watchdog.unit" "$NEW_WD_UNIT"
+            rm -f "$SNAP_DIR/watchdog.pid" 2>/dev/null || true
+          elif [ -n "$NEW_WD_PID" ]; then
+            dz_write_state_file "$SNAP_DIR/watchdog.pid" "$NEW_WD_PID"
+            rm -f "$SNAP_DIR/watchdog.unit" 2>/dev/null || true
+          fi
+        fi
+
+        FINALIZE_RB_STARTED=0
+        rollback_finalize() {
+          if [ "${FINALIZE_RB_STARTED:-0}" -eq 1 ]; then
+            return 0
+          fi
+          FINALIZE_RB_STARTED=1
+          trap - ERR
+          set +e
+          if [ -n "$SNAP_DIR" ] && [ -x "$SNAP_DIR/restore.sh" ]; then
+            dz_disarm_ssh_watchdog "$SNAP_DIR"
+            if DZ_SSH_CALLER_LOCK_HELD=1 bash "$SNAP_DIR/restore.sh"; then
+              echo "DZ_SSH_FINALIZE_ROLLED_BACK=${OLD_PORT}" >&2
+            fi
+          fi
+          return 1
+        }
+        trap 'rollback_finalize || true; exit 1' ERR
+
+        \(Self.sshCommentExistingPortsShellBlock)
+        \(Self.sshApplyPortsAndRestartShellBlock(portVars: ["NEW_PORT"], socketCondition: #"[ "$USE_SSH_SOCKET" -eq 1 ]"#))
 
         sleep 1
-        ss -H -tln | grep -q ":${NEW_PORT} " || { echo "ERROR: sshd is not listening on port ${NEW_PORT}" >&2; exit 1; }
+        if ! dz_ss_snapshot; then
+          rollback_finalize || true
+          exit 1
+        fi
+        if ! dz_ss_has_port "${NEW_PORT}"; then
+          echo "ERROR: sshd is not listening on port ${NEW_PORT}" >&2
+          rollback_finalize || true
+          exit 1
+        fi
+        if [ -n "$OLD_PORT" ] && [ "$OLD_PORT" != "$NEW_PORT" ] && dz_ss_has_port "${OLD_PORT}"; then
+          echo "ERROR: sshd still listening on old port ${OLD_PORT}" >&2
+          rollback_finalize || true
+          exit 1
+        fi
+        trap - ERR
         """
 
-        if let oldPort, oldPort != newPort {
-            script += """
-
-            OLD_PORT=\(oldPort)
-            if command -v ufw >/dev/null 2>&1 && ufw status | grep -qi "Status: active"; then
-              if ! ss -H -tln 2>/dev/null | grep -Eq ":${OLD_PORT}([[:space:]]|$)"; then
-                \(Self.ufwAuditShellFunctions)
-                if ! PRE_UFW=$(ufw status numbered); then
-                  echo "ERROR: Failed to read numbered UFW rules before cleanup" >&2
-                  echo "DZ_UFW_STATUS_READ_FAILED=1" >&2
-                  exit 1
-                fi
-                load_ufw_unified_rules numbered "$PRE_UFW" || exit 1
-                check_ufw_unified_policy "${NEW_PORT}" "tcp" 0 || exit 1
-                if [ "$UFW_PORT_ALREADY_ALLOWED" -ne 1 ]; then
-                  check_ufw_unified_no_exact_deny "${NEW_PORT}" "tcp" || exit 1
-                  ufw limit "${NEW_PORT}/tcp" comment "SSH Rate Limit"
-                fi
-
-                ufw --force delete limit "${OLD_PORT}/tcp" 2>/dev/null || true
-                ufw --force delete allow "${OLD_PORT}/tcp" 2>/dev/null || true
-                ufw --force delete limit "${OLD_PORT}" 2>/dev/null || true
-                ufw --force delete allow "${OLD_PORT}" 2>/dev/null || true
-                while true; do
-                  NUM=$(ufw status numbered | awk '/^\\[[[:space:]]*[0-9]+\\][[:space:]]+\(oldPort)(\\/tcp)?([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)/ { sub(/^\\[[[:space:]]*/, ""); sub(/\\].*$/, ""); print }' | sort -rn | head -n1 || true)
-                  [ -n "$NUM" ] || break
-                  ufw --force delete "$NUM" >/dev/null 2>&1 || { echo "ERROR: failed to delete UFW rule #$NUM" >&2; exit 1; }
-                done
-                if [ "$OLD_PORT" -eq 22 ]; then
-                  if ! CUR_CLEAN_UFW=$(ufw status numbered); then
-                    echo "ERROR: Failed to read numbered UFW rules before OpenSSH cleanup" >&2
-                    echo "DZ_UFW_STATUS_READ_FAILED=1" >&2
-                    exit 1
-                  fi
-                  load_ufw_unified_rules numbered "$CUR_CLEAN_UFW" || exit 1
-                  DEL_OS_NUMS=$(list_deletable_openssh_rule_numbers "${NEW_PORT}" "" | sort -rn || true)
-                  if [ -n "$DEL_OS_NUMS" ]; then
-                    for NUM in $DEL_OS_NUMS; do
-                      ufw --force delete "$NUM" >/dev/null 2>&1 || { echo "ERROR: failed to delete UFW rule #$NUM" >&2; exit 1; }
-                    done
-                  fi
-                fi
-                ufw reload >/dev/null 2>&1 || true
-                if ! FINAL_UFW=$(ufw status numbered); then
-                  echo "ERROR: Failed to read final UFW rules after cleanup" >&2
-                  echo "DZ_UFW_STATUS_READ_FAILED=1" >&2
-                  exit 1
-                fi
-                if printf '%s\\n' "$FINAL_UFW" | grep -qE '^\\[[[:space:]]*[0-9]+\\][[:space:]]+\(oldPort)(\\/tcp)?([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)'; then
-                  echo "ERROR: stale SSH port \(oldPort)/tcp rule remains in UFW" >&2
-                  exit 1
-                fi
-                load_ufw_unified_rules numbered "$FINAL_UFW" || exit 1
-                if [ "$OLD_PORT" -eq 22 ]; then
-                  OS_FIN_AUDIT=$(audit_ufw_openssh_port22 "${NEW_PORT}" "")
-                  if [ "$OS_FIN_AUDIT" = "STALE_DELETABLE" ]; then
-                    echo "ERROR: stale OpenSSH rule remains in UFW" >&2
-                    exit 1
-                  fi
-                fi
-                check_ufw_unified_policy "${NEW_PORT}" "tcp" 1 || exit 1
-              fi
+        if pruneOldPortUFW {
+            script += "\n" + """
+            if [ -n "$SNAP_DIR" ]; then
+              PHASE="confirmed"
+              dz_write_ssh_snap_meta
+              dz_write_state_file "$DZ_SSH_STATE_ROOT/last_confirmed" "${OLD_PORT}:${NEW_PORT}"
+              dz_disarm_ssh_watchdog "$SNAP_DIR"
+              dz_clear_active_snap_pointer "$MIG_ID"
+              rm -rf "$SNAP_DIR"
+            fi
+            """
+            if let oldPort, oldPort != newPort {
+                script += "\n" + Self.ufwPruneOldPortShellBlock(oldPort: oldPort)
+            }
+        } else {
+            script += "\n" + """
+            if [ -n "$SNAP_DIR" ]; then
+              PHASE="awaiting_confirm"
+              dz_write_ssh_snap_meta
             fi
             """
         }
@@ -1384,39 +2587,178 @@ public enum HardeningScripts {
         return script
     }
 
-    /// Rollback script executed over `oldPort` if Mac fails to authenticate on `newPort`
-    /// (for example, when an upstream cloud firewall blocks `newPort`).
+    /// Phase 3 of safe SSH port migration: executed over a fresh strict SSH connection on `newPort`
+    /// after `buildSSHPortFinalizeScript(..., pruneOldPortUFW: false)`. Acquires the migration lock,
+    /// requires a proven `awaiting_confirm` snapshot (or matching `last_confirmed` on idempotent retry),
+    /// verifies active `newPort` listener, closed `oldPort` listener, AND UFW new-port policy BEFORE
+    /// disarming the watchdog and deleting the snapshot, then performs repeatable `oldPort` UFW cleanup.
+    public static func buildSSHPortConfirmScript(newPort: Int, oldPort: Int? = nil) -> String {
+        var script = """
+        set -euo pipefail
+        NEW_PORT=\(newPort)
+        OLD_PORT=\(oldPort.map(String.init) ?? "")
+        \(Self.sshSnapshotAndWatchdogHelpers)
+        \(Self.ufwAuditShellFunctions)
+
+        dz_ssh_acquire_lock
+        trap dz_ssh_release_lock EXIT
+
+        SNAP_DIR=""
+        MIG_ID=""
+        CHECK_OLD_PORT="$OLD_PORT"
+        CONFIRMED_PAIR=""
+        if dz_load_active_ssh_snap; then
+          SNAP_PHASE=$(dz_read_snap_field "$SNAP_DIR" PHASE)
+          SNAP_OLD=$(dz_read_snap_field "$SNAP_DIR" OLD_PORT)
+          SNAP_NEW=$(dz_read_snap_field "$SNAP_DIR" NEW_PORT)
+          if [ "$SNAP_NEW" != "$NEW_PORT" ]; then
+            echo "ERROR: active SSH migration targets port ${SNAP_NEW}, expected ${NEW_PORT}" >&2
+            exit 1
+          fi
+          if [ -n "$OLD_PORT" ] && [ -n "$SNAP_OLD" ] && [ "$SNAP_OLD" != "$OLD_PORT" ]; then
+            echo "ERROR: active SSH migration old port ${SNAP_OLD} does not match expected ${OLD_PORT}" >&2
+            exit 1
+          fi
+          if [ -z "$CHECK_OLD_PORT" ]; then
+            CHECK_OLD_PORT="$SNAP_OLD"
+          fi
+          if [ "$SNAP_PHASE" != "awaiting_confirm" ]; then
+            echo "ERROR: SSH migration phase is '${SNAP_PHASE:-unknown}', expected 'awaiting_confirm'" >&2
+            exit 1
+          fi
+          USE_SSH_SOCKET=$(dz_read_snap_field "$SNAP_DIR" USE_SSH_SOCKET)
+          HAD_SSHD_CONFIG=$(dz_read_snap_field "$SNAP_DIR" HAD_SSHD_CONFIG)
+          HAD_DZ_PORT_CONF=$(dz_read_snap_field "$SNAP_DIR" HAD_DZ_PORT_CONF)
+          HAD_SOCKET_OVERRIDE=$(dz_read_snap_field "$SNAP_DIR" HAD_SOCKET_OVERRIDE)
+          UFW_ADDED=$(dz_read_snap_field "$SNAP_DIR" UFW_ADDED)
+          OLD_PORT="${SNAP_OLD:-$CHECK_OLD_PORT}"
+          CONFIRMED_PAIR="${CHECK_OLD_PORT}:${NEW_PORT}"
+        else
+          if dz_has_any_orphan_snap_dir || dz_has_legacy_ssh_migration; then
+            echo "ERROR: orphan or legacy SSH migration snapshot exists without active pointer; refusing confirm" >&2
+            exit 1
+          fi
+          LAST_CONF=""
+          if [ -f "$DZ_SSH_STATE_ROOT/last_confirmed" ] && [ ! -L "$DZ_SSH_STATE_ROOT/last_confirmed" ]; then
+            LAST_CONF=$(tr -d '\\r\\n' < "$DZ_SSH_STATE_ROOT/last_confirmed" 2>/dev/null || true)
+          fi
+          EXPECTED_CONF="${CHECK_OLD_PORT}:${NEW_PORT}"
+          if [ -z "$LAST_CONF" ] || { [ "$LAST_CONF" != "$EXPECTED_CONF" ] && [ -n "$CHECK_OLD_PORT" -o "${LAST_CONF##*:}" != "$NEW_PORT" ]; }; then
+            echo "ERROR: no active awaiting_confirm SSH migration or prior confirmation for port ${NEW_PORT}" >&2
+            exit 1
+          fi
+          CONFIRMED_PAIR="$LAST_CONF"
+        fi
+
+        if ! dz_ss_snapshot; then
+          echo "ERROR: cannot verify SSH listeners during confirm; watchdog and snapshot kept for rollback" >&2
+          exit 1
+        fi
+        if ! dz_ss_has_port "${NEW_PORT}"; then
+          echo "ERROR: sshd is not listening on port ${NEW_PORT}" >&2
+          exit 1
+        fi
+        if [ -n "$CHECK_OLD_PORT" ] && [ "$CHECK_OLD_PORT" != "$NEW_PORT" ]; then
+          if dz_ss_has_port "${CHECK_OLD_PORT}"; then
+            echo "ERROR: old SSH port ${CHECK_OLD_PORT} is still open during confirm" >&2
+            exit 1
+          fi
+        fi
+
+        # Verify UFW status & new-port access BEFORE disarming watchdog or removing snapshot
+        if command -v ufw >/dev/null 2>&1; then
+          if ! UFW_ST_RAW=$(ufw status 2>&1); then
+            echo "ERROR: Failed to read UFW status before confirm: ${UFW_ST_RAW}" >&2
+            echo "DZ_UFW_STATUS_READ_FAILED=1" >&2
+            exit 1
+          fi
+          if grep -qi "Status: active" <<< "$UFW_ST_RAW"; then
+            if ! PRE_UFW=$(ufw status numbered); then
+              echo "ERROR: Failed to read numbered UFW rules before confirm" >&2
+              echo "DZ_UFW_STATUS_READ_FAILED=1" >&2
+              exit 1
+            fi
+            load_ufw_unified_rules numbered "$PRE_UFW" || exit 1
+            check_ufw_unified_policy "${NEW_PORT}" "tcp" 0 || exit 1
+            if [ "$UFW_PORT_ALREADY_ALLOWED" -ne 1 ]; then
+              check_ufw_unified_no_exact_deny "${NEW_PORT}" "tcp" || exit 1
+              ufw limit "${NEW_PORT}/tcp" comment "SSH Rate Limit"
+            fi
+          fi
+        fi
+
+        if [ -n "$SNAP_DIR" ]; then
+          PHASE="confirmed"
+          dz_write_ssh_snap_meta
+          dz_write_state_file "$DZ_SSH_STATE_ROOT/last_confirmed" "$CONFIRMED_PAIR"
+          dz_disarm_ssh_watchdog "$SNAP_DIR"
+          dz_clear_active_snap_pointer "$MIG_ID"
+          rm -rf "$SNAP_DIR"
+        fi
+        echo "DZ_SSH_PORT_CONFIRMED=${NEW_PORT}"
+        dz_ssh_release_lock
+        trap - EXIT
+        """
+
+        if let oldPort, oldPort != newPort {
+            script += "\n" + Self.ufwPruneOldPortShellBlock(oldPort: oldPort)
+        }
+
+        return script
+    }
+
+    /// Rollback script executed over `oldPort` if Mac fails to authenticate on `newPort`.
+    /// Acquires the root-only migration lock, verifies port pair ownership, returns `DZ_SSH_ALREADY_ROLLED_BACK`
+    /// when watchdog already rolled back without restarting sshd, or executes snapshot rollback safely.
     public static func buildSSHPortRollbackScript(oldPort: Int, newPort: Int) -> String {
         """
         set -euo pipefail
         OLD_PORT=\(oldPort)
         NEW_PORT=\(newPort)
+        \(Self.sshSnapshotAndWatchdogHelpers)
 
-        mkdir -p /etc/ssh/sshd_config.d
-        printf 'Port %s\\n' "$OLD_PORT" > /etc/ssh/sshd_config.d/99-deployzap-port.conf
-        sshd -t
+        dz_ssh_acquire_lock
+        trap dz_ssh_release_lock EXIT
 
-        if systemctl list-unit-files ssh.socket >/dev/null 2>&1 && (systemctl is-active --quiet ssh.socket || systemctl is-enabled --quiet ssh.socket); then
-          mkdir -p /etc/systemd/system/ssh.socket.d
-          cat > /etc/systemd/system/ssh.socket.d/override.conf <<EOF
-        [Socket]
-        ListenStream=
-        ListenStream=0.0.0.0:${OLD_PORT}
-        ListenStream=[::]:${OLD_PORT}
-        EOF
-          systemctl daemon-reload
-          systemctl restart ssh.socket
-          systemctl restart ssh.service || true
-        else
-          systemctl restart ssh.service 2>/dev/null || systemctl restart sshd.service 2>/dev/null || service ssh restart
+        if dz_load_active_ssh_snap; then
+          SNAP_PHASE=$(dz_read_snap_field "$SNAP_DIR" PHASE)
+          SNAP_OLD=$(dz_read_snap_field "$SNAP_DIR" OLD_PORT)
+          SNAP_NEW=$(dz_read_snap_field "$SNAP_DIR" NEW_PORT)
+          if [ "$SNAP_OLD" != "$OLD_PORT" ] || [ "$SNAP_NEW" != "$NEW_PORT" ]; then
+            echo "ERROR: active SSH migration (${SNAP_OLD:-?}->${SNAP_NEW:-?}) does not match rollback target (${OLD_PORT}->${NEW_PORT})" >&2
+            exit 1
+          fi
+          if [ "$SNAP_PHASE" = "rolled_back" ]; then
+            echo "DZ_SSH_ALREADY_ROLLED_BACK=${OLD_PORT}"
+            exit 0
+          fi
+          dz_disarm_ssh_watchdog "$SNAP_DIR"
+          if DZ_SSH_CALLER_LOCK_HELD=1 bash "$SNAP_DIR/restore.sh"; then
+            echo "DZ_SSH_PORT_ROLLED_BACK=${OLD_PORT}"
+            exit 0
+          else
+            exit 1
+          fi
         fi
 
-        if command -v ufw >/dev/null 2>&1 && ufw status | grep -qi "Status: active"; then
-          ufw --force delete limit "${NEW_PORT}/tcp" 2>/dev/null || true
+        if dz_has_any_orphan_snap_dir || dz_has_legacy_ssh_migration; then
+          echo "ERROR: orphan or legacy SSH migration snapshot exists without active pointer; refusing blind rollback" >&2
+          exit 1
         fi
+
+        if ! dz_ss_snapshot; then
+          echo "ERROR: cannot read SSH listeners; refusing blind rollback without snapshot" >&2
+          exit 1
+        fi
+        if dz_ss_has_port "${OLD_PORT}" && ! dz_ss_has_port "${NEW_PORT}"; then
+          echo "DZ_SSH_ALREADY_ROLLED_BACK=${OLD_PORT}"
+          exit 0
+        fi
+
+        \(Self.sshApplyPortsAndRestartShellBlock(portVars: ["OLD_PORT"], socketCondition: "systemctl list-unit-files ssh.socket >/dev/null 2>&1 && (systemctl is-active --quiet ssh.socket || systemctl is-enabled --quiet ssh.socket)"))
 
         sleep 1
-        ss -H -tln | grep -q ":${OLD_PORT} " || { echo "ERROR: sshd rollback failed for port ${OLD_PORT}" >&2; exit 1; }
+        { dz_ss_snapshot && dz_ss_has_port "${OLD_PORT}"; } || { echo "ERROR: sshd rollback failed for port ${OLD_PORT}" >&2; exit 1; }
         echo "DZ_SSH_PORT_ROLLED_BACK=${OLD_PORT}"
         """
     }
@@ -1455,43 +2797,185 @@ public enum HardeningScripts {
         """
     }
 
-    /// Removes bundled `my_laptop` and `my_phone` profiles if present and verifies none remain.
+    /// Removes bundled `my_laptop` and `my_phone` profiles if present (matching `# BEGIN_PEER` and `#_Name =`),
+    /// checks `"applied":false`, and verifies none remain on disk, in `awg0.conf`, OR on the live `awg0` interface.
     public static func buildRemoveBundledProfilesScript() -> String {
         """
         set -euo pipefail
+        SERVER_CONF="/etc/amnezia/amneziawg/awg0.conf"
+        PENDING_BUNDLED_FILE="/root/deployzap/pending_bundled_remove_pubkeys"
+        if [ -L /root/deployzap ] || [ -L "$PENDING_BUNDLED_FILE" ]; then
+          echo "ERROR: pending bundled remove path is a symlink" >&2
+          exit 1
+        fi
+        mkdir -p /root/deployzap && chmod 700 /root/deployzap
+
+        extract_bundled_pubkeys() {
+          for name in my_laptop my_phone; do
+            if [ -s "/root/awg/${name}.conf" ]; then
+              PRIV=$(awk '/^[[:space:]]*PrivateKey[[:space:]]*=/{v=$0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]*$/, "", v); print v; exit}' "/root/awg/${name}.conf" 2>/dev/null || true)
+              if [ -n "$PRIV" ] && command -v awg >/dev/null 2>&1; then
+                printf '%s\\n' "$PRIV" | awg pubkey 2>/dev/null || true
+              elif [ -n "$PRIV" ] && command -v wg >/dev/null 2>&1; then
+                printf '%s\\n' "$PRIV" | wg pubkey 2>/dev/null || true
+              fi
+            fi
+          done
+          if [ -f "$SERVER_CONF" ]; then
+            awk '
+              /^\\[Interface\\]/ { flush(); in_peer=0; next }
+              /^\\[Peer\\]/ { flush(); in_peer=1; next }
+              /^#[[:space:]]*BEGIN_PEER[[:space:]]+(my_laptop|my_phone)[[:space:]]*$/ {
+                if (!in_peer) { flush(); pre_match=1 } else { blk_match=1 }
+                next
+              }
+              /^#_Name[[:space:]]*=[[:space:]]*(my_laptop|my_phone)[[:space:]]*$/ { blk_match=1; next }
+              in_peer && /^[[:space:]]*PublicKey[[:space:]]*=/ {
+                v=$0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]*$/, "", v); blk_pub=v; next
+              }
+              END { flush() }
+              function flush() {
+                if (in_peer && (pre_match || blk_match) && blk_pub != "") print blk_pub
+                blk_pub=""; blk_match=0
+                if (!in_peer) pre_match=0
+              }
+            ' "$SERVER_CONF" 2>/dev/null || true
+          fi
+        }
+
+        NEW_BUNDLED_PUBS=$(extract_bundled_pubkeys | sort -u || true)
+        if [ -n "$NEW_BUNDLED_PUBS" ]; then
+          umask 077
+          PEND_TMP=$(mktemp /root/deployzap/.bundled_remove.tmp.XXXXXX)
+          if [ -f "$PENDING_BUNDLED_FILE" ]; then
+            cat "$PENDING_BUNDLED_FILE" > "$PEND_TMP" 2>/dev/null || true
+            printf '\\n' >> "$PEND_TMP"
+          fi
+          printf '%s\\n' "$NEW_BUNDLED_PUBS" >> "$PEND_TMP"
+          awk 'NF' "$PEND_TMP" | sort -u > "${PEND_TMP}.u"
+          chmod 600 "${PEND_TMP}.u"
+          mv -f "${PEND_TMP}.u" "$PENDING_BUNDLED_FILE"
+          rm -f "$PEND_TMP" 2>/dev/null || true
+        fi
+
         TO_REMOVE=()
         for name in my_laptop my_phone; do
-          if [ -f "/root/awg/${name}.conf" ] || grep -qE "^# BEGIN_PEER ${name}$" /etc/amnezia/amneziawg/awg0.conf 2>/dev/null; then
+          if [ -f "/root/awg/${name}.conf" ] || grep -qE "^(# BEGIN_PEER[[:space:]]+${name}|#_Name[[:space:]]*=[[:space:]]*${name})[[:space:]]*$" "$SERVER_CONF" 2>/dev/null; then
             TO_REMOVE+=("$name")
           fi
         done
         if [ "${#TO_REMOVE[@]}" -gt 0 ]; then
-          AWG_STRICT_CONFIRM=1 bash /root/awg/manage_amneziawg.sh remove "${TO_REMOVE[@]}" --yes --no-color --json
+          REM_RC=0
+          REM_OUT=$(AWG_STRICT_CONFIRM=1 bash /root/awg/manage_amneziawg.sh remove "${TO_REMOVE[@]}" --yes --no-color --json 2>&1) || REM_RC=$?
+          printf '%s\\n' "$REM_OUT"
+          if [ "$REM_RC" -ne 0 ]; then
+            exit "$REM_RC"
+          fi
+          if grep -Eq '"applied"[[:space:]]*:[[:space:]]*false' <<< "$REM_OUT"; then
+            echo "ERROR: bundled profile removal reported applied=false" >&2
+            exit 1
+          fi
         fi
         for name in my_laptop my_phone; do
-          if [ -f "/root/awg/${name}.conf" ] || grep -qE "^# BEGIN_PEER ${name}$" /etc/amnezia/amneziawg/awg0.conf 2>/dev/null; then
+          if [ -f "/root/awg/${name}.conf" ] || grep -qE "^(# BEGIN_PEER[[:space:]]+${name}|#_Name[[:space:]]*=[[:space:]]*${name})[[:space:]]*$" "$SERVER_CONF" 2>/dev/null; then
             echo "ERROR: bundled profile ${name} still exists after removal" >&2
             exit 1
           fi
         done
+        if [ -s "$PENDING_BUNDLED_FILE" ]; then
+          if [ -L "$PENDING_BUNDLED_FILE" ]; then
+            echo "ERROR: pending bundled remove file is a symlink" >&2
+            exit 1
+          fi
+          LIVE_PEERS=""
+          if command -v ip >/dev/null 2>&1; then
+            if ! IP_OUT=$(ip link show awg0 2>&1); then
+              echo "ERROR: failed to verify live awg0 interface for pending bundled peers: ${IP_OUT}" >&2
+              exit 1
+            fi
+          fi
+          if command -v awg >/dev/null 2>&1; then
+            if ! LIVE_PEERS=$(awg show awg0 peers 2>&1); then
+              echo "ERROR: failed to read live awg0 peers via awg: ${LIVE_PEERS}" >&2
+              exit 1
+            fi
+          elif command -v wg >/dev/null 2>&1; then
+            if ! LIVE_PEERS=$(wg show awg0 peers 2>&1); then
+              echo "ERROR: failed to read live awg0 peers via wg: ${LIVE_PEERS}" >&2
+              exit 1
+            fi
+          else
+            echo "ERROR: neither awg nor wg is available to verify live awg0 peers" >&2
+            exit 1
+          fi
+          if [ -n "$LIVE_PEERS" ]; then
+            while IFS= read -r bpub || [ -n "$bpub" ]; do
+              bpub=$(printf '%s' "$bpub" | tr -d '\\r')
+              [ -n "$bpub" ] || continue
+              if grep -Fxq "$bpub" <<< "$LIVE_PEERS"; then
+                echo "ERROR: bundled peer ${bpub} still present on live awg0 interface" >&2
+                exit 1
+              fi
+            done < "$PENDING_BUNDLED_FILE"
+          fi
+          rm -f "$PENDING_BUNDLED_FILE" 2>/dev/null || true
+        fi
         echo "DZ_BUNDLED_REMOVED=1"
         """
     }
 
     /// Reads live AWG, UFW, and Fail2ban state directly from the VPS (used both during Stage 6 and before resumed exports).
+    /// Evaluates UFW port-22 exposure read-only across raw rules AND resolved UFW application profiles (fail-closed on read errors).
     public static func buildLiveServerProbeScript(activeSSHPort: Int) -> String {
         """
         set -euo pipefail
         SSH_PORT=\(activeSSHPort)
+        \(Self.ufwAuditShellFunctions)
         ADDR=$(awk -F'=' '/^[[:space:]]*Address[[:space:]]*=/ { gsub(/[[:space:]]/, "", $2); split($2, a, ","); print a[1]; exit }' /etc/amnezia/amneziawg/awg0.conf 2>/dev/null || echo '')
         PORT=$(awk -F'=' '/^[[:space:]]*ListenPort[[:space:]]*=/ { gsub(/[[:space:]]/, "", $2); print $2; exit }' /etc/amnezia/amneziawg/awg0.conf 2>/dev/null || echo '')
-        PROTO=$(grep -E '^export AWG_PROTOCOL=' /root/awg/awgsetup_cfg.init 2>/dev/null | head -n1 | cut -d'=' -f2 | tr -d "'\\"" || echo '')
+        PROTO=$(awk -F'=' '/^export AWG_PROTOCOL=/ { gsub(/["\\047[:space:]]/, "", $2); print $2; exit }' /root/awg/awgsetup_cfg.init 2>/dev/null || echo '')
         UFW_ACTIVE=0
         UFW_PORT22_PRESENT=0
-        if command -v ufw >/dev/null 2>&1 && ufw status | grep -qi "Status: active"; then
-          UFW_ACTIVE=1
-          if ufw status numbered | grep -qE '^\\[[[:space:]]*[0-9]+\\][[:space:]]+(22(\\/tcp)?|OpenSSH)([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)'; then
+        UFW_STATUS_OK=1
+        if command -v ufw >/dev/null 2>&1; then
+          if ! LIVE_UFW_STATUS=$(ufw status 2>/dev/null); then
+            UFW_STATUS_OK=0
             UFW_PORT22_PRESENT=1
+          elif grep -qi "Status: active" <<< "$LIVE_UFW_STATUS"; then
+            UFW_ACTIVE=1
+            if LIVE_UFW_OUT=$(ufw status numbered 2>/dev/null) && load_ufw_unified_rules numbered "$LIVE_UFW_OUT" 2>/dev/null; then
+              UNVERIFIED_ALLOW_APPS=$(awk -F'|' '$3=="in" && ($2=="allow" || $2=="limit") && $8!="" && $10=="0" && $9=="" && !seen[$8]++ { print $8 }' <<< "$UFW_UNIFIED_RULES" || true)
+              if [ -n "$UNVERIFIED_ALLOW_APPS" ]; then
+                while IFS= read -r APP_NAME; do
+                  [ -n "$APP_NAME" ] || continue
+                  APP_PORTS=$(extract_ufw_app_info_ports "$APP_NAME" 2>/dev/null || true)
+                  if [ -n "$APP_PORTS" ]; then
+                    UFW_UNIFIED_RULES=$(awk -F'|' -v OFS='|' -v aname="$APP_NAME" -v ap="$APP_PORTS" '
+                      NF >= 11 {
+                        if ($8 == aname && $10 == "0" && $9 == "") $9 = ap
+                        print
+                      }
+                    ' <<< "$UFW_UNIFIED_RULES")
+                  fi
+                done <<< "$UNVERIFIED_ALLOW_APPS"
+              fi
+              PORT22_RES=$(awk -F'|' '
+        \(Self.ufwAwkPortMatchers)
+                BEGIN { hit = 0 }
+                NF >= 11 {
+                  act = $2; dir = $3; app = $8; ports = $9; verified = ($10 + 0)
+                  if (dir != "in") next
+                  if (act != "allow" && act != "limit") next
+                  if (spec_list_matches(ports, 22, "tcp")) { hit = 1; exit }
+                  if (app != "" && ports == "" && verified == 0) { hit = 1; exit }
+                }
+                END { print hit }
+              ' <<< "$UFW_UNIFIED_RULES")
+              [ "$PORT22_RES" = "1" ] && UFW_PORT22_PRESENT=1
+            else
+              UFW_STATUS_OK=0
+              UFW_PORT22_PRESENT=1
+            fi
           fi
         fi
         F2B_ACTIVE=0
@@ -1503,6 +2987,7 @@ public enum HardeningScripts {
         echo "DZ_AWG_PROTO=${PROTO}"
         echo "DZ_CUR_SSH_CLIENT=${SSH_CLIENT:-}"
         echo "DZ_UFW_ACTIVE=${UFW_ACTIVE}"
+        echo "DZ_UFW_STATUS_OK=${UFW_STATUS_OK}"
         echo "DZ_UFW_PORT22_PRESENT=${UFW_PORT22_PRESENT}"
         echo "DZ_F2B_ACTIVE=${F2B_ACTIVE}"
         """
@@ -2161,7 +3646,7 @@ public enum HardeningScripts {
             }
           ')
 
-          if printf '%s\\n' "$UFW_UNIFIED_RULES" | awk -F'|' '$3=="in" && $8=="OpenSSH" && $10=="0" { found=1; exit } END { exit(found ? 0 : 1) }'; then
+          if awk -F'|' '$3=="in" && $8=="OpenSSH" && $10=="0" { found=1; exit } END { exit(found ? 0 : 1) }' <<< "$UFW_UNIFIED_RULES"; then
             local PROFILE_PORTS=""
             if ! PROFILE_PORTS=$(extract_ufw_app_info_ports "OpenSSH"); then
               echo "ERROR: Failed to read UFW application profile 'OpenSSH'" >&2
@@ -2173,28 +3658,28 @@ public enum HardeningScripts {
               echo "DZ_UFW_PROFILE_READ_FAILED=OpenSSH" >&2
               return 1
             fi
-            UFW_UNIFIED_RULES=$(printf '%s\\n' "$UFW_UNIFIED_RULES" | awk -F'|' -v OFS='|' -v pp="$PROFILE_PORTS" '
+            UFW_UNIFIED_RULES=$(awk -F'|' -v OFS='|' -v pp="$PROFILE_PORTS" '
               NF >= 11 {
                 if ($8 == "OpenSSH" && $10 == "0") $9 = pp
                 print
               }
-            ')
+            ' <<< "$UFW_UNIFIED_RULES")
           fi
 
           local UNVERIFIED_BLOCK_APPS=""
-          UNVERIFIED_BLOCK_APPS=$(printf '%s\\n' "$UFW_UNIFIED_RULES" | awk -F'|' '$3=="in" && ($2=="deny" || $2=="reject") && $8!="" && $8!="OpenSSH" && $10=="0" && !seen[$8]++ { print $8 }' || true)
+          UNVERIFIED_BLOCK_APPS=$(awk -F'|' '$3=="in" && ($2=="deny" || $2=="reject") && $8!="" && $8!="OpenSSH" && $10=="0" && !seen[$8]++ { print $8 }' <<< "$UFW_UNIFIED_RULES" || true)
           if [ -n "$UNVERIFIED_BLOCK_APPS" ]; then
             while IFS= read -r APP_NAME; do
               [ -n "$APP_NAME" ] || continue
               local APP_PORTS=""
               APP_PORTS=$(extract_ufw_app_info_ports "$APP_NAME" || true)
               if [ -n "$APP_PORTS" ]; then
-                UFW_UNIFIED_RULES=$(printf '%s\\n' "$UFW_UNIFIED_RULES" | awk -F'|' -v OFS='|' -v aname="$APP_NAME" -v ap="$APP_PORTS" '
+                UFW_UNIFIED_RULES=$(awk -F'|' -v OFS='|' -v aname="$APP_NAME" -v ap="$APP_PORTS" '
                   NF >= 11 {
                     if ($8 == aname && $10 == "0") $9 = ap
                     print
                   }
-                ')
+                ' <<< "$UFW_UNIFIED_RULES")
               fi
             done <<< "$UNVERIFIED_BLOCK_APPS"
           fi
@@ -2207,7 +3692,7 @@ public enum HardeningScripts {
           local REQUIRE_ALLOW="${3:-1}"
           local CHECK_RES=""
           UFW_PORT_ALREADY_ALLOWED=0
-          CHECK_RES=$(printf '%s\\n' "$UFW_UNIFIED_RULES" | awk -F'|' -v p="$P" -v proto="$PROTO" -v host_ifaces="$HOST_IPV4_IFACES" -v host_ipv4s="$HOST_IPV4_ADDRS" '
+          CHECK_RES=$(awk -F'|' -v p="$P" -v proto="$PROTO" -v host_ifaces="$HOST_IPV4_IFACES" -v host_ipv4s="$HOST_IPV4_ADDRS" '
         \(Self.ufwAwkPortMatchers)
             BEGIN { v4_allow = 0; v6_allow = 0; conflict = ""; unverified_block = ""; unverified_app = "" }
             NF >= 11 {
@@ -2249,7 +3734,7 @@ public enum HardeningScripts {
               else if (v4_allow == 1) { print "ALLOWED" }
               else { print "MISSING_V4" }
             }
-          ')
+          ' <<< "$UFW_UNIFIED_RULES")
           case "$CHECK_RES" in
             CONFLICT=*)
               local CNUM="${CHECK_RES#CONFLICT=}"
@@ -2280,7 +3765,7 @@ public enum HardeningScripts {
           local P="$1"
           local PROTO="$2"
           local CHECK_RES=""
-          CHECK_RES=$(printf '%s\\n' "$UFW_UNIFIED_RULES" | awk -F'|' -v p="$P" -v proto="$PROTO" -v host_ifaces="$HOST_IPV4_IFACES" -v host_ipv4s="$HOST_IPV4_ADDRS" '
+          CHECK_RES=$(awk -F'|' -v p="$P" -v proto="$PROTO" -v host_ifaces="$HOST_IPV4_IFACES" -v host_ipv4s="$HOST_IPV4_ADDRS" '
         \(Self.ufwAwkPortMatchers)
             BEGIN { conflict = ""; unverified_block = ""; unverified_app = "" }
             NF >= 11 {
@@ -2302,7 +3787,7 @@ public enum HardeningScripts {
               if (conflict != "") { print "CONFLICT=" conflict }
               else if (unverified_block != "") { print "UNVERIFIED_APP_BLOCK=" unverified_block "|" unverified_app }
             }
-          ')
+          ' <<< "$UFW_UNIFIED_RULES")
           case "$CHECK_RES" in
             CONFLICT=*)
               local CNUM="${CHECK_RES#CONFLICT=}"
@@ -2323,7 +3808,7 @@ public enum HardeningScripts {
         list_deletable_openssh_rule_numbers() {
           local SSH_P="${1:-}"
           local AWG_P="${2:-}"
-          printf '%s\\n' "$UFW_UNIFIED_RULES" | awk -F'|' -v ssh_p="$SSH_P" -v awg_p="$AWG_P" '
+          awk -F'|' -v ssh_p="$SSH_P" -v awg_p="$AWG_P" '
         \(Self.ufwAwkPortMatchers)
             NF >= 11 {
               idx = $1; act = $2; dir = $3; app = $8; ports = $9; verified = ($10 + 0)
@@ -2332,13 +3817,13 @@ public enum HardeningScripts {
                 print idx
               }
             }
-          '
+          ' <<< "$UFW_UNIFIED_RULES"
         }
 
         audit_ufw_openssh_port22() {
           local SSH_P="${1:-}"
           local AWG_P="${2:-}"
-          printf '%s\\n' "$UFW_UNIFIED_RULES" | awk -F'|' -v ssh_p="$SSH_P" -v awg_p="$AWG_P" '
+          awk -F'|' -v ssh_p="$SSH_P" -v awg_p="$AWG_P" '
         \(Self.ufwAwkPortMatchers)
             BEGIN { stale_del = 0; unconfirmed = 0 }
             NF >= 11 {
@@ -2357,7 +3842,7 @@ public enum HardeningScripts {
               else if (unconfirmed) print "UNCONFIRMED"
               else print "CONFIRMED"
             }
-          '
+          ' <<< "$UFW_UNIFIED_RULES"
         }
         """
     }
@@ -2371,15 +3856,25 @@ public enum HardeningScripts {
             prevCleanupBlock = """
 
             # Remove stale rule for migrated non-standard previous SSH port (\(prev)/tcp)
-            if ! ss -H -tln 2>/dev/null | grep -Eq ":\(prev)([[:space:]]|$)"; then
-              if printf '%s\\n' "$CURRENT_UFW" | grep -qE '^\\[[[:space:]]*[0-9]+\\][[:space:]]+\(prev)(\\/tcp)?([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)'; then
+            if ! SS_PREV_OUT=$(ss -H -tln 2>/dev/null); then
+              echo "ERROR: failed to read listening sockets (ss) before UFW cleanup" >&2
+              echo "DZ_SS_READ_FAILED=1" >&2
+              exit 1
+            fi
+            if ! grep -Eq ":\(prev)([[:space:]]|$)" <<< "$SS_PREV_OUT"; then
+              if grep -qE '^\\[[[:space:]]*[0-9]+\\][[:space:]]+\(prev)(\\/tcp)?([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)' <<< "$CURRENT_UFW"; then
                 ufw --force delete limit "\(prev)/tcp" >/dev/null 2>&1 || true
                 ufw --force delete allow "\(prev)/tcp" >/dev/null 2>&1 || true
                 ufw --force delete limit "\(prev)" >/dev/null 2>&1 || true
                 ufw --force delete allow "\(prev)" >/dev/null 2>&1 || true
 
                 while true; do
-                  NUM=$(ufw status numbered | awk '/^\\[[[:space:]]*[0-9]+\\][[:space:]]+\(prev)(\\/tcp)?([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)/ { sub(/^\\[[[:space:]]*/, ""); sub(/\\].*$/, ""); print }' | sort -rn | head -n1 || true)
+                  if ! SWEEP_PREV_UFW=$(ufw status numbered); then
+                    echo "ERROR: Failed to read numbered UFW rules during cleanup" >&2
+                    echo "DZ_UFW_STATUS_READ_FAILED=1" >&2
+                    exit 1
+                  fi
+                  NUM=$(awk '/^\\[[[:space:]]*[0-9]+\\][[:space:]]+\(prev)(\\/tcp)?([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)/ { sub(/^\\[[[:space:]]*/, ""); sub(/\\].*$/, ""); n=$0+0; if (n > max) max=n } END { if (max > 0) print max }' <<< "$SWEEP_PREV_UFW")
                   [ -n "$NUM" ] || break
                   ufw --force delete "$NUM" >/dev/null 2>&1 || { echo "ERROR: failed to delete UFW rule #$NUM" >&2; exit 1; }
                 done
@@ -2390,8 +3885,13 @@ public enum HardeningScripts {
 
             prevVerifyBlock = """
 
-            if ! ss -H -tln 2>/dev/null | grep -Eq ":\(prev)([[:space:]]|$)"; then
-              if printf '%s\\n' "$STATUS_OUT" | grep -qE '^\\[[[:space:]]*[0-9]+\\][[:space:]]+\(prev)(\\/tcp)?([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)'; then
+            if ! SS_PREV_VER_OUT=$(ss -H -tln 2>/dev/null); then
+              echo "ERROR: failed to read listening sockets (ss) during UFW verification" >&2
+              echo "DZ_SS_READ_FAILED=1" >&2
+              exit 1
+            fi
+            if ! grep -Eq ":\(prev)([[:space:]]|$)" <<< "$SS_PREV_VER_OUT"; then
+              if grep -qE '^\\[[[:space:]]*[0-9]+\\][[:space:]]+\(prev)(\\/tcp)?([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)' <<< "$STATUS_OUT"; then
                 echo "ERROR: stale previous SSH port \(prev)/tcp rule remains in UFW" >&2
                 exit 1
               fi
@@ -2420,7 +3920,7 @@ public enum HardeningScripts {
 
         UFW_CHANGED=0
         WAS_UFW_ACTIVE=0
-        if printf '%s\\n' "$UFW_STATUS_RAW" | grep -qi "Status: active"; then
+        if grep -qi "Status: active" <<< "$UFW_STATUS_RAW"; then
           WAS_UFW_ACTIVE=1
           if ! CURRENT_UFW=$(ufw status numbered); then
             echo "ERROR: Failed to read numbered UFW rules" >&2
@@ -2476,7 +3976,7 @@ public enum HardeningScripts {
 
         # Remove explicit port 22 rules and only those OpenSSH rules proven to carry only port 22 / already-covered ports
         if [ "$SSH_PORT" -ne 22 ]; then
-          if printf '%s\\n' "$CURRENT_UFW" | grep -qE '^\\[[[:space:]]*[0-9]+\\][[:space:]]+22(\\/tcp)?([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)'; then
+          if grep -qE '^\\[[[:space:]]*[0-9]+\\][[:space:]]+22(\\/tcp)?([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)' <<< "$CURRENT_UFW"; then
             ufw --force delete allow 22/tcp >/dev/null 2>&1 || true
             ufw --force delete limit 22/tcp >/dev/null 2>&1 || true
             ufw --force delete allow 22 >/dev/null 2>&1 || true
@@ -2484,7 +3984,12 @@ public enum HardeningScripts {
 
             # Sweep any remaining numbered rules targeting port 22 (reverse order keeps indices stable)
             while true; do
-              NUM=$(ufw status numbered | awk '/^\\[[[:space:]]*[0-9]+\\][[:space:]]+22(\\/tcp)?([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)/ { sub(/^\\[[[:space:]]*/, ""); sub(/\\].*$/, ""); print }' | sort -rn | head -n1 || true)
+              if ! SWEEP_P22_UFW=$(ufw status numbered); then
+                echo "ERROR: Failed to read numbered UFW rules during cleanup" >&2
+                echo "DZ_UFW_STATUS_READ_FAILED=1" >&2
+                exit 1
+              fi
+              NUM=$(awk '/^\\[[[:space:]]*[0-9]+\\][[:space:]]+22(\\/tcp)?([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)/ { sub(/^\\[[[:space:]]*/, ""); sub(/\\].*$/, ""); n=$0+0; if (n > max) max=n } END { if (max > 0) print max }' <<< "$SWEEP_P22_UFW")
               [ -n "$NUM" ] || break
               ufw --force delete "$NUM" >/dev/null 2>&1 || { echo "ERROR: failed to delete UFW rule #$NUM" >&2; exit 1; }
             done
@@ -2509,7 +4014,7 @@ public enum HardeningScripts {
           if [ "$UFW_CHANGED" -eq 1 ]; then
             ufw reload
           fi
-        elif ! ufw status | grep -qi "Status: active"; then
+        elif ! UFW_POST_ST=$(ufw status 2>/dev/null) || ! grep -qi "Status: active" <<< "$UFW_POST_ST"; then
           ufw --force enable
           UFW_CHANGED=1
         elif [ "$UFW_CHANGED" -eq 1 ]; then
@@ -2523,14 +4028,15 @@ public enum HardeningScripts {
         fi
         printf '%s\\n' "$STATUS_OUT"
 
-        ufw status | grep -qi "Status: active" || { echo "ERROR: UFW is not active" >&2; exit 1; }
+        UFW_FIN_ST=$(ufw status 2>/dev/null || true)
+        grep -qi "Status: active" <<< "$UFW_FIN_ST" || { echo "ERROR: UFW is not active" >&2; exit 1; }
 
         load_ufw_unified_rules numbered "$STATUS_OUT" || exit 1
         check_ufw_unified_policy "${SSH_PORT}" "tcp" 1 || exit 1
         check_ufw_unified_policy "${AWG_PORT}" "udp" 1 || exit 1
 
         if [ "$SSH_PORT" -ne 22 ]; then
-          if printf '%s\\n' "$STATUS_OUT" | grep -qE '^\\[[[:space:]]*[0-9]+\\][[:space:]]+22(\\/tcp)?([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)'; then
+          if grep -qE '^\\[[[:space:]]*[0-9]+\\][[:space:]]+22(\\/tcp)?([[:space:]]+\\(v6\\))?[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)' <<< "$STATUS_OUT"; then
             echo "ERROR: stale port 22 rule remains in UFW" >&2
             exit 1
           fi
@@ -2656,9 +4162,20 @@ public enum HardeningScripts {
         let delimiter = "DEPLOYZAP_JAIL_LOCAL_EOF"
         return """
         set -euo pipefail
+        \(aptPatchCheckShellFunctions)
+        rm -f /etc/apt/apt.conf.d/99-deployzap-ipv4-fallback.conf 2>/dev/null || true
+        if dz_is_apt_patched; then
+          rm -f /etc/apt/apt.conf.d/99-deployzap-resilience.conf 2>/dev/null || true
+        else
+          mkdir -p /etc/apt/apt.conf.d
+          if [ ! -s /etc/apt/apt.conf.d/99-deployzap-resilience.conf ] || ! grep -q 'Acquire::Retries "0";' /etc/apt/apt.conf.d/99-deployzap-resilience.conf 2>/dev/null; then
+            dz_write_apt_resilience_dropin
+          fi
+          echo "DZ_APT_RETRIES_LOCKED_UNPATCHED=1"
+        fi
         if ! command -v fail2ban-client >/dev/null 2>&1; then
-          DEBIAN_FRONTEND=noninteractive apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fail2ban
+          DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 -o Acquire::Retries=0 -o Acquire::ForceIPv4=true update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 -o Acquire::Retries=0 -o Acquire::ForceIPv4=true install -y -qq fail2ban
         fi
 
         # Remove conflicting base script drop-in (maxretry=5, bantime=1h) so jail.local takes full effect

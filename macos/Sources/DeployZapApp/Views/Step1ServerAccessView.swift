@@ -3,9 +3,14 @@ import DeployZapCore
 
 struct Step1ServerAccessView: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Bindable var vm: AppViewModel
 
     private var l10n: L10n { L10n(vm.language) }
+    private var primaryColor: Color { DZTheme.textPrimary(for: scheme, contrast: contrast) }
+    private var secondaryColor: Color { DZTheme.textSecondary(for: scheme, contrast: contrast) }
+    private var subtleTextColor: Color { DZTheme.textSubtle(for: scheme, contrast: contrast) }
+    private var dividerColor: Color { DZTheme.border(for: scheme, highContrast: contrast == .increased) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -32,7 +37,44 @@ struct Step1ServerAccessView: View {
     // MARK: - Credentials & Connection Check Card
 
     private var credentialsCard: some View {
-        DZCard(padding: 16) {
+        let hostBinding = Binding<String>(
+            get: { vm.config.host },
+            set: { newValue in
+                guard newValue != vm.config.host else { return }
+                vm.config.host = newValue
+                vm.handleHostChanged()
+            }
+        )
+        let portBinding = Binding<String>(
+            get: {
+                vm.isResumingAfterSSHPortMigration
+                    ? (vm.effectiveStep1SSHPort.map(String.init) ?? vm.config.currentSSHPort)
+                    : vm.config.currentSSHPort
+            },
+            set: { newValue in
+                guard !vm.isResumingAfterSSHPortMigration, newValue != vm.config.currentSSHPort else { return }
+                vm.config.currentSSHPort = newValue
+                vm.clearSSHCheckResult()
+            }
+        )
+        let passwordBinding = Binding<String>(
+            get: { vm.config.currentPassword },
+            set: { newValue in
+                guard newValue != vm.config.currentPassword else { return }
+                vm.config.currentPassword = newValue
+                vm.clearSSHCheckResult()
+            }
+        )
+        let userBinding = Binding<String>(
+            get: { vm.config.sshUser },
+            set: { newValue in
+                guard newValue != vm.config.sshUser else { return }
+                vm.config.sshUser = newValue
+                vm.clearSSHCheckResult()
+            }
+        )
+
+        return DZCard(padding: 16) {
             VStack(alignment: .leading, spacing: 14) {
                 DZSectionLabel(l10n.p1CardTitle)
 
@@ -43,36 +85,19 @@ struct Step1ServerAccessView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             Text(l10n.p1HostLabel)
                                 .font(DZFont.fieldLabel)
-                                .foregroundStyle(.secondary)
-                            TextField(l10n.p1HostPlaceholder, text: $vm.config.host)
-                                .textFieldStyle(.roundedBorder)
-                                .controlSize(.large)
-                                .font(DZFont.inputMono)
-                                .frame(height: 30)
-                                .onChange(of: vm.config.host) { _, _ in
-                                    vm.handleHostChanged()
-                                }
+                                .foregroundStyle(secondaryColor)
+                            TextField(l10n.p1HostPlaceholder, text: hostBinding)
+                                .dzInputField()
                         }
 
                         VStack(alignment: .leading, spacing: 6) {
                             Text(l10n.p1PortLabel)
                                 .font(DZFont.fieldLabel)
-                                .foregroundStyle(.secondary)
-                            TextField(
-                                "22",
-                                text: vm.isResumingAfterSSHPortMigration
-                                    ? .constant(vm.effectiveStep1SSHPort.map(String.init) ?? vm.config.currentSSHPort)
-                                    : $vm.config.currentSSHPort
-                            )
-                            .textFieldStyle(.roundedBorder)
-                            .controlSize(.large)
-                            .font(DZFont.inputMono)
-                            .frame(height: 30)
-                            .disabled(vm.isResumingAfterSSHPortMigration)
-                            .opacity(vm.isResumingAfterSSHPortMigration ? 0.78 : 1.0)
-                            .onChange(of: vm.config.currentSSHPort) { _, _ in
-                                vm.clearSSHCheckResult()
-                            }
+                                .foregroundStyle(secondaryColor)
+                            TextField("22", text: portBinding)
+                                .dzInputField()
+                                .disabled(vm.isResumingAfterSSHPortMigration)
+                                .opacity(vm.isResumingAfterSSHPortMigration ? 0.78 : 1.0)
                         }
                     }
 
@@ -81,11 +106,11 @@ struct Step1ServerAccessView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             Text(l10n.p1PassLabel)
                                 .font(DZFont.fieldLabel)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(secondaryColor)
 
                             HStack(spacing: 8) {
                                 DZASCIIPasswordField(
-                                    text: $vm.config.currentPassword,
+                                    text: passwordBinding,
                                     isRevealed: vm.showCurrentPassword,
                                     isDisabled: vm.isStep1Busy,
                                     placeholder: "••••••••••••",
@@ -95,9 +120,6 @@ struct Step1ServerAccessView: View {
                                     }
                                 )
                                 .frame(height: 30)
-                                .onChange(of: vm.config.currentPassword) { _, _ in
-                                    vm.clearSSHCheckResult()
-                                }
 
                                 Button {
                                     vm.showCurrentPassword.toggle()
@@ -122,84 +144,37 @@ struct Step1ServerAccessView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             Text(l10n.p1UserLabel)
                                 .font(DZFont.fieldLabel)
-                                .foregroundStyle(.secondary)
-                            TextField("root", text: $vm.config.sshUser)
-                                .textFieldStyle(.roundedBorder)
-                                .controlSize(.large)
-                                .font(DZFont.inputMono)
-                                .frame(height: 30)
-                                .onChange(of: vm.config.sshUser) { _, _ in
-                                    vm.clearSSHCheckResult()
-                                }
+                                .foregroundStyle(secondaryColor)
+                            TextField("root", text: userBinding)
+                                .dzInputField()
                         }
                     }
                 }
                 .disabled(vm.isStep1Busy)
                 .opacity(vm.isStep1Busy ? 0.68 : 1.0)
 
-                Divider()
-                    .overlay(DZTheme.border(for: scheme))
+                if let info = vm.serverInspection {
+                    Divider()
+                        .overlay(dividerColor)
 
-                // Balanced Action Row: Test Connection pinned left, live OS/IP status pill or Trust New Host Key pinned right
-                HStack(alignment: .center, spacing: 12) {
-                    Button {
-                        vm.testSSHConnection()
-                    } label: {
-                        HStack(spacing: 6) {
-                            if vm.isTestingSSH {
-                                ProgressView()
-                                    .controlSize(.small)
-                            } else {
-                                Image(systemName: "network")
-                                    .font(.system(size: 12, weight: .semibold))
-                            }
-                            Text(vm.isTestingSSH ? l10n.p1Testing : l10n.p1TestButton)
-                                .lineLimit(1)
-                        }
-                    }
-                    .buttonStyle(DZSecondaryButtonStyle())
-                    .disabled(vm.isTestingSSH || vm.isCleaningServer || !vm.config.isStep1Valid)
-                    .fixedSize()
-
-                    Spacer(minLength: 10)
-
-                    if let info = vm.serverInspection {
+                    HStack(alignment: .center, spacing: 10) {
                         DZBadge(
                             l10n.inspectionBadgeText(info),
                             icon: (info.isSupportedOS && info.isRootUser) ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
                             tone: (info.isSupportedOS && info.isRootUser) ? .ok : .warning,
                             monospaced: true
                         )
-                    } else if case .hostKeyMismatch = vm.sshTestError {
-                        Button {
-                            vm.trustChangedHostKey()
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "key.fill")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text(l10n.p1TrustChangedHostKeyButton)
-                                    .lineLimit(1)
-                            }
-                        }
-                        .buttonStyle(DZTintedButtonStyle())
-                        .fixedSize()
-                        .disabled(vm.isStep1Busy || !vm.config.isStep1Valid)
+                        Spacer(minLength: 0)
                     }
                 }
 
                 if let error = vm.sshTestError {
-                    DZStatusBanner(tone: .error) {
-                        HStack(alignment: .center, spacing: 8) {
-                            Image(systemName: "xmark.octagon.fill")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(DZTheme.errColor(for: scheme))
-                            Text(l10n.errorMessage(error))
-                                .font(DZFont.captionMedium)
-                                .foregroundStyle(DZTheme.errColor(for: scheme))
-                                .fixedSize(horizontal: false, vertical: true)
-                            Spacer(minLength: 0)
-                        }
-                    }
+                    statusBanner(
+                        tone: .error,
+                        icon: "xmark.octagon.fill",
+                        iconColor: DZTheme.errColor(for: scheme),
+                        text: l10n.errorMessage(error)
+                    )
                 }
 
                 if vm.pendingResumeStage != nil {
@@ -207,10 +182,10 @@ struct Step1ServerAccessView: View {
                         HStack(spacing: 10) {
                             Image(systemName: "arrow.clockwise.circle.fill")
                                 .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(DZTheme.accent(for: scheme))
+                                .foregroundStyle(DZTheme.accent(for: scheme, contrast: contrast))
                             Text(l10n.p1ResumePasswordPrompt)
                                 .font(DZFont.caption)
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(primaryColor)
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 8)
                             Button {
@@ -219,36 +194,26 @@ struct Step1ServerAccessView: View {
                                 Text(l10n.p1ResumeNowButton)
                             }
                             .buttonStyle(DZTintedButtonStyle())
-                            .disabled(!vm.config.isStep1Valid || vm.isStep1Busy)
+                            .disabled(!vm.isStep1ResumeVerified || vm.isStep1Busy)
                         }
                     }
                 }
 
                 if let info = vm.serverInspection {
                     if !info.isRootUser {
-                        DZStatusBanner(tone: .error) {
-                            HStack(spacing: 8) {
-                                Image(systemName: "xmark.octagon.fill")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(DZTheme.errColor(for: scheme))
-                                Text(l10n.p1NotRootWarn)
-                                    .font(DZFont.captionMedium)
-                                    .foregroundStyle(DZTheme.errColor(for: scheme))
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
+                        statusBanner(
+                            tone: .error,
+                            icon: "xmark.octagon.fill",
+                            iconColor: DZTheme.errColor(for: scheme),
+                            text: l10n.p1NotRootWarn
+                        )
                     } else if !info.isSupportedOS {
-                        DZStatusBanner(tone: .warning) {
-                            HStack(spacing: 8) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(DZTheme.warnColor(for: scheme))
-                                Text(l10n.p1UnsupportedOSWarn)
-                                    .font(DZFont.captionMedium)
-                                    .foregroundStyle(DZTheme.warnColor(for: scheme))
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
+                        statusBanner(
+                            tone: .warning,
+                            icon: "exclamationmark.triangle.fill",
+                            iconColor: DZTheme.warnColor(for: scheme),
+                            text: l10n.p1UnsupportedOSWarn
+                        )
                     } else {
                         existingInstallationBanner(info.existingInstallation)
                     }
@@ -260,18 +225,13 @@ struct Step1ServerAccessView: View {
     @ViewBuilder
     private func existingInstallationBanner(_ report: ExistingInstallationReport) -> some View {
         if report.isClean {
-            DZStatusBanner(tone: .ok) {
-                HStack(alignment: .center, spacing: 8) {
-                    Image(systemName: "checkmark.shield.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(DZTheme.okColor(for: scheme))
-                    Text(l10n.p1CleanVPSBadge)
-                        .font(DZFont.bodySemibold)
-                        .foregroundStyle(DZTheme.okColor(for: scheme))
-
-                    Spacer(minLength: 0)
-                }
-            }
+            statusBanner(
+                tone: .ok,
+                icon: "checkmark.shield.fill",
+                iconColor: DZTheme.okColor(for: scheme),
+                text: l10n.p1CleanVPSBadge,
+                font: DZFont.bodySemibold
+            )
         } else {
             let tint = report.kind == .thirdPartyAWG ? DZTheme.errColor(for: scheme) : DZTheme.warnColor(for: scheme)
             let tone: DZBadgeTone = report.kind == .thirdPartyAWG ? .error : .warning
@@ -311,7 +271,7 @@ struct Step1ServerAccessView: View {
 
                     Text(l10n.p1ExistingSubtitle(report))
                         .font(DZFont.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(secondaryColor)
                         .fixedSize(horizontal: false, vertical: true)
 
                     // Action Row: Remove previous setup / Clean up server
@@ -322,7 +282,7 @@ struct Step1ServerAccessView: View {
                                     .controlSize(.small)
                                 Text(l10n.p1CleaningInProgress)
                                     .font(DZFont.captionMedium)
-                                    .foregroundStyle(.primary)
+                                    .foregroundStyle(primaryColor)
                             }
                         } else {
                             Button {
@@ -330,7 +290,7 @@ struct Step1ServerAccessView: View {
                             } label: {
                                 HStack(spacing: 5) {
                                     Image(systemName: "trash.fill")
-                                        .font(.system(size: 11, weight: .semibold))
+                                        .font(.system(size: 12, weight: .semibold))
                                     Text(report.supportsBaseUninstall ? l10n.p1UninstallBaseButton : l10n.p1CleanThirdPartyButton)
                                         .lineLimit(1)
                                 }
@@ -365,15 +325,15 @@ struct Step1ServerAccessView: View {
                         DZSectionLabel(l10n.historyCardTitle)
                         Text(l10n.historySubtitle)
                             .font(DZFont.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(secondaryColor)
                     }
                     Spacer()
                     Button(l10n.historyClearAll) {
                         vm.clearHistory()
                     }
                     .buttonStyle(.plain)
-                    .font(DZFont.control)
-                    .foregroundStyle(.secondary)
+                    .font(DZFont.controlSemibold)
+                    .foregroundStyle(secondaryColor)
                     .disabled(vm.isStep1Busy)
                 }
 
@@ -398,7 +358,7 @@ struct Step1ServerAccessView: View {
             case .inProgress: return .warning
             }
         }()
-        let hasLog = vm.historyLogURL(for: entry) != nil
+        let hasLog = vm.cachedHistoryLogURL(for: entry) != nil
 
         return DZSubtleCard(padding: 12) {
             HStack(alignment: .center, spacing: 10) {
@@ -406,6 +366,7 @@ struct Step1ServerAccessView: View {
                     HStack(spacing: 8) {
                         Text(verbatim: entry.displayHost)
                             .font(DZFont.valueMono)
+                            .foregroundStyle(primaryColor)
                             .lineLimit(1)
                             .truncationMode(.middle)
                         DZBadge(l10n.historyStatusLabel(entry.status), tone: tone)
@@ -413,7 +374,7 @@ struct Step1ServerAccessView: View {
                     }
                     Text(verbatim: "SSH :\(entry.activeSSHPortDisplay) · \(entry.config.serverName) · \(l10n.sidebarDevicesCount(entry.config.clients.count))")
                         .font(DZFont.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(subtleTextColor)
                         .lineLimit(1)
                 }
 
@@ -426,7 +387,7 @@ struct Step1ServerAccessView: View {
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "play.fill")
-                                    .font(.system(size: 11))
+                                    .font(.system(size: 12))
                                 Text(l10n.historyResumeButton)
                                     .lineLimit(1)
                             }
@@ -441,7 +402,7 @@ struct Step1ServerAccessView: View {
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "doc.text")
-                                .font(.system(size: 11))
+                                .font(.system(size: 12))
                             Text(l10n.historyLogButton)
                                 .lineLimit(1)
                         }
@@ -455,10 +416,11 @@ struct Step1ServerAccessView: View {
                         vm.deleteHistoryEntry(id: entry.id)
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 12, weight: .semibold))
                     }
                     .buttonStyle(DZIconButtonStyle(compact: true))
-                    .help(l10n.historyClearAll)
+                    .help(l10n.historyRemoveEntry)
+                    .accessibilityLabel(l10n.historyRemoveEntry)
                     .disabled(vm.isStep1Busy)
                 }
             }
@@ -466,14 +428,31 @@ struct Step1ServerAccessView: View {
     }
 
     private func historyPersistenceBanner(_ message: String) -> some View {
-        DZStatusBanner(tone: .warning) {
+        statusBanner(
+            tone: .warning,
+            icon: "externaldrive.badge.exclamationmark",
+            iconColor: DZTheme.warnColor(for: scheme),
+            text: message,
+            textColor: primaryColor
+        )
+    }
+
+    private func statusBanner(
+        tone: DZBadgeTone,
+        icon: String,
+        iconColor: Color,
+        text: String,
+        textColor: Color? = nil,
+        font: Font = DZFont.captionMedium
+    ) -> some View {
+        DZStatusBanner(tone: tone) {
             HStack(alignment: .center, spacing: 8) {
-                Image(systemName: "externaldrive.badge.exclamationmark")
+                Image(systemName: icon)
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(DZTheme.warnColor(for: scheme))
-                Text(message)
-                    .font(DZFont.captionMedium)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(iconColor)
+                Text(text)
+                    .font(font)
+                    .foregroundStyle(textColor ?? iconColor)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }

@@ -162,22 +162,30 @@ public struct DeployConfig: Sendable, Equatable, Codable {
         if routingMode == .custom && !Self.isValidCustomRouteCIDRs(customRouteCIDRs) {
             return false
         }
-        if !Self.isValidTunnelCIDR(tunnelSubnet) {
+        if !Self.isValidTunnelCIDR(tunnelSubnet, protocolVersion: protocolVersion) {
             return false
         }
         if !Self.isValidDNSList(clientDNS) {
             return false
         }
-        if !Self.isValidFail2banDuration(fail2banBanTime) || !Self.isValidFail2banDuration(fail2banFindTime) {
+        if !Self.isValidCustomEndpoint(customEndpoint) {
+            return false
+        }
+        if !Self.isValidFail2banDuration(fail2banBanTime) || !Self.isValidFail2banDuration(fail2banFindTime, allowPermanent: false) {
             return false
         }
         if !Self.isValidFail2banIgnoreList(fail2banExtraIgnoreIPs) {
             return false
         }
-        if serverName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if !Self.isValidServerName(serverName) {
             return false
         }
         return true
+    }
+
+    /// Maximum client peers supported by `tunnelSubnet` (network + server + broadcast are reserved).
+    public var maxClientsForTunnelSubnet: Int {
+        Self.maxClientsForTunnelSubnet(tunnelSubnet, protocolVersion: protocolVersion)
     }
 
     /// Returns a copy stripped of all root passwords for safe persistence in server history.
@@ -190,6 +198,7 @@ public struct DeployConfig: Sendable, Equatable, Codable {
 
     public var isStep4Valid: Bool {
         guard !clients.isEmpty else { return false }
+        guard clients.count <= maxClientsForTunnelSubnet else { return false }
         guard !exportFolderPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         let names = clients.map { $0.name.lowercased() }
         let hasUniqueNames = Set(names).count == names.count
@@ -204,6 +213,7 @@ public struct DeployConfig: Sendable, Equatable, Codable {
     public func buildInstallerArguments(activeSSHPort: Int) -> [String] {
         var args: [String] = [
             "--yes",
+            "--no-reboot",
             "--no-color",
             "--protocol=\(protocolVersion.rawValue)",
             "--ssh-port=\(activeSSHPort)"
@@ -233,16 +243,8 @@ public struct DeployConfig: Sendable, Equatable, Codable {
             args.append("--subnet=\(cleanSubnet)")
         }
 
-        // IPv6
-        switch ipv6Policy {
-        case .disable:
-            args.append("--disallow-ipv6")
-        case .allowHost:
-            args.append("--allow-ipv6")
-        case .enableTunnel:
-            args.append("--allow-ipv6")
-            args.append("--allow-ipv6-tunnel")
-        }
+        // IPv6 disabled unconditionally across all deployments (even for legacy history configs).
+        args.append("--disallow-ipv6")
 
         // Routing mode
         switch routingMode {
@@ -305,15 +307,88 @@ public struct DeployConfig: Sendable, Equatable, Codable {
         return port
     }
 
-    public static func isValidTunnelCIDR(_ cidr: String) -> Bool {
-        isValidCIDR(cidr, ipv4PrefixRange: 16...30, ipv6PrefixRange: nil)
+    public static func isValidTunnelCIDR(_ cidr: String, protocolVersion: AWGProtocolVersion = .v31) -> Bool {
+        let maxPrefix = (protocolVersion == .v31) ? 29 : 30
+        let trimmed = cidr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.allSatisfy({ $0.isASCII && !$0.isWhitespace }) else { return false }
+        let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              !parts[0].isEmpty,
+              !parts[1].isEmpty,
+              parts[1].unicodeScalars.allSatisfy({ $0.value >= 0x30 && $0.value <= 0x39 }),
+              let prefix = Int(parts[1]),
+              (16...maxPrefix).contains(prefix) else { return false }
+        let ip = String(parts[0])
+        var ipv4 = in_addr()
+        guard ip.withCString({ inet_pton(AF_INET, $0, &ipv4) }) == 1 else { return false }
+        let ipHostOrder = UInt32(bigEndian: ipv4.s_addr)
+        let mask: UInt32 = UInt32.max << (32 - prefix)
+        let network = ipHostOrder & mask
+        // bivlked installer accepts either the network address (.0) or server host (.1) within the subnet.
+        return ipHostOrder == network || ipHostOrder == (network &+ 1)
     }
 
-    /// Validates an IPv4 or IPv6 CIDR literal using `inet_pton`.
+    public static func maxClientsForTunnelSubnet(_ cidr: String, protocolVersion: AWGProtocolVersion = .v31) -> Int {
+        guard isValidTunnelCIDR(cidr, protocolVersion: protocolVersion) else { return 0 }
+        let trimmed = cidr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let slash = trimmed.lastIndex(of: "/"),
+              let prefix = Int(trimmed[trimmed.index(after: slash)...]),
+              (16...30).contains(prefix) else { return 0 }
+        return max(0, (1 << (32 - prefix)) - 3)
+    }
+
+    /// Validates optional custom endpoint (empty allowed; otherwise IPv4 address or RFC DNS hostname without scheme/path/port).
+    public static func isValidCustomEndpoint(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        guard trimmed.count <= 253,
+              trimmed.allSatisfy({ $0.isASCII && !$0.isWhitespace }),
+              !trimmed.contains("://"),
+              !trimmed.contains("/"),
+              !trimmed.contains(":"),
+              !trimmed.hasPrefix("-"),
+              !trimmed.hasSuffix("-"),
+              !trimmed.hasSuffix(".") else {
+            return false
+        }
+        if isValidIPAddress(trimmed) {
+            return true
+        }
+        let host = trimmed
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard !labels.isEmpty else { return false }
+        for label in labels {
+            guard !label.isEmpty, label.count <= 63, !label.hasPrefix("-"), !label.hasSuffix("-") else {
+                return false
+            }
+            guard label.unicodeScalars.allSatisfy({ s in
+                let v = s.value
+                return (v >= 0x30 && v <= 0x39)
+                    || (v >= 0x41 && v <= 0x5A)
+                    || (v >= 0x61 && v <= 0x7A)
+                    || v == 0x2D
+            }) else {
+                return false
+            }
+        }
+        // Reject malformed numeric-only hostnames like "999.999.999.999" or "12345".
+        if let lastLabel = labels.last,
+           lastLabel.unicodeScalars.allSatisfy({ $0.value >= 0x30 && $0.value <= 0x39 }) {
+            return false
+        }
+        return true
+    }
+
+    /// Validates server display name per `bivlked v6.4.0` (non-empty and <= 128 UTF-8 bytes).
+    public static func isValidServerName(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && trimmed.utf8.count <= 128
+    }
+
+    /// Validates an IPv4 CIDR literal using `inet_pton` (IPv6 CIDRs are disabled).
     public static func isValidCIDR(
         _ raw: String,
-        ipv4PrefixRange: ClosedRange<Int>? = 0...32,
-        ipv6PrefixRange: ClosedRange<Int>? = 0...128
+        ipv4PrefixRange: ClosedRange<Int>? = 0...32
     ) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.allSatisfy({ $0.isASCII && !$0.isWhitespace }) else { return false }
@@ -321,15 +396,12 @@ public struct DeployConfig: Sendable, Equatable, Codable {
         guard parts.count == 2,
               !parts[0].isEmpty,
               !parts[1].isEmpty,
+              parts[1].unicodeScalars.allSatisfy({ $0.value >= 0x30 && $0.value <= 0x39 }),
               let prefix = Int(parts[1]) else { return false }
         let ip = String(parts[0])
         var ipv4 = in_addr()
         if ip.withCString({ inet_pton(AF_INET, $0, &ipv4) }) == 1 {
             return ipv4PrefixRange?.contains(prefix) ?? false
-        }
-        var ipv6 = in6_addr()
-        if ip.withCString({ inet_pton(AF_INET6, $0, &ipv6) }) == 1 {
-            return ipv6PrefixRange?.contains(prefix) ?? false
         }
         return false
     }
@@ -343,11 +415,11 @@ public struct DeployConfig: Sendable, Equatable, Codable {
         return items.allSatisfy { isValidCIDR(String($0).trimmingCharacters(in: .whitespaces)) }
     }
 
-    /// Validates Fail2ban time tokens such as `1y`, `2h`, `30m`, `3600`, or `-1`.
-    public static func isValidFail2banDuration(_ raw: String) -> Bool {
+    /// Validates Fail2ban time tokens such as `1y`, `2h`, `30m`, `3600`, or `-1` (when `allowPermanent` is true).
+    public static func isValidFail2banDuration(_ raw: String, allowPermanent: Bool = true) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        if trimmed == "-1" { return true }
+        if allowPermanent && trimmed == "-1" { return true }
         guard trimmed.range(of: #"^[0-9]+[smhdwySMHDWY]?$"#, options: .regularExpression) != nil else {
             return false
         }
@@ -376,14 +448,10 @@ public struct DeployConfig: Sendable, Equatable, Codable {
         if trimmed.withCString({ inet_pton(AF_INET, $0, &ipv4) }) == 1 {
             return true
         }
-        var ipv6 = in6_addr()
-        if trimmed.withCString({ inet_pton(AF_INET6, $0, &ipv6) }) == 1 {
-            return true
-        }
         return false
     }
 
-    /// Validates comma-separated IPv4/IPv6 DNS addresses (empty string allowed to use installer default).
+    /// Validates comma-separated IPv4 DNS addresses (empty string allowed to use installer default).
     public static func isValidDNSList(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return true }
@@ -413,10 +481,19 @@ public struct DeployConfig: Sendable, Equatable, Codable {
     public static func sanitizeServerName(_ raw: String) -> String {
         let forbidden = CharacterSet(charactersIn: "'\"\\\n\r\t")
         let cleaned = raw.unicodeScalars.filter { !forbidden.contains($0) }
-        return String(String.UnicodeScalarView(cleaned))
-            .trimmingCharacters(in: .whitespaces)
-            .prefix(128)
-            .description
+        let trimmed = String(String.UnicodeScalarView(cleaned)).trimmingCharacters(in: .whitespaces)
+        if trimmed.utf8.count <= 128 {
+            return trimmed
+        }
+        var out = ""
+        var byteCount = 0
+        for ch in trimmed {
+            let chBytes = ch.utf8.count
+            if byteCount + chBytes > 128 { break }
+            out.append(ch)
+            byteCount += chBytes
+        }
+        return out
     }
 
     public static func generateStrongPassword(length: Int = 20) -> String {

@@ -19,12 +19,14 @@ public enum UserFacingError: Equatable, Sendable, Error {
     case sshPortInUse(port: Int)
     case sshPortReconnectFailed(port: Int)
     case sshPortBlockedRolledBack(port: Int, oldPort: Int)
+    case sshRollbackFailed(reason: String, snapshotPath: String)
     case rebootRequiredBeforeResume(rebootNumber: Int)
     case rebootVerificationRequired(rebootNumber: Int)
     case rebootStateMismatch(rebootNumber: Int, expectedState: Int, actualState: Int)
     case incompleteInstallStateDetected
     case remoteStateReadFailed(path: String)
     case installerSignatureInvalid
+    case installerUnsupportedVersion(version: String?)
     case aptRepositoryUnavailable
     case dnsUpdateFailed
     case bundledProfilesRemovalFailed
@@ -44,6 +46,7 @@ public enum UserFacingError: Equatable, Sendable, Error {
     case cancelled
     case sshOutputLimitExceeded
     case remoteCommandFailed(exitCode: Int32)
+    case cleanupResidualArtifactsDetected(artifacts: [DetectedAWGArtifact])
     case connectionOther(String)
 
     /// Detects malformed numeric IPv4 candidates such as `123.122.442.11` or `10.0.0.999`
@@ -76,6 +79,17 @@ public enum UserFacingError: Equatable, Sendable, Error {
         port: Int = 22,
         stdout: String = ""
     ) -> UserFacingError {
+        let combined = stdout.isEmpty ? stderr : "\(stdout)\n\(stderr)"
+
+        // Non-255, non-0 exits occur after SSH succeeded: classify remote APT errors vs command failure
+        // rather than misinterpreting remote stdout/stderr strings (e.g. chmod/curl/APT timeouts) as SSH auth/network failures.
+        if let code = exitCode, code != 255, code != 0 {
+            if HardeningScripts.isTransientAptRepositoryError(combined) {
+                return .aptRepositoryUnavailable
+            }
+            return .remoteCommandFailed(exitCode: code)
+        }
+
         let lower = stderr.lowercased()
 
         if lower.contains("remote host identification has changed")
@@ -114,12 +128,8 @@ public enum UserFacingError: Equatable, Sendable, Error {
             || lower.contains("kex_exchange_identification") {
             return .connectionReset
         }
-        let combined = stdout.isEmpty ? stderr : "\(stdout)\n\(stderr)"
         if HardeningScripts.isTransientAptRepositoryError(combined) {
             return .aptRepositoryUnavailable
-        }
-        if let code = exitCode, code != 255, code != 0 {
-            return .remoteCommandFailed(exitCode: code)
         }
         let clean = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
         return .connectionOther(clean)
@@ -160,15 +170,17 @@ public enum LogMessage: Equatable, Sendable {
     case verifyingSSHReconnect(port: Int)
     case rollingBackSSHPort(oldPort: Int, newPort: Int)
     case finalizingSSHPort(port: Int)
+    case confirmingSSHPort(port: Int)
     case reconnectedSSHPort(port: Int)
     case sshPortUnchanged(port: Int)
     case skippingReboot1(setupState: Int)
     case downloadingInstaller
-    case installerSignatureVerified(trustedComment: String)
+    case installerSignatureVerified(trustedComment: String, scriptVersion: String? = nil, blake2b512Hex: String? = nil)
     case preparingAptSources
     case aptSourcesUpdated
     case retryingTransientAptError(attempt: Int, maxAttempts: Int, waitSeconds: Int)
     case retryingSSHRateLimit(attempt: Int, maxAttempts: Int, waitSeconds: Int)
+    case retryingStateProbe(target: String, attempt: Int, maxAttempts: Int, reason: String, elapsedSeconds: Int, waitSeconds: Int)
     case runningInstallerStep1(args: String)
     case step1FinishedWaitingReboot1(exitCode: Int32)
     case skippingReboot2(setupState: Int)

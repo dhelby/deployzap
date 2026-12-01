@@ -43,10 +43,33 @@ public enum SecureFileError: LocalizedError, Sendable {
 /// Atomic file writer that creates sensitive files directly with POSIX mode `0600`
 /// (eliminating any `0644` race window) and never silently ignores permission errors.
 public enum SecureFileWriter {
+    internal static func isFileNotFoundError(_ error: Error) -> Bool {
+        if let posixErr = error as? POSIXError, posixErr.code == .ENOENT {
+            return true
+        }
+        let nsErr = error as NSError
+        if nsErr.domain == NSCocoaErrorDomain &&
+            (nsErr.code == NSFileNoSuchFileError || nsErr.code == NSFileReadNoSuchFileError) {
+            return true
+        }
+        if nsErr.domain == NSPOSIXErrorDomain && nsErr.code == ENOENT {
+            return true
+        }
+        if let underlying = nsErr.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isFileNotFoundError(underlying)
+        }
+        return false
+    }
+
     public static func ensurePrivateDirectory(at url: URL, strictIfExisting: Bool = true) throws {
         let fm = FileManager.default
-        let existed = fm.fileExists(atPath: url.path)
-        if !existed {
+        var st = stat()
+        let existed = Darwin.lstat(url.path, &st) == 0
+        if existed {
+            guard (st.st_mode & S_IFMT) == S_IFDIR else {
+                throw SecureFileError.destinationNotRegularFile(path: url.path)
+            }
+        } else {
             try fm.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
         if !existed || strictIfExisting {

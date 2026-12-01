@@ -89,15 +89,11 @@ public struct KnownHostsStore: Sendable {
         let data: Data
         do {
             data = try Data(contentsOf: fileURL)
-        } catch let nsError as NSError {
-            if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError {
+        } catch {
+            if SecureFileWriter.isFileNotFoundError(error) {
                 return nil
             }
-            if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError,
-               underlying.domain == NSPOSIXErrorDomain && underlying.code == ENOENT {
-                return nil
-            }
-            throw KnownHostsError.readFailed(path: fileURL.path, detail: nsError.localizedDescription)
+            throw KnownHostsError.readFailed(path: fileURL.path, detail: error.localizedDescription)
         }
         guard let text = String(data: data, encoding: .utf8) else {
             throw KnownHostsError.invalidUTF8(path: fileURL.path)
@@ -122,15 +118,31 @@ public struct KnownHostsStore: Sendable {
     /// to a new port enforces the exact same host identity under `StrictHostKeyChecking=yes`.
     public func migrateEntries(host: String, fromPort: Int, toPort: Int) throws {
         guard fromPort != toPort else { return }
-        let existingContent = try readExistingContent()
-        try ensureFileExists()
-        let content = existingContent ?? ""
-        let fromPatterns = Self.hostPatterns(host: host, port: fromPort)
-        let toPatterns = Self.hostPatterns(host: host, port: toPort)
-        let canonicalToPattern = Self.hostPattern(host: host, port: toPort)
+        try rewriteEntries(
+            stripping: Self.hostPatterns(host: host, port: toPort),
+            collectingFrom: Self.hostPatterns(host: host, port: fromPort),
+            appendingTo: Self.hostPattern(host: host, port: toPort)
+        )
+    }
+
+    /// Removes pinned host key entries for `(host, port)` when the user explicitly confirms a host OS reinstall.
+    public func removeEntries(host: String, port: Int) throws {
+        try rewriteEntries(stripping: Self.hostPatterns(host: host, port: port))
+    }
+
+    private func rewriteEntries(
+        stripping targets: [String],
+        collectingFrom sourcePatterns: [String]? = nil,
+        appendingTo canonicalTarget: String? = nil
+    ) throws {
+        let content = try readExistingContent() ?? ""
+        try SecureFileWriter.ensurePrivateDirectory(
+            at: fileURL.deletingLastPathComponent(),
+            strictIfExisting: ownsParentDirectory
+        )
 
         var preservedLines: [String] = []
-        var migratedKeySuffixes: [String] = []
+        var collectedKeySuffixes: [String] = []
 
         for rawLine in content.split(whereSeparator: \.isNewline) {
             let line = String(rawLine)
@@ -148,13 +160,14 @@ public struct KnownHostsStore: Sendable {
             let keyRest = String(parts[1]).trimmingCharacters(in: .whitespaces)
             let rawTokens = hostsField.split(separator: ",").map(String.init)
 
-            if rawTokens.contains(where: { Self.tokenMatches($0, candidates: fromPatterns) }) && !migratedKeySuffixes.contains(keyRest) {
-                migratedKeySuffixes.append(keyRest)
+            if let sourcePatterns,
+               rawTokens.contains(where: { Self.tokenMatches($0, candidates: sourcePatterns) }),
+               !collectedKeySuffixes.contains(keyRest) {
+                collectedKeySuffixes.append(keyRest)
             }
 
-            // Drop any stale entry previously stored for `toPort` before adding migrated keys.
-            if rawTokens.contains(where: { Self.tokenMatches($0, candidates: toPatterns) }) {
-                let remaining = rawTokens.filter { !Self.tokenMatches($0, candidates: toPatterns) }
+            if rawTokens.contains(where: { Self.tokenMatches($0, candidates: targets) }) {
+                let remaining = rawTokens.filter { !Self.tokenMatches($0, candidates: targets) }
                 if !remaining.isEmpty {
                     preservedLines.append("\(remaining.joined(separator: ",")) \(keyRest)")
                 }
@@ -163,48 +176,13 @@ public struct KnownHostsStore: Sendable {
             }
         }
 
-        for keyRest in migratedKeySuffixes {
-            preservedLines.append("\(canonicalToPattern) \(keyRest)")
+        if let canonicalTarget {
+            for keyRest in collectedKeySuffixes {
+                preservedLines.append("\(canonicalTarget) \(keyRest)")
+            }
         }
 
         let updated = preservedLines.isEmpty ? "" : (preservedLines.joined(separator: "\n") + "\n")
-        try SecureFileWriter.writePrivateText(updated, to: fileURL)
-    }
-
-    /// Removes pinned host key entries for `(host, port)` when the user explicitly confirms a host OS reinstall.
-    public func removeEntries(host: String, port: Int) throws {
-        let existingContent = try readExistingContent()
-        try ensureFileExists()
-        let content = existingContent ?? ""
-        let targets = Self.hostPatterns(host: host, port: port)
-
-        var kept: [String] = []
-        for rawLine in content.split(whereSeparator: \.isNewline) {
-            let line = String(rawLine)
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else {
-                kept.append(line)
-                continue
-            }
-            let parts = trimmed.split(maxSplits: 1, whereSeparator: \.isWhitespace)
-            guard parts.count == 2 else {
-                kept.append(line)
-                continue
-            }
-            let hostsField = String(parts[0])
-            let keyRest = String(parts[1]).trimmingCharacters(in: .whitespaces)
-            let rawTokens = hostsField.split(separator: ",").map(String.init)
-            if rawTokens.contains(where: { Self.tokenMatches($0, candidates: targets) }) {
-                let remaining = rawTokens.filter { !Self.tokenMatches($0, candidates: targets) }
-                if !remaining.isEmpty {
-                    kept.append("\(remaining.joined(separator: ",")) \(keyRest)")
-                }
-            } else {
-                kept.append(line)
-            }
-        }
-
-        let updated = kept.isEmpty ? "" : (kept.joined(separator: "\n") + "\n")
         try SecureFileWriter.writePrivateText(updated, to: fileURL)
     }
 }

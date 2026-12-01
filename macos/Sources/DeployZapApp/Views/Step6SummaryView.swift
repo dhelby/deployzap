@@ -3,9 +3,12 @@ import DeployZapCore
 
 struct Step6SummaryView: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Bindable var vm: AppViewModel
 
     private var l10n: L10n { L10n(vm.language) }
+    private var primaryColor: Color { DZTheme.textPrimary(for: scheme, contrast: contrast) }
+    private var secondaryColor: Color { DZTheme.textSecondary(for: scheme, contrast: contrast) }
 
     var body: some View {
         if let res = vm.deploymentResult {
@@ -45,9 +48,10 @@ struct Step6SummaryView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(l10n.p6NoResultTitle)
                             .font(DZFont.heroTitle)
+                            .foregroundStyle(primaryColor)
                         Text(l10n.p6NoResultSubtitle)
                             .font(DZFont.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(secondaryColor)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -78,10 +82,11 @@ struct Step6SummaryView: View {
                     HStack(spacing: 8) {
                         Text(verbatim: res.serverName)
                             .font(DZFont.heroTitle)
+                            .foregroundStyle(primaryColor)
                             .lineLimit(1)
                         Text(verbatim: res.host)
                             .font(DZFont.metaMonoMedium)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(secondaryColor)
                             .lineLimit(1)
                     }
 
@@ -90,13 +95,13 @@ struct Step6SummaryView: View {
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "folder")
-                                .font(.system(size: 11, weight: .medium))
+                                .font(.system(size: 12, weight: .medium))
                             Text(verbatim: res.exportDirectory)
                                 .font(DZFont.metaMono)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                         }
-                        .foregroundStyle(DZTheme.accent(for: scheme))
+                        .foregroundStyle(DZTheme.accent(for: scheme, contrast: contrast))
                     }
                     .buttonStyle(.plain)
                     .help(l10n.openInFinder)
@@ -110,7 +115,7 @@ struct Step6SummaryView: View {
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "square.and.arrow.down")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold))
                             Text(l10n.p5SaveLogTxtButton)
                                 .lineLimit(1)
                         }
@@ -141,11 +146,11 @@ struct Step6SummaryView: View {
                     if res.serverAccessFilePath != nil {
                         HStack(spacing: 4) {
                             Image(systemName: "checkmark")
-                                .font(.system(size: 11, weight: .bold))
+                                .font(.system(size: 12, weight: .bold))
                             Text(verbatim: l10n.p6AccessFileCompact)
                                 .lineLimit(1)
                         }
-                        .font(DZFont.micro)
+                        .font(DZFont.microSemibold)
                         .foregroundStyle(DZTheme.okColor(for: scheme))
                     }
                 }
@@ -153,20 +158,22 @@ struct Step6SummaryView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(l10n.p6SSHLabel)
                         .font(DZFont.fieldLabel)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(secondaryColor)
                     Text(verbatim: sshTarget)
                         .font(DZFont.valueMono)
+                        .foregroundStyle(primaryColor)
                         .textSelection(.enabled)
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
                     Text(l10n.p6PasswordLabel)
                         .font(DZFont.fieldLabel)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(secondaryColor)
 
                     HStack(spacing: 6) {
                         Text(verbatim: vm.showSummaryPassword ? res.finalRootPassword : maskedPassword)
                             .font(DZFont.valueMono)
+                            .foregroundStyle(primaryColor)
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .textSelection(.enabled)
@@ -187,7 +194,7 @@ struct Step6SummaryView: View {
                             vm.copyToClipboard(res.finalRootPassword, toast: .copiedPassword)
                         } label: {
                             Image(systemName: "doc.on.doc")
-                                .font(.system(size: 11, weight: .medium))
+                                .font(.system(size: 12, weight: .medium))
                         }
                         .buttonStyle(DZIconButtonStyle(compact: true))
                         .help(l10n.copy)
@@ -202,7 +209,7 @@ struct Step6SummaryView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "terminal")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 12, weight: .semibold))
                         Text(l10n.p6CopySSHCommand)
                             .lineLimit(1)
                     }
@@ -233,7 +240,7 @@ struct Step6SummaryView: View {
         let ufwStatusIcon = ufwUnconfirmed ? "exclamationmark.triangle.fill" : "checkmark"
         let ufwStatusColor = res.ufwCleanedPort22
             ? DZTheme.okColor(for: scheme)
-            : (ufwUnconfirmed ? DZTheme.warnColor(for: scheme) : DZTheme.accent(for: scheme))
+            : (ufwUnconfirmed ? DZTheme.warnColor(for: scheme) : DZTheme.accent(for: scheme, contrast: contrast))
 
         return DZCard(padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
@@ -242,23 +249,24 @@ struct Step6SummaryView: View {
                     Spacer(minLength: 4)
                     HStack(spacing: 4) {
                         Image(systemName: ufwStatusIcon)
-                            .font(.system(size: 11, weight: .bold))
+                            .font(.system(size: 12, weight: .bold))
                         Text(ufwStatusText)
                             .lineLimit(1)
                     }
-                    .font(DZFont.micro)
+                    .font(DZFont.microSemibold)
                     .foregroundStyle(ufwStatusColor)
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(l10n.p6ProtocolPortLabel)
                         .font(DZFont.fieldLabel)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(secondaryColor)
                     Text(verbatim: "AmneziaWG \(res.awgProtocol)")
                         .font(DZFont.bodySemibold)
+                        .foregroundStyle(primaryColor)
                     Text(verbatim: "UDP :\(res.awgPort) · \(res.awgSubnetCIDR)")
                         .font(DZFont.metaMono)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(secondaryColor)
                         .textSelection(.enabled)
                 }
 
@@ -266,7 +274,7 @@ struct Step6SummaryView: View {
                     HStack(spacing: 6) {
                         Text(l10n.p6Fail2banLabel)
                             .font(DZFont.fieldLabel)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(secondaryColor)
                         if res.fail2banActive {
                             Circle()
                                 .fill(DZTheme.okColor(for: scheme))
@@ -275,16 +283,17 @@ struct Step6SummaryView: View {
                     }
                     Text(f2bSummary)
                         .font(DZFont.bodyMedium)
+                        .foregroundStyle(primaryColor)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(l10n.p6ExclusionsLabel)
                         .font(DZFont.fieldLabel)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(secondaryColor)
                     Text(verbatim: exclusions)
                         .font(DZFont.metaMono)
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(primaryColor)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -326,11 +335,12 @@ struct Step6SummaryView: View {
                     cornerRadius: 8,
                     icon: client.deviceType.sfSymbol,
                     iconSize: 13,
-                    tint: DZTheme.accent(for: scheme)
+                    tint: DZTheme.accent(for: scheme, contrast: contrast)
                 )
 
                 Text(verbatim: client.name)
                     .font(DZFont.valueMono)
+                    .foregroundStyle(primaryColor)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .frame(minWidth: 140, alignment: .leading)
@@ -345,14 +355,14 @@ struct Step6SummaryView: View {
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "qrcode")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold))
                             Text(l10n.p6QRButton)
                                 .lineLimit(1)
                         }
                         .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(DZSecondaryButtonStyle(compact: true))
-                    .frame(width: 94)
+                    .frame(width: 98)
                     .disabled(!canShowQR)
 
                     if let vpnURI = client.vpnURIContent, !vpnURI.isEmpty {
@@ -361,18 +371,18 @@ struct Step6SummaryView: View {
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: "link")
-                                    .font(.system(size: 11, weight: .semibold))
+                                    .font(.system(size: 12, weight: .semibold))
                                 Text(verbatim: "vpn://")
                                     .lineLimit(1)
                             }
                             .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(DZSecondaryButtonStyle(compact: true))
-                        .frame(width: 92)
+                        .frame(width: 96)
                         .help(l10n.p6CopyVpnButton)
                     } else {
                         Color.clear
-                            .frame(width: 92, height: 26)
+                            .frame(width: 96, height: 26)
                     }
                 }
             }
@@ -384,6 +394,7 @@ struct Step6SummaryView: View {
     private func qrModalSheet(for artifact: ExportedClientArtifact) -> some View {
         let qrImage = vm.selectedQRImage
         let isVpnURI = vm.qrModalShowsVpnURI
+        let subtleText = DZTheme.textSubtle(for: scheme, contrast: contrast)
 
         return ZStack {
             DZAmbientCanvasBackground()
@@ -393,16 +404,17 @@ struct Step6SummaryView: View {
                     HStack(spacing: 8) {
                         Image(systemName: artifact.deviceType.sfSymbol)
                             .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(DZTheme.accent(for: scheme))
+                            .foregroundStyle(DZTheme.accent(for: scheme, contrast: contrast))
                         Text(verbatim: artifact.name)
                             .font(DZFont.heroMono)
+                            .foregroundStyle(primaryColor)
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
 
                     Text(isVpnURI ? l10n.p6QRModalSubtitle : l10n.p6QRModalConfSubtitle)
                         .font(DZFont.body)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(secondaryColor)
                         .multilineTextAlignment(.center)
                 }
 
@@ -411,7 +423,7 @@ struct Step6SummaryView: View {
                         .fill(Color.white)
                         .overlay(
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(DZTheme.border(for: scheme), lineWidth: 1)
+                                .strokeBorder(DZTheme.border(for: scheme, highContrast: contrast == .increased), lineWidth: 1)
                         )
                         .shadow(color: .black.opacity(0.08), radius: 12, y: 4)
 
@@ -423,13 +435,14 @@ struct Step6SummaryView: View {
                             .frame(width: 204, height: 204)
                             .padding(16)
                     } else {
+                        let lightSubtle = DZTheme.textSecondary(for: .light, contrast: contrast)
                         VStack(spacing: 10) {
                             Image(systemName: "qrcode")
                                 .font(.system(size: 52))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(lightSubtle)
                             Text(l10n.p6QRUnavailable)
                                 .font(DZFont.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(lightSubtle)
                                 .multilineTextAlignment(.center)
                         }
                         .padding(24)
@@ -442,7 +455,7 @@ struct Step6SummaryView: View {
                         HStack(spacing: 8) {
                             Text(verbatim: vpnURI)
                                 .font(DZFont.metaMono)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(subtleText)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                                 .textSelection(.enabled)
@@ -455,7 +468,7 @@ struct Step6SummaryView: View {
                                 HStack(spacing: 4) {
                                     if vm.qrModalCopied {
                                         Image(systemName: "checkmark")
-                                            .font(.system(size: 11, weight: .bold))
+                                            .font(.system(size: 12, weight: .bold))
                                             .foregroundStyle(DZTheme.okColor(for: scheme))
                                     }
                                     Text(vm.qrModalCopied ? l10n.p6CopiedInline : l10n.copy)
@@ -469,7 +482,7 @@ struct Step6SummaryView: View {
                 }
 
                 Button {
-                    vm.closeQRModal()
+                    vm.selectedQRArtifact = nil
                 } label: {
                     Text(l10n.close)
                         .frame(minWidth: 100)
@@ -479,6 +492,7 @@ struct Step6SummaryView: View {
             }
             .padding(24)
         }
+        .foregroundStyle(primaryColor)
         .frame(width: 364)
     }
 }

@@ -141,6 +141,7 @@ public struct ServerInspection: Equatable, Sendable {
     public let clientPublicIPv4: String
     public let isSupportedOS: Bool
     public let isRootUser: Bool
+    public let isComplete: Bool
     public let existingInstallation: ExistingInstallationReport
 
     public init(
@@ -151,6 +152,7 @@ public struct ServerInspection: Equatable, Sendable {
         arch: String,
         clientPublicIPv4: String,
         isRootUser: Bool = true,
+        isComplete: Bool = true,
         existingInstallation: ExistingInstallationReport = .clean
     ) {
         self.osID = osID
@@ -161,6 +163,7 @@ public struct ServerInspection: Equatable, Sendable {
         self.clientPublicIPv4 = clientPublicIPv4
         self.isSupportedOS = (osID.lowercased() == "ubuntu" && (osVersion == "24.04" || osVersion == "26.04"))
         self.isRootUser = isRootUser
+        self.isComplete = isComplete
         self.existingInstallation = existingInstallation
     }
 }

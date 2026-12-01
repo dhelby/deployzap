@@ -86,10 +86,9 @@ public struct L10n: Sendable {
     }
 
     public func stepProgress(_ step: WizardStep) -> String {
-        if step == .welcome {
-            return isRU ? "Обзор" : "Overview"
-        }
-        return isRU ? "Шаг \(step.rawValue) из 6" : "Step \(step.rawValue) of 6"
+        isRU
+            ? "Шаг \(step.displayNumber) из \(WizardStep.allCases.count)"
+            : "Step \(step.displayNumber) of \(WizardStep.allCases.count)"
     }
 
     public func pipelineStageTitle(_ stage: PipelineStageID) -> String {
@@ -154,9 +153,6 @@ public struct L10n: Sendable {
 
     // MARK: - Step 0: Welcome
 
-    public var welcomeHeroBadge: String { "bivlked" }
-    public var welcomeOSBadge: String { "Ubuntu 24.04 / 26.04" }
-
     public var welcomeRequirements: String {
         isRU
             ? "Требования: чистый VPS на Ubuntu 24.04 LTS или 26.04 с доступом по root и паролю."
@@ -179,9 +175,6 @@ public struct L10n: Sendable {
         isRU
             ? "Ставит AWG-сервер актуальной версии. Автор скрипта bivlked ("
             : "Installs the latest AWG server version. Script by bivlked ("
-    }
-    public var welcomeCard2DescLink: String {
-        "https://bivlked.github.io/amneziawg-installer/"
     }
     public var welcomeCard2LinkLabel: String {
         "bivlked/amneziawg-installer"
@@ -248,8 +241,8 @@ public struct L10n: Sendable {
     }
     public var p1ResumePasswordPrompt: String {
         isRU
-            ? "Для продолжения настройки введите пароль root для этого сервера."
-            : "Enter the root password for this server to resume deployment."
+            ? "Для продолжения настройки введите пароль root и выполните «Проверить соединение»."
+            : "Enter the root password and click Test Connection to resume deployment."
     }
     public var p1ResumeNowButton: String {
         isRU ? "Продолжить установку" : "Resume Deployment"
@@ -265,6 +258,9 @@ public struct L10n: Sendable {
     public var p3EmptyServerNameWarn: String {
         isRU ? "Укажите название сервера." : "Enter a server name."
     }
+    public var p3ServerNameTooLongWarn: String {
+        isRU ? "Название сервера не должно превышать 128 байт (UTF-8)." : "Server name must not exceed 128 UTF-8 bytes."
+    }
     public var p3InvalidRoutesWarn: String {
         isRU
             ? "Укажите корректные подсети CIDR через запятую (например, 10.0.0.0/8)."
@@ -272,8 +268,13 @@ public struct L10n: Sendable {
     }
     public var p3InvalidSubnetWarn: String {
         isRU
-            ? "Укажите корректную IPv4-подсеть (/16–/30), например 10.9.9.1/24."
-            : "Enter a valid IPv4 subnet (/16–/30), e.g. 10.9.9.1/24."
+            ? "Укажите корректную IPv4-подсеть (/16–/29 для AWG 3.1, адрес сети или .1), например 10.9.9.1/24."
+            : "Enter a valid IPv4 subnet (/16–/29 for AWG 3.1, network or .1 host), e.g. 10.9.9.1/24."
+    }
+    public var p3InvalidEndpointWarn: String {
+        isRU
+            ? "Укажите корректный IPv4 или доменное имя без схемы и порта (например, vpn.example.com)."
+            : "Enter a valid IPv4 address or hostname without scheme or port (e.g. vpn.example.com)."
     }
     public var p3InvalidFail2banDurationWarn: String {
         isRU
@@ -356,8 +357,8 @@ public struct L10n: Sendable {
     }
     public var p2AccessSaveDisabledNote: String {
         isRU
-            ? "Пароль и порт SSH применяются уже на этапе 1, до экспорта. Запись server-access.txt сейчас отключена на Шаге 4 — при необходимости скопируйте пароль кнопкой выше."
-            : "The SSH port and root password apply during Stage 1, before export. Saving server-access.txt is currently disabled on Step 4 — copy the password above if needed."
+            ? "Пароль и порт SSH применяются уже на этапе 1, до экспорта. Запись server-access.txt сейчас отключена на шаге «Устройства» — при необходимости скопируйте пароль кнопкой выше."
+            : "The SSH port and root password apply during Stage 1, before export. Saving server-access.txt is currently disabled on the Devices step — copy the password above if needed."
     }
     public var p2CopyPasswordBeforeRunHint: String {
         isRU
@@ -390,16 +391,16 @@ public struct L10n: Sendable {
                 return p2AccessSaveDisabledNote
             case (true, false):
                 return isRU
-                    ? "Новый пароль применяется уже на этапе 1, до экспорта. Запись server-access.txt сейчас отключена на Шаге 4 — скопируйте пароль кнопкой выше до запуска."
-                    : "The new password applies during Stage 1, before export. Saving server-access.txt is currently disabled on Step 4 — copy the password above before starting."
+                    ? "Новый пароль применяется уже на этапе 1, до экспорта. Запись server-access.txt сейчас отключена на шаге «Устройства» — скопируйте пароль кнопкой выше до запуска."
+                    : "The new password applies during Stage 1, before export. Saving server-access.txt is currently disabled on the Devices step — copy the password above before starting."
             case (false, true):
                 return isRU
-                    ? "Новый порт SSH применяется уже на этапе 1, до экспорта. Запись server-access.txt сейчас отключена на Шаге 4."
-                    : "The new SSH port applies during Stage 1, before export. Saving server-access.txt is currently disabled on Step 4."
+                    ? "Новый порт SSH применяется уже на этапе 1, до экспорта. Запись server-access.txt сейчас отключена на шаге «Устройства»."
+                    : "The new SSH port applies during Stage 1, before export. Saving server-access.txt is currently disabled on the Devices step."
             case (false, false):
                 return isRU
-                    ? "Запись server-access.txt отключена на Шаге 4. Текущие реквизиты доступа останутся без изменений."
-                    : "Saving server-access.txt is disabled on Step 4. Current SSH credentials will remain unchanged."
+                    ? "Запись server-access.txt отключена на шаге «Устройства». Текущие реквизиты доступа останутся без изменений."
+                    : "Saving server-access.txt is disabled on the Devices step. Current SSH credentials will remain unchanged."
             }
         }
     }
@@ -478,10 +479,6 @@ public struct L10n: Sendable {
     }
     public var p3SubnetLabel: String { isRU ? "Подсеть туннеля" : "Tunnel Subnet" }
     public var p3DNSLabel: String { isRU ? "DNS для клиентов" : "Client DNS" }
-    public var p3IPv6Label: String { isRU ? "Политика IPv6" : "IPv6 Policy" }
-    public var p3IPv6Disable: String { isRU ? "Отключить IPv6" : "Disable IPv6" }
-    public var p3IPv6AllowHost: String { isRU ? "Оставить на хосте" : "Allow on Host" }
-    public var p3IPv6Tunnel: String { isRU ? "Включить в туннеле" : "Enable in Tunnel" }
     public var p3IsolateLabel: String {
         isRU ? "Изолировать клиентов друг от друга" : "Isolate clients from each other"
     }
@@ -530,6 +527,11 @@ public struct L10n: Sendable {
     }
     public var p4DuplicateNameWarn: String {
         isRU ? "Имена устройств должны быть уникальными." : "Device names must be unique."
+    }
+    public func p4TooManyClientsWarn(maxClients: Int, subnet: String) -> String {
+        isRU
+            ? "Подсеть \(subnet) вмещает максимум \(maxClients) клиентов."
+            : "Subnet \(subnet) supports at most \(maxClients) clients."
     }
     public var p4ExportCardTitle: String {
         isRU ? "Локальный экспорт на Mac" : "Local Export on Mac"
@@ -695,9 +697,6 @@ public struct L10n: Sendable {
         isRU ? "QR-код недоступен для этого профиля." : "QR code is unavailable for this profile."
     }
     public var p6CopiedInline: String { isRU ? "Скопировано" : "Copied" }
-    public var p6AccessFileSaved: String {
-        isRU ? "Файл доступов сохранён" : "Access file saved"
-    }
     public var p6CopiedSSH: String {
         isRU ? "Команда SSH скопирована" : "SSH command copied"
     }
@@ -901,6 +900,10 @@ public struct L10n: Sendable {
         isRU ? "Очистить" : "Clear"
     }
 
+    public var historyRemoveEntry: String {
+        isRU ? "Удалить из истории" : "Remove from history"
+    }
+
     public func historyStatusLabel(_ status: ServerHistoryStatus) -> String {
         switch status {
         case .completed:
@@ -1022,16 +1025,22 @@ public struct L10n: Sendable {
             return isRU ? "Для настройки требуется пользователь root" : "Root user access is required"
         case .thirdPartyAWGBlocked:
             return isRU
-                ? "На сервере найдена сторонняя установка AmneziaWG — сначала очистите сервер на Шаге 1"
-                : "Third-party AmneziaWG installation found — clean up the server on Step 1 first"
+                ? "На сервере найдена сторонняя установка AmneziaWG — сначала очистите сервер на шаге «Сервер»"
+                : "Third-party AmneziaWG installation found — clean up the server on the Server step first"
         case .existingInstallationRequiresCleanup:
             return isRU
-                ? "На сервере уже есть установка AmneziaWG — удалите её на Шаге 1 перед повторной настройкой"
-                : "An existing AmneziaWG installation was found — remove it on Step 1 before reinstalling"
+                ? "На сервере уже есть установка AmneziaWG — удалите её на шаге «Сервер» перед повторной настройкой"
+                : "An existing AmneziaWG installation was found — remove it on the Server step before reinstalling"
         case .incompleteManualInstallationRequiresCleanup:
             return isRU
-                ? "Найдена незавершённая ручная установка AmneziaWG без установщика DeployZap — сначала очистите сервер на Шаге 1"
-                : "An incomplete manual AmneziaWG installation was found without DeployZap's installer — clean up the server on Step 1 first"
+                ? "Найдена незавершённая ручная установка AmneziaWG без установщика DeployZap — сначала очистите сервер на шаге «Сервер»"
+                : "An incomplete manual AmneziaWG installation was found without DeployZap's installer — clean up the server on the Server step first"
+        case .cleanupResidualArtifactsDetected(let artifacts):
+            let labels = artifacts.map { p1ArtifactLabel($0) }.joined(separator: ", ")
+            let suffix = labels.isEmpty ? "" : " (\(labels))"
+            return isRU
+                ? "Скрипт очистки завершился, но повторная проверка всё ещё обнаружила следы AmneziaWG\(suffix) — проверьте журнал очистки"
+                : "Cleanup script finished, but re-inspection still detected AmneziaWG traces\(suffix) — review the cleanup log"
         case .sshPortInUse(let port):
             return isRU
                 ? "Порт \(port) уже занят другим сервисом на сервере — выберите другой SSH-порт"
@@ -1044,6 +1053,11 @@ public struct L10n: Sendable {
             return isRU
                 ? "Новый порт \(port) заблокирован со стороны сети — доступ возвращён на порт \(oldPort)"
                 : "New port \(port) is unreachable — SSH access was restored on port \(oldPort)"
+        case .sshRollbackFailed(let reason, let snapshotPath):
+            let detail = reason.isEmpty ? "" : (isRU ? " (\(reason))" : " (\(reason))")
+            return isRU
+                ? "Не удалось откатить конфигурацию SSH\(detail) — снимок конфигурации сохранён на сервере в \(snapshotPath)"
+                : "Failed to roll back SSH configuration\(detail) — config snapshot preserved at \(snapshotPath)"
         case .rebootRequiredBeforeResume(let n):
             return isRU
                 ? "Предыдущая перезагрузка #\(n) не была выполнена (boot_id не изменился) — перезагрузите VPS и повторите этап"
@@ -1058,8 +1072,8 @@ public struct L10n: Sendable {
                 : "Reboot #\(n) occurred, but the installer pass did not complete (setup_state=\(actual), expected \(expected)) — retry this stage"
         case .incompleteInstallStateDetected:
             return isRU
-                ? "На сервере обнаружены следы незавершённой установки (manage_amneziawg.sh без активного сервиса или конфига awg0) — очистите сервер на Шаге 1 и запустите заново"
-                : "Incomplete server installation detected (manage_amneziawg.sh without an active awg0 service/config) — clean up the server on Step 1 and re-run"
+                ? "На сервере обнаружены следы незавершённой установки (manage_amneziawg.sh без активного сервиса или конфига awg0) — очистите сервер на шаге «Сервер» и запустите заново"
+                : "Incomplete server installation detected (manage_amneziawg.sh without an active awg0 service/config) — clean up the server on the Server step and re-run"
         case .remoteStateReadFailed(let path):
             return isRU
                 ? "Не удалось прочитать или сохранить файл состояния на сервере (\(path)) — проверьте доступ по SSH и повторите этап"
@@ -1068,6 +1082,11 @@ public struct L10n: Sendable {
             return isRU
                 ? "Не удалось подтвердить цифровую подпись установщика — запуск отменён"
                 : "Installer digital signature verification failed — launch aborted"
+        case .installerUnsupportedVersion(let version):
+            let verSuffix = version.map { " (v\($0))" } ?? ""
+            return isRU
+                ? "Установщик AmneziaWG\(verSuffix) устарел (требуется v6.3.11+ с поддержкой --no-reboot) — очистите сервер на шаге «Сервер» и запустите установку заново"
+                : "AmneziaWG installer\(verSuffix) is outdated (v6.3.11+ with --no-reboot required) — clean up the server on the Server step and run setup again"
         case .aptRepositoryUnavailable:
             return isRU
                 ? "Репозиторий Ubuntu/Launchpad временно недоступен (ошибка 503 или загрузки пакетов) — повторите этап чуть позже"
@@ -1232,6 +1251,10 @@ public struct L10n: Sendable {
             return isRU
                 ? "Новый порт \(port) подтверждён — закрытие старого SSH-порта..."
                 : "New port \(port) verified — closing previous SSH port..."
+        case .confirmingSSHPort(let port):
+            return isRU
+                ? "Подтверждение нового SSH-подключения на порту \(port)..."
+                : "Confirming fresh strict SSH connection on port \(port)..."
         case .reconnectedSSHPort(let port):
             return isRU
                 ? "SSH успешно переподключён на порту \(port)"
@@ -1246,10 +1269,18 @@ public struct L10n: Sendable {
                 : "Skipping pass 1 and reboot #1 (setup state: \(setupState))"
         case .downloadingInstaller:
             return isRU ? "Загрузка установщика AmneziaWG..." : "Downloading AmneziaWG installer..."
-        case .installerSignatureVerified(let comment):
+        case .installerSignatureVerified(let comment, let scriptVersion, let blake2b512Hex):
+            var extra: [String] = []
+            if let scriptVersion, !scriptVersion.isEmpty {
+                extra.append(isRU ? "версия \(scriptVersion)" : "v\(scriptVersion)")
+            }
+            if let blake2b512Hex, !blake2b512Hex.isEmpty {
+                extra.append("BLAKE2b-512: \(blake2b512Hex)")
+            }
+            let suffix = extra.isEmpty ? "" : " (\(extra.joined(separator: ", ")))"
             return isRU
-                ? "Подпись установщика подтверждена: \(comment)"
-                : "Installer signature verified: \(comment)"
+                ? "Подпись установщика подтверждена: \(comment)\(suffix)"
+                : "Installer signature verified: \(comment)\(suffix)"
         case .preparingAptSources:
             return isRU
                 ? "Настройка параметров отказоустойчивости APT..."
@@ -1266,14 +1297,18 @@ public struct L10n: Sendable {
             return isRU
                 ? "Ограничение частоты SSH (UFW limit) — повтор подключения \(attempt)/\(maxAttempts) через \(waitSeconds) сек..."
                 : "SSH rate limit reached (UFW limit) — retrying connection \(attempt)/\(maxAttempts) in \(waitSeconds)s..."
+        case .retryingStateProbe(let target, let attempt, let maxAttempts, let reason, let elapsedSeconds, let waitSeconds):
+            return isRU
+                ? "Повтор SSH-зонда (\(target), попытка \(attempt)/\(maxAttempts), причина: \(reason), прошло \(elapsedSeconds) сек) через \(waitSeconds) сек..."
+                : "Retrying SSH probe (\(target), attempt \(attempt)/\(maxAttempts), reason: \(reason), elapsed \(elapsedSeconds)s) in \(waitSeconds)s..."
         case .runningInstallerStep1(let args):
             return isRU
                 ? "Запуск этапа 1 установщика (\(args))..."
                 : "Running installer pass 1 (\(args))..."
         case .step1FinishedWaitingReboot1(let exitCode):
             return isRU
-                ? "Этап 1 завершён (код \(exitCode)), ожидание перезагрузки #1..."
-                : "Pass 1 finished (exit \(exitCode)), waiting for reboot #1..."
+                ? "Этап 1 завершён (код \(exitCode)), запуск и ожидание перезагрузки #1..."
+                : "Pass 1 finished (exit \(exitCode)), triggering and waiting for reboot #1..."
         case .skippingReboot2(let setupState):
             return isRU
                 ? "Пропуск этапа 2 и перезагрузки #2 (состояние установки: \(setupState))"
@@ -1282,8 +1317,8 @@ public struct L10n: Sendable {
             return isRU ? "Продолжение установки AmneziaWG (этап 2)..." : "Resuming AmneziaWG installer (pass 2)..."
         case .step2FinishedWaitingReboot2(let exitCode):
             return isRU
-                ? "Этап 2 завершён (код \(exitCode)), ожидание перезагрузки #2..."
-                : "Pass 2 finished (exit \(exitCode)), waiting for reboot #2..."
+                ? "Этап 2 завершён (код \(exitCode)), запуск и ожидание перезагрузки #2..."
+                : "Pass 2 finished (exit \(exitCode)), triggering and waiting for reboot #2..."
         case .finalizingBaseInstaller:
             return isRU ? "Финализация базовой настройки AmneziaWG..." : "Finalizing AmneziaWG base setup..."
         case .baseInstallerCompleted:

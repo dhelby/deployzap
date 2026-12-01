@@ -269,8 +269,48 @@ public struct DownloadedClientFiles: Sendable {
               let text = String(data: confData, encoding: .utf8) else {
             return false
         }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !trimmed.isEmpty && trimmed.contains("[Interface]")
+        enum Section { case none, interface, peer, other }
+        var section: Section = .none
+        var sawInterface = false
+        var sawPeer = false
+        var hasPrivateKey = false
+        var hasAddress = false
+        var hasPublicKey = false
+        var hasEndpoint = false
+
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") { continue }
+            if line == "[Interface]" {
+                section = .interface
+                sawInterface = true
+                continue
+            }
+            if line == "[Peer]" {
+                section = .peer
+                sawPeer = true
+                continue
+            }
+            if line.hasPrefix("[") && line.hasSuffix("]") {
+                section = .other
+                continue
+            }
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let key = line[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
+            let val = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            guard !val.isEmpty else { continue }
+            switch section {
+            case .interface:
+                if key == "privatekey" { hasPrivateKey = true }
+                else if key == "address" { hasAddress = true }
+            case .peer:
+                if key == "publickey" { hasPublicKey = true }
+                else if key == "endpoint" { hasEndpoint = true }
+            default:
+                break
+            }
+        }
+        return sawInterface && sawPeer && hasPrivateKey && hasAddress && hasPublicKey && hasEndpoint
     }
 
     public var validVpnURIString: String? {
@@ -278,6 +318,69 @@ public struct DownloadedClientFiles: Sendable {
               let text = String(data: vpnURIData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
               text.hasPrefix("vpn://"),
               text.count > 6 else {
+            return nil
+        }
+        let payload = String(text.dropFirst(6))
+        guard (8...131072).contains(payload.utf8.count),
+              payload.unicodeScalars.allSatisfy({ scalar in
+                  let v = scalar.value
+                  return (v >= 0x41 && v <= 0x5A) // A-Z
+                      || (v >= 0x61 && v <= 0x7A) // a-z
+                      || (v >= 0x30 && v <= 0x39) // 0-9
+                      || v == 0x2B || v == 0x2F || v == 0x2D || v == 0x5F || v == 0x3D // + / - _ =
+              }) else {
+            return nil
+        }
+        var normalized = payload
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let rem = normalized.count % 4
+        if rem == 1 { return nil }
+        if rem > 0 {
+            normalized += String(repeating: "=", count: 4 - rem)
+        }
+        guard let decoded = Data(base64Encoded: normalized),
+              (6...65536).contains(decoded.count) else {
+            return nil
+        }
+        // Amnezia vpn:// payload uses Qt qCompress framing: 4-byte BE uncompressed size + zlib stream of JSON.
+        let expectedLen = (UInt32(decoded[0]) << 24)
+            | (UInt32(decoded[1]) << 16)
+            | (UInt32(decoded[2]) << 8)
+            | UInt32(decoded[3])
+        guard (2...262144).contains(expectedLen) else {
+            return nil
+        }
+        let compressed = Data(decoded.dropFirst(4))
+        guard !compressed.isEmpty else { return nil }
+
+        var stream = z_stream()
+        guard inflateInit_(&stream, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else {
+            return nil
+        }
+        defer { inflateEnd(&stream) }
+
+        var inflated = Data(count: Int(expectedLen))
+        let inflateResult: Int32 = compressed.withUnsafeBytes { inRaw in
+            guard let inBase = inRaw.baseAddress?.assumingMemoryBound(to: Bytef.self) else { return Z_DATA_ERROR }
+            return inflated.withUnsafeMutableBytes { outRaw in
+                guard let outBase = outRaw.baseAddress?.assumingMemoryBound(to: Bytef.self) else { return Z_DATA_ERROR }
+                stream.next_in = UnsafeMutablePointer(mutating: inBase)
+                stream.avail_in = uInt(compressed.count)
+                stream.next_out = outBase
+                stream.avail_out = uInt(expectedLen)
+                return inflate(&stream, Z_FINISH)
+            }
+        }
+        guard inflateResult == Z_STREAM_END,
+              stream.avail_in == 0,
+              stream.total_out == UInt(expectedLen) else {
+            return nil
+        }
+
+        guard let obj = try? JSONSerialization.jsonObject(with: inflated, options: []) as? [String: Any],
+              let containers = obj["containers"] as? [Any],
+              !containers.isEmpty else {
             return nil
         }
         return text
@@ -310,23 +413,6 @@ public struct DownloadedClientFiles: Sendable {
 }
 
 public enum LocalExporter {
-    private static func isFileNotFoundError(_ error: Error) -> Bool {
-        if let posixErr = error as? POSIXError, posixErr.code == .ENOENT {
-            return true
-        }
-        let nsErr = error as NSError
-        if nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileNoSuchFileError {
-            return true
-        }
-        if nsErr.domain == NSPOSIXErrorDomain && nsErr.code == ENOENT {
-            return true
-        }
-        if let underlying = nsErr.userInfo[NSUnderlyingErrorKey] as? Error {
-            return isFileNotFoundError(underlying)
-        }
-        return false
-    }
-
     public static func isExportFolderWritable(_ rawPath: String) -> Bool {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
@@ -407,7 +493,11 @@ public enum LocalExporter {
         }
 
         let fm = FileManager.default
-        let baseURL = URL(fileURLWithPath: (config.exportFolderPath as NSString).expandingTildeInPath, isDirectory: true)
+        let trimmedExportPath = config.exportFolderPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedExportPath.isEmpty else {
+            throw UserFacingError.invalidConfiguration
+        }
+        let baseURL = URL(fileURLWithPath: (trimmedExportPath as NSString).expandingTildeInPath, isDirectory: true)
         let baseExisted = fm.fileExists(atPath: baseURL.path)
         try fm.createDirectory(at: baseURL, withIntermediateDirectories: true)
 
@@ -628,7 +718,7 @@ public enum LocalExporter {
                 do {
                     try performRemove(entry.dst.path)
                 } catch {
-                    if !Self.isFileNotFoundError(error) {
+                    if !SecureFileWriter.isFileNotFoundError(error) {
                         removedDst = false
                         leftoverPaths.append(entry.dst.path)
                     }

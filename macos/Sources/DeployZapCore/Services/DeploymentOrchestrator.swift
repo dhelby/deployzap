@@ -42,6 +42,10 @@ public struct OrchestratorTiming: Sendable {
     public let rateLimitRetryBaseSeconds: Double
     public let aptRetryBaseSeconds: Double
     public let maxAptRetries: Int
+    public let probeCommandTimeoutSeconds: Double
+    public let stateProbeRetryBaseSeconds: Double
+    public let sshFinalizeWatchdogSeconds: Int
+    public let sshWatchdogRecoveryPollSeconds: Double
 
     public static let production = OrchestratorTiming(
         sshPortVerifyDelaySeconds: 2,
@@ -51,7 +55,11 @@ public struct OrchestratorTiming: Sendable {
         rebootTimeoutSeconds: 300,
         rateLimitRetryBaseSeconds: 10,
         aptRetryBaseSeconds: 15,
-        maxAptRetries: 3
+        maxAptRetries: 3,
+        probeCommandTimeoutSeconds: 25,
+        stateProbeRetryBaseSeconds: 3,
+        sshFinalizeWatchdogSeconds: 45,
+        sshWatchdogRecoveryPollSeconds: 5
     )
 
     public init(
@@ -62,7 +70,11 @@ public struct OrchestratorTiming: Sendable {
         rebootTimeoutSeconds: Double,
         rateLimitRetryBaseSeconds: Double,
         aptRetryBaseSeconds: Double = 15,
-        maxAptRetries: Int = 3
+        maxAptRetries: Int = 3,
+        probeCommandTimeoutSeconds: Double = 25,
+        stateProbeRetryBaseSeconds: Double = 3,
+        sshFinalizeWatchdogSeconds: Int = 45,
+        sshWatchdogRecoveryPollSeconds: Double = 5
     ) {
         self.sshPortVerifyDelaySeconds = sshPortVerifyDelaySeconds
         self.rebootInitialWaitSeconds = rebootInitialWaitSeconds
@@ -72,6 +84,10 @@ public struct OrchestratorTiming: Sendable {
         self.rateLimitRetryBaseSeconds = rateLimitRetryBaseSeconds
         self.aptRetryBaseSeconds = aptRetryBaseSeconds
         self.maxAptRetries = maxAptRetries
+        self.probeCommandTimeoutSeconds = probeCommandTimeoutSeconds
+        self.stateProbeRetryBaseSeconds = stateProbeRetryBaseSeconds
+        self.sshFinalizeWatchdogSeconds = sshFinalizeWatchdogSeconds
+        self.sshWatchdogRecoveryPollSeconds = sshWatchdogRecoveryPollSeconds
     }
 }
 
@@ -116,6 +132,7 @@ public actor DeploymentOrchestrator {
     private let installerURL: String
     private let installerMinisigURL: String
     private let timing: OrchestratorTiming
+    private let minimumInstallerVersion: (Int, Int, Int)?
 
     private struct RunState {
         var activeCredentials: SSHCredentials?
@@ -132,12 +149,14 @@ public actor DeploymentOrchestrator {
         ssh: any SSHTransport = SSHService(),
         installerURL: String = HardeningScripts.defaultInstallerURL,
         installerMinisigURL: String = HardeningScripts.defaultInstallerMinisigURL,
-        timing: OrchestratorTiming = .production
+        timing: OrchestratorTiming = .production,
+        minimumInstallerVersion: (Int, Int, Int)? = (6, 3, 11)
     ) {
         self.ssh = ssh
         self.installerURL = installerURL
         self.installerMinisigURL = installerMinisigURL
         self.timing = timing
+        self.minimumInstallerVersion = minimumInstallerVersion
     }
 
     public func run(
@@ -173,12 +192,12 @@ public actor DeploymentOrchestrator {
                 password: config.activePasswordAfterHardening
             )
             state.activeCredentials = resumedCreds
-            // Ensure host key is pinned on resumed connections (if e.g. resumed after restart on new port).
+            // Ensure host key is pinned on resumed connections (never silently TOFU on resume).
             if try await !ssh.hasPinnedHostKey(host: host, port: targetPort) {
                 if try await ssh.hasPinnedHostKey(host: host, port: initialPort) {
                     try await ssh.migrateHostKey(host: host, fromPort: initialPort, toPort: targetPort)
                 } else {
-                    _ = try await ssh.inspectServer(credentials: resumedCreds, allowTrustOnFirstUse: true)
+                    throw SSHError.userFacing(.hostKeyMismatch(host: host, port: targetPort))
                 }
             }
         } else {
@@ -200,7 +219,14 @@ public actor DeploymentOrchestrator {
                 case .preflight:
                     try await runPreflight(state: &state, callbacks: callbacks)
                 case .hardening:
-                    try await runHardening(config: config, initialPort: initialPort, targetPort: targetPort, state: &state, callbacks: callbacks)
+                    try await runHardening(
+                        config: config,
+                        initialPort: initialPort,
+                        targetPort: targetPort,
+                        allowInitialTOFU: startFromStage == .preflight,
+                        state: &state,
+                        callbacks: callbacks
+                    )
                 case .baseStep1Reboot1:
                     try await runBaseStep1AndReboot(config: config, activePort: targetPort, state: state, callbacks: callbacks)
                 case .baseStep2Reboot2:
@@ -216,6 +242,7 @@ public actor DeploymentOrchestrator {
                         config: config,
                         language: langNow,
                         activePort: targetPort,
+                        isResumedStage: startFromStage == .clientsAndExport,
                         state: &state,
                         callbacks: callbacks
                     )
@@ -306,6 +333,7 @@ public actor DeploymentOrchestrator {
         config: DeployConfig,
         initialPort: Int,
         targetPort: Int,
+        allowInitialTOFU: Bool = false,
         state: inout RunState,
         callbacks: DeploymentCallbacks
     ) async throws {
@@ -317,8 +345,11 @@ public actor DeploymentOrchestrator {
             : initialPinned
 
         // Ensure host key is pinned for the initial port unless the target port is already pinned,
-        // and allow falling through to target-port recovery if initialPort is unreachable during a port-migration resume.
+        // never silently TOFU on a direct retry/resume at hardening.
         if !initialPinned && !targetPinned {
+            guard allowInitialTOFU else {
+                throw SSHError.userFacing(.hostKeyMismatch(host: creds.host, port: creds.port))
+            }
             do {
                 _ = try await ssh.inspectServer(credentials: creds, allowTrustOnFirstUse: true)
             } catch let err as SSHError {
@@ -354,46 +385,48 @@ public actor DeploymentOrchestrator {
                     if try await ssh.hasPinnedHostKey(host: creds.host, port: creds.port) {
                         try await ssh.migrateHostKey(host: creds.host, fromPort: creds.port, toPort: targetPort)
                     } else {
-                        do {
-                            _ = try await ssh.inspectServer(credentials: finalCandidate, allowTrustOnFirstUse: true)
-                        } catch let err as SSHError {
-                            if err.userFacingError != .authenticationFailed {
-                                throw err
-                            }
-                        }
+                        throw SSHError.userFacing(.hostKeyMismatch(host: creds.host, port: targetPort))
                     }
                 }
                 let probeCmd = isPortMigration
-                    ? HardeningScripts.buildSSHPortDualListenProbeScript(oldPort: initialPort)
+                    ? HardeningScripts.buildSSHPortDualListenProbeScript(oldPort: initialPort, newPort: targetPort)
                     : "echo DZ_OK"
-                if let probe = try? await ssh.run(credentials: finalCandidate, command: probeCmd, connectTimeoutSeconds: 5),
-                   probe.exitCode == 0,
-                   probe.stdout.contains("DZ_OK") {
+                if let probe = try? await ssh.run(credentials: finalCandidate, command: probeCmd, connectTimeoutSeconds: 5) {
                     if isPortMigration {
-                        let oldPortStillOpen = probe.stdout.contains("DZ_OLD_SSH_PORT_OPEN=1")
-                            || !probe.stdout.contains("DZ_OLD_SSH_PORT_OPEN=0")
-                        if oldPortStillOpen {
-                            callbacks.onLog(.info, .finalizingSSHPort(port: targetPort))
-                            let finalizeScript = HardeningScripts.buildSSHPortFinalizeScript(newPort: targetPort, oldPort: initialPort)
-                            let finRes = try await ssh.run(credentials: finalCandidate, command: finalizeScript) { line in
-                                callbacks.onLog(.info, .raw(line))
-                            }
-                            guard finRes.exitCode == 0 else {
-                                throw SSHError.userFacing(
-                                    UserFacingError.classifySSHStderr(finRes.stderr, exitCode: finRes.exitCode, host: finalCandidate.host, port: targetPort),
-                                    rawDetail: finRes.stderr
-                                )
-                            }
+                        switch try evaluateSSHMigrationProbeResult(probe, allowEmptyFallback: creds.port != targetPort) {
+                        case .unreachable:
+                            break
+                        case .active(let skipFinalize):
+                            let oldPortCreds = SSHCredentials(
+                                host: finalCandidate.host,
+                                port: initialPort,
+                                username: finalCandidate.username,
+                                password: finalCandidate.password
+                            )
+                            try await finalizeAndConfirmSSHPort(
+                                oldCreds: oldPortCreds,
+                                newCreds: finalCandidate,
+                                oldPort: initialPort,
+                                targetPort: targetPort,
+                                skipFinalize: skipFinalize,
+                                callbacks: callbacks
+                            )
                             state.activeCredentials = finalCandidate
                             callbacks.onHardeningProgress?(config.changeRootPassword, true)
                             callbacks.onLog(.success, .reconnectedSSHPort(port: targetPort))
                             return
+                        case .completed:
+                            state.activeCredentials = finalCandidate
+                            callbacks.onHardeningProgress?(config.changeRootPassword, config.changeSSHPort)
+                            callbacks.onLog(.success, .targetSSHAlreadyActive(port: targetPort))
+                            return
                         }
+                    } else if probe.exitCode == 0 && probe.stdout.contains("DZ_OK") {
+                        state.activeCredentials = finalCandidate
+                        callbacks.onHardeningProgress?(config.changeRootPassword, config.changeSSHPort)
+                        callbacks.onLog(.success, .targetSSHAlreadyActive(port: targetPort))
+                        return
                     }
-                    state.activeCredentials = finalCandidate
-                    callbacks.onHardeningProgress?(config.changeRootPassword, config.changeSSHPort)
-                    callbacks.onLog(.success, .targetSSHAlreadyActive(port: targetPort))
-                    return
                 }
 
                 // Fallback within targetPort: SSH port already moved, but root password has not been rotated yet.
@@ -404,29 +437,37 @@ public actor DeploymentOrchestrator {
                         username: creds.username,
                         password: creds.password
                     )
-                    if let altProbe = try? await ssh.run(credentials: altTargetCandidate, command: probeCmd, connectTimeoutSeconds: 5),
-                       altProbe.exitCode == 0,
-                       altProbe.stdout.contains("DZ_OK") {
-                        let oldPortStillOpen = altProbe.stdout.contains("DZ_OLD_SSH_PORT_OPEN=1")
-                            || !altProbe.stdout.contains("DZ_OLD_SSH_PORT_OPEN=0")
-                        if oldPortStillOpen {
-                            callbacks.onLog(.info, .finalizingSSHPort(port: targetPort))
-                            let finalizeScript = HardeningScripts.buildSSHPortFinalizeScript(newPort: targetPort, oldPort: initialPort)
-                            let finRes = try await ssh.run(credentials: altTargetCandidate, command: finalizeScript) { line in
-                                callbacks.onLog(.info, .raw(line))
-                            }
-                            guard finRes.exitCode == 0 else {
-                                throw SSHError.userFacing(
-                                    UserFacingError.classifySSHStderr(finRes.stderr, exitCode: finRes.exitCode, host: altTargetCandidate.host, port: targetPort),
-                                    rawDetail: finRes.stderr
-                                )
-                            }
+                    if let altProbe = try? await ssh.run(credentials: altTargetCandidate, command: probeCmd, connectTimeoutSeconds: 5) {
+                        switch try evaluateSSHMigrationProbeResult(altProbe, allowEmptyFallback: creds.port != targetPort) {
+                        case .unreachable:
+                            break
+                        case .active(let skipFinalize):
+                            let oldPortCreds = SSHCredentials(
+                                host: altTargetCandidate.host,
+                                port: initialPort,
+                                username: altTargetCandidate.username,
+                                password: altTargetCandidate.password
+                            )
+                            try await finalizeAndConfirmSSHPort(
+                                oldCreds: oldPortCreds,
+                                newCreds: altTargetCandidate,
+                                oldPort: initialPort,
+                                targetPort: targetPort,
+                                skipFinalize: skipFinalize,
+                                callbacks: callbacks
+                            )
+                            creds = altTargetCandidate
+                            state.activeCredentials = altTargetCandidate
+                            portAlreadyMoved = true
+                            callbacks.onHardeningProgress?(false, true)
+                            callbacks.onLog(.success, .targetSSHAlreadyActive(port: targetPort))
+                        case .completed:
+                            creds = altTargetCandidate
+                            state.activeCredentials = altTargetCandidate
+                            portAlreadyMoved = true
+                            callbacks.onHardeningProgress?(false, true)
+                            callbacks.onLog(.success, .targetSSHAlreadyActive(port: targetPort))
                         }
-                        creds = altTargetCandidate
-                        state.activeCredentials = altTargetCandidate
-                        portAlreadyMoved = true
-                        callbacks.onHardeningProgress?(false, true)
-                        callbacks.onLog(.success, .targetSSHAlreadyActive(port: targetPort))
                     }
                 }
             }
@@ -494,12 +535,24 @@ public actor DeploymentOrchestrator {
                     || dualRes.stderr.contains("DZ_UFW_STATUS_READ_FAILED=") {
                     throw UserFacingError.ufwVerificationFailed
                 }
+                if let rbFailure = Self.parseSSHRollbackFailed(stderr: dualRes.stderr) {
+                    throw SSHError.userFacing(
+                        .sshRollbackFailed(reason: rbFailure.reason, snapshotPath: rbFailure.snapshotPath),
+                        rawDetail: dualRes.stderr
+                    )
+                }
                 if !dualRes.stderr.contains("DZ_SSH_DUAL_ROLLED_BACK=")
-                    && !dualRes.stderr.contains("DZ_SSH_PRECHECK_ABORTED=") {
+                    && !dualRes.stderr.contains("DZ_SSH_PRECHECK_ABORTED=")
+                    && !dualRes.stderr.contains("DZ_SSH_ROLLBACK_FAILED=") {
                     callbacks.onLog(.warning, .rollingBackSSHPort(oldPort: oldPort, newPort: targetPort))
                     let rollbackScript = HardeningScripts.buildSSHPortRollbackScript(oldPort: oldPort, newPort: targetPort)
-                    _ = try? await ssh.run(credentials: oldCreds, command: rollbackScript) { line in
+                    if let rbRes = try? await ssh.run(credentials: oldCreds, command: rollbackScript, onOutputLine: { line in
                         callbacks.onLog(.info, .raw(line))
+                    }), let rbFailure = Self.parseSSHRollbackFailed(stderr: rbRes.stderr) {
+                        throw SSHError.userFacing(
+                            .sshRollbackFailed(reason: rbFailure.reason, snapshotPath: rbFailure.snapshotPath),
+                            rawDetail: rbRes.stderr
+                        )
                     }
                 }
                 throw SSHError.userFacing(
@@ -538,24 +591,26 @@ public actor DeploymentOrchestrator {
                 let rbRes = try? await ssh.run(credentials: oldCreds, command: rollbackScript) { line in
                     callbacks.onLog(.info, .raw(line))
                 }
+                if let rbRes, let rbFailure = Self.parseSSHRollbackFailed(stderr: rbRes.stderr) {
+                    throw SSHError.userFacing(
+                        .sshRollbackFailed(reason: rbFailure.reason, snapshotPath: rbFailure.snapshotPath),
+                        rawDetail: rbRes.stderr
+                    )
+                }
                 if rbRes?.exitCode == 0 {
                     throw UserFacingError.sshPortBlockedRolledBack(port: targetPort, oldPort: oldPort)
                 }
                 throw UserFacingError.sshPortReconnectFailed(port: targetPort)
             }
 
-            // Mac verified newPort end-to-end: now close oldPort exclusively over newCreds.
-            callbacks.onLog(.info, .finalizingSSHPort(port: targetPort))
-            let finalizeScript = HardeningScripts.buildSSHPortFinalizeScript(newPort: targetPort, oldPort: oldPort)
-            let finRes = try await ssh.run(credentials: newCreds, command: finalizeScript) { line in
-                callbacks.onLog(.info, .raw(line))
-            }
-            guard finRes.exitCode == 0 else {
-                throw SSHError.userFacing(
-                    UserFacingError.classifySSHStderr(finRes.stderr, exitCode: finRes.exitCode, host: newCreds.host, port: targetPort),
-                    rawDetail: finRes.stderr
-                )
-            }
+            // Mac verified newPort end-to-end: close oldPort with server watchdog armed, then confirm fresh strict login.
+            try await finalizeAndConfirmSSHPort(
+                oldCreds: oldCreds,
+                newCreds: newCreds,
+                oldPort: oldPort,
+                targetPort: targetPort,
+                callbacks: callbacks
+            )
 
             state.activeCredentials = newCreds
             callbacks.onHardeningProgress?(passwordAlreadyDone, true)
@@ -566,15 +621,287 @@ public actor DeploymentOrchestrator {
         }
     }
 
+    private enum SSHMigrationProbeDecision {
+        case unreachable
+        case active(skipFinalize: Bool)
+        case completed
+    }
+
+    private func evaluateSSHMigrationProbeResult(_ probe: SSHCommandResult, allowEmptyFallback: Bool) throws -> SSHMigrationProbeDecision {
+        // Explicit server-side probe error markers must fail closed regardless of exit code.
+        if probe.stdout.contains("DZ_SSH_MIG_STATE=error")
+            || probe.stdout.contains("DZ_SSH_READ_ERROR=1")
+            || probe.stdout.contains("DZ_SSH_LEGACY_MIGRATION=1") {
+            let parsed = HardeningScripts.parseSSHMigrationProbeOutput(probe.stdout)
+            let reason: String
+            if case .error(let r) = parsed {
+                reason = r
+            } else {
+                reason = "Failed to verify SSH migration state; resolve before retrying"
+            }
+            throw SSHError.userFacing(
+                .sshRollbackFailed(reason: reason, snapshotPath: "/root/deployzap/ssh-migration"),
+                rawDetail: probe.stdout + (probe.stderr.isEmpty ? "" : "\n" + probe.stderr)
+            )
+        }
+
+        // Exit 255 without server probe markers means SSH transport/auth failure (port closed or wrong password) -> try fallback.
+        if probe.exitCode == 255 {
+            return .unreachable
+        }
+
+        // Any other non-zero exit code means the probe ran on the target port and failed -> fail closed.
+        if probe.exitCode != 0 {
+            throw SSHError.userFacing(
+                .sshRollbackFailed(
+                    reason: "SSH migration state probe exited with status \(probe.exitCode); resolve before retrying",
+                    snapshotPath: "/root/deployzap/ssh-migration"
+                ),
+                rawDetail: probe.stdout + (probe.stderr.isEmpty ? "" : "\n" + probe.stderr)
+            )
+        }
+
+        // If targetPort was not yet active and probe produced neither DZ_OK nor any DZ_SSH_* marker, fall through to oldPort migration.
+        if allowEmptyFallback
+            && !probe.stdout.contains("DZ_OK")
+            && !probe.stdout.contains("DZ_SSH_")
+            && !probe.stdout.contains("DZ_OLD_SSH_PORT_OPEN=") {
+            return .unreachable
+        }
+
+        switch HardeningScripts.parseSSHMigrationProbeOutput(probe.stdout) {
+        case .completed:
+            return .completed
+        case .active(let phase, let oldPortOpen, _):
+            let skipFinalize = !oldPortOpen && (phase == "awaiting_confirm")
+            return .active(skipFinalize: skipFinalize)
+        case .error(let reason):
+            throw SSHError.userFacing(
+                .sshRollbackFailed(reason: reason, snapshotPath: "/root/deployzap/ssh-migration"),
+                rawDetail: probe.stdout
+            )
+        }
+    }
+
+    private static func parseSSHRollbackFailed(stderr: String) -> (reason: String, snapshotPath: String)? {
+        let lines = stderr.split(whereSeparator: \.isNewline).map(String.init)
+        guard let markerLine = lines.first(where: { $0.contains("DZ_SSH_ROLLBACK_FAILED=") }),
+              let range = markerLine.range(of: "DZ_SSH_ROLLBACK_FAILED=") else {
+            return nil
+        }
+        let snapshotPath = String(markerLine[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        var reason = ""
+        if let errLine = lines.first(where: { $0.contains("rollback failed (") }),
+           let start = errLine.range(of: "rollback failed ("),
+           let end = errLine[start.upperBound...].range(of: "); snapshot preserved") ?? errLine[start.upperBound...].lastIndex(of: ")").map({ $0..<$0 }) {
+            reason = String(errLine[start.upperBound..<end.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return (reason, snapshotPath.isEmpty ? "/root/deployzap/ssh-migration" : snapshotPath)
+    }
+
+    private func finalizeAndConfirmSSHPort(
+        oldCreds: SSHCredentials,
+        newCreds: SSHCredentials,
+        oldPort: Int,
+        targetPort: Int,
+        skipFinalize: Bool = false,
+        callbacks: DeploymentCallbacks
+    ) async throws {
+        var finalizeTransportFailure = false
+        if !skipFinalize {
+            callbacks.onLog(.info, .finalizingSSHPort(port: targetPort))
+            let finalizeScript = HardeningScripts.buildSSHPortFinalizeScript(
+                newPort: targetPort,
+                oldPort: oldPort,
+                watchdogSeconds: timing.sshFinalizeWatchdogSeconds,
+                pruneOldPortUFW: false
+            )
+
+            do {
+                let finTimeout = timing.probeCommandTimeoutSeconds > 0 ? max(30.0, timing.probeCommandTimeoutSeconds) : 0.0
+                let finRes = try await runBoundedSSH(
+                    creds: newCreds,
+                    command: finalizeScript,
+                    connectTimeoutSeconds: 15,
+                    wallClockTimeoutSeconds: finTimeout,
+                    onOutputLine: { line in callbacks.onLog(.info, .raw(line)) }
+                )
+                if finRes.exitCode != 0 {
+                    if let rbFailure = Self.parseSSHRollbackFailed(stderr: finRes.stderr) {
+                        throw SSHError.userFacing(
+                            .sshRollbackFailed(reason: rbFailure.reason, snapshotPath: rbFailure.snapshotPath),
+                            rawDetail: finRes.stderr
+                        )
+                    }
+                    if finRes.stderr.contains("DZ_SSH_FINALIZE_ROLLED_BACK=") {
+                        throw UserFacingError.sshPortBlockedRolledBack(port: targetPort, oldPort: oldPort)
+                    }
+                    if finRes.exitCode != 255 {
+                        throw SSHError.userFacing(
+                            UserFacingError.classifySSHStderr(finRes.stderr, exitCode: finRes.exitCode, host: newCreds.host, port: targetPort),
+                            rawDetail: finRes.stderr
+                        )
+                    }
+                    finalizeTransportFailure = true
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let uf as UserFacingError {
+                throw uf
+            } catch let sshErr as SSHError {
+                if case .userFacing(let uf, _) = sshErr {
+                    switch uf {
+                    case .sshRollbackFailed, .sshPortBlockedRolledBack, .authenticationFailed, .hostKeyMismatch, .hostNotFound, .remoteCommandFailed:
+                        throw sshErr
+                    default:
+                        finalizeTransportFailure = true
+                    }
+                } else {
+                    finalizeTransportFailure = true
+                }
+            } catch is SSHProbeTimeoutError {
+                finalizeTransportFailure = true
+            }
+        }
+
+        callbacks.onLog(.info, .confirmingSSHPort(port: targetPort))
+        if !skipFinalize && timing.sshPortVerifyDelaySeconds > 0 {
+            let settleDelay = min(1.0, timing.sshPortVerifyDelaySeconds)
+            try await Task.sleep(for: .seconds(settleDelay))
+        }
+
+        let confirmScript = HardeningScripts.buildSSHPortConfirmScript(newPort: targetPort, oldPort: oldPort)
+        var confirmResult: SSHCommandResult?
+        var confirmError: Error?
+        let confirmAttempts = timing.sshPortVerifyDelaySeconds > 0 ? 2 : 1
+        let confirmTimeout = timing.probeCommandTimeoutSeconds > 0 ? max(20.0, timing.probeCommandTimeoutSeconds) : 0.0
+
+        for attempt in 0..<confirmAttempts {
+            do {
+                let res = try await runBoundedSSH(
+                    creds: newCreds,
+                    command: confirmScript,
+                    connectTimeoutSeconds: 12,
+                    wallClockTimeoutSeconds: confirmTimeout,
+                    hostKeyPolicy: .strict,
+                    onOutputLine: { line in callbacks.onLog(.info, .raw(line)) }
+                )
+                confirmResult = res
+                confirmError = nil
+                if res.exitCode != 255 {
+                    break
+                }
+                let classified = UserFacingError.classifySSHStderr(res.stderr, exitCode: 255, host: newCreds.host, port: targetPort)
+                if classified == .authenticationFailed || classified == .hostKeyMismatch(host: newCreds.host, port: targetPort) || classified == .hostNotFound {
+                    break
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                confirmError = error
+            }
+            if attempt + 1 < confirmAttempts {
+                try await Task.sleep(for: .seconds(min(2.0, timing.sshPortVerifyDelaySeconds)))
+            }
+        }
+
+        if let res = confirmResult, res.exitCode == 0, res.stdout.contains("DZ_SSH_PORT_CONFIRMED=\(targetPort)") {
+            return
+        }
+
+        if let res = confirmResult, res.exitCode != 0, res.exitCode != 255 {
+            if let (ruleNum, portSpec) = extractUFWConflictRule(stderr: res.stderr, stdout: res.stdout) {
+                throw UserFacingError.ufwRuleConflict(ruleNumber: ruleNum, portSpec: portSpec)
+            }
+            if res.stderr.contains("DZ_UFW_PROFILE_READ_FAILED=") || res.stderr.contains("DZ_UFW_STATUS_READ_FAILED=") {
+                throw UserFacingError.ufwVerificationFailed
+            }
+            if (!res.stderr.contains("is not listening on port \(targetPort)") && !finalizeTransportFailure)
+                || res.stdout.contains("DZ_SSH_PORT_CONFIRMED=\(targetPort)") {
+                throw SSHError.userFacing(
+                    UserFacingError.classifySSHStderr(res.stderr, exitCode: res.exitCode, host: newCreds.host, port: targetPort),
+                    rawDetail: res.stderr
+                )
+            }
+        }
+
+        let confirmFailureDetail: String
+        if let confirmError {
+            if let sshErr = confirmError as? SSHError {
+                switch sshErr {
+                case .userFacing(_, let rawDetail):
+                    let trimmed = rawDetail.trimmingCharacters(in: .whitespacesAndNewlines)
+                    confirmFailureDetail = trimmed.isEmpty
+                        ? (sshErr.errorDescription ?? String(describing: sshErr))
+                        : trimmed
+                }
+            } else {
+                confirmFailureDetail = confirmError.localizedDescription
+            }
+        } else if let confirmResult {
+            confirmFailureDetail = confirmResult.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            confirmFailureDetail = ""
+        }
+        if !confirmFailureDetail.isEmpty {
+            callbacks.onLog(.warning, .raw("[SSH port \(targetPort) confirm failed] \(confirmFailureDetail)"))
+        }
+
+        // Strict reconnect on newPort failed — poll oldPort so either immediate rollback or the VPS watchdog restores access.
+        callbacks.onLog(.warning, .rollingBackSSHPort(oldPort: oldPort, newPort: targetPort))
+        let maxRecoveryWait = timing.sshWatchdogRecoveryPollSeconds > 0
+            ? Double(timing.sshFinalizeWatchdogSeconds) + 25.0
+            : 0.0
+        let recoveryDeadline = Date().addingTimeInterval(maxRecoveryWait)
+        var oldPortRecovered = false
+
+        while true {
+            if let probe = try? await runBoundedSSH(creds: oldCreds, command: "echo DZ_OK", connectTimeoutSeconds: 6, wallClockTimeoutSeconds: 10),
+               probe.exitCode == 0,
+               probe.stdout.contains("DZ_OK") {
+                oldPortRecovered = true
+                break
+            }
+            if Date() >= recoveryDeadline {
+                break
+            }
+            try await Task.sleep(for: .seconds(timing.sshWatchdogRecoveryPollSeconds))
+        }
+
+        if oldPortRecovered {
+            let rollbackScript = HardeningScripts.buildSSHPortRollbackScript(oldPort: oldPort, newPort: targetPort)
+            let rbRes = try? await ssh.run(credentials: oldCreds, command: rollbackScript) { line in
+                callbacks.onLog(.info, .raw(line))
+            }
+            if let rbRes, let rbFailure = Self.parseSSHRollbackFailed(stderr: rbRes.stderr) {
+                throw SSHError.userFacing(
+                    .sshRollbackFailed(reason: rbFailure.reason, snapshotPath: rbFailure.snapshotPath),
+                    rawDetail: rbRes.stderr
+                )
+            }
+            if let rbRes,
+               rbRes.exitCode == 0,
+               (rbRes.stdout.contains("DZ_SSH_PORT_ROLLED_BACK=") || rbRes.stdout.contains("DZ_SSH_ALREADY_ROLLED_BACK=")) {
+                throw UserFacingError.sshPortBlockedRolledBack(port: targetPort, oldPort: oldPort)
+            }
+            throw SSHError.userFacing(
+                .sshRollbackFailed(reason: rbRes?.stderr.trimmingCharacters(in: .whitespacesAndNewlines) ?? "rollback command did not confirm recovery", snapshotPath: "/root/deployzap/ssh-migration"),
+                rawDetail: rbRes?.stderr ?? confirmFailureDetail
+            )
+        }
+
+        throw SSHError.userFacing(.sshPortReconnectFailed(port: targetPort), rawDetail: confirmFailureDetail)
+    }
+
     // MARK: - Stage 2: Download & Verify Latest Installer + Run Step 1 + Reboot #1
 
     private func runBaseStep1AndReboot(config: DeployConfig, activePort: Int, state: RunState, callbacks: DeploymentCallbacks) async throws {
         guard let creds = state.activeCredentials else { throw UserFacingError.invalidConfiguration }
 
-        let setupState = try await readSetupState(creds: creds)
+        let setupState = try await readSetupState(creds: creds, callbacks: callbacks)
         switch setupState {
         case .absent:
-            switch try await probeCompletedInstallation(creds: creds) {
+            switch try await probeCompletedInstallation(creds: creds, callbacks: callbacks) {
             case .complete:
                 callbacks.onLog(.info, .skippingReboot1(setupState: 99))
                 return
@@ -587,11 +914,12 @@ public actor DeploymentOrchestrator {
             let marker = try await readPendingRebootBootID(
                 creds: creds,
                 rebootNumber: 1,
-                fallbackBivlkedStep2Path: "/root/awg/.boot_id_before_step2"
+                fallbackBivlkedStep2Path: "/root/awg/.boot_id_before_step2",
+                callbacks: callbacks
             )
             switch marker {
             case .present(let savedBoot):
-                let currentBoot = try await readBootID(creds: creds)
+                let currentBoot = try await readBootID(creds: creds, callbacks: callbacks)
                 if currentBoot == savedBoot {
                     throw UserFacingError.rebootRequiredBeforeResume(rebootNumber: 1)
                 }
@@ -602,8 +930,8 @@ public actor DeploymentOrchestrator {
                     callbacks.onLog(.info, .skippingReboot1(setupState: existingState))
                     return
                 }
-                let currentBoot = try await readBootID(creds: creds)
-                try await savePendingRebootBootID(creds: creds, rebootNumber: 1, bootID: currentBoot)
+                let currentBoot = try await readBootID(creds: creds, callbacks: callbacks)
+                try await savePendingRebootBootID(creds: creds, rebootNumber: 1, bootID: currentBoot, callbacks: callbacks)
                 throw UserFacingError.rebootVerificationRequired(rebootNumber: 1)
             }
         case .present:
@@ -642,7 +970,22 @@ public actor DeploymentOrchestrator {
             _ = try? await ssh.run(credentials: creds, command: "rm -f /root/deployzap/install_amneziawg.sh.pending /root/deployzap/install_amneziawg.sh.minisig")
             throw UserFacingError.installerSignatureInvalid
         }
-        callbacks.onLog(.success, .installerSignatureVerified(trustedComment: trustedComment))
+        let scriptVersion = HardeningScripts.parseInstallerScriptVersion(dlRes.stdout)
+        callbacks.onLog(.success, .installerSignatureVerified(
+            trustedComment: trustedComment,
+            scriptVersion: scriptVersion,
+            blake2b512Hex: parsed.blake2b512Hex
+        ))
+
+        if let minVer = minimumInstallerVersion {
+            guard let parsedVer = HardeningScripts.parseInstallerTrustedCommentVersion(trustedComment),
+                  HardeningScripts.isInstallerVersionAtLeast(parsedVer, minimum: minVer) else {
+                _ = try? await ssh.run(credentials: creds, command: "rm -f /root/deployzap/install_amneziawg.sh.pending /root/deployzap/install_amneziawg.sh.minisig")
+                let reported = HardeningScripts.parseInstallerTrustedCommentVersion(trustedComment)
+                    .map { "\($0.major).\($0.minor).\($0.patch)" } ?? scriptVersion
+                throw UserFacingError.installerUnsupportedVersion(version: reported)
+            }
+        }
 
         let promoteRes = try await ssh.run(
             credentials: creds,
@@ -655,33 +998,19 @@ public actor DeploymentOrchestrator {
             )
         }
 
-        // Configure resilient APT defaults before starting the base script (base Pass 1 runs apt update after cleanup).
+        // Configure resilient APT defaults before starting the base script (upgrade apt itself with Retries=0 first per CVE-2026-109518).
         callbacks.onLog(.command, .preparingAptSources)
-        let aptPrepareScript = HardeningScripts.buildAptPrepareScript(
-            forceIPv4: config.ipv6Policy == .disable,
-            refreshLists: false
+        try await runAptPrepare(
+            creds: creds,
+            refreshLists: false,
+            upgradeAptSafely: true,
+            requireReadyMarker: false,
+            callbacks: callbacks
         )
-        let aptPrepRes = try await ssh.run(credentials: creds, command: aptPrepareScript) { line in
-            if line != "DZ_APT_READY=1" {
-                callbacks.onLog(.info, .raw(line))
-            }
-        }
-        guard aptPrepRes.exitCode == 0 else {
-            throw SSHError.userFacing(
-                UserFacingError.classifySSHStderr(
-                    aptPrepRes.stderr,
-                    exitCode: aptPrepRes.exitCode,
-                    host: creds.host,
-                    port: creds.port,
-                    stdout: aptPrepRes.stdout
-                ),
-                rawDetail: aptPrepRes.stderr
-            )
-        }
         callbacks.onLog(.success, .aptSourcesUpdated)
 
-        let bootIDBefore = try await readBootID(creds: creds)
-        try await savePendingRebootBootID(creds: creds, rebootNumber: 1, bootID: bootIDBefore)
+        let bootIDBefore = try await readBootID(creds: creds, callbacks: callbacks)
+        try await savePendingRebootBootID(creds: creds, rebootNumber: 1, bootID: bootIDBefore, callbacks: callbacks)
         let args = config.buildInstallerArguments(activeSSHPort: activePort)
         let quotedArgs = args.map(HardeningScripts.shellQuote).joined(separator: " ")
         callbacks.onLog(.command, .runningInstallerStep1(args: quotedArgs))
@@ -703,10 +1032,10 @@ public actor DeploymentOrchestrator {
     private func runBaseStep2AndReboot(config: DeployConfig, activePort: Int, state: RunState, callbacks: DeploymentCallbacks) async throws {
         guard let creds = state.activeCredentials else { throw UserFacingError.invalidConfiguration }
 
-        let setupState = try await readSetupState(creds: creds)
+        let setupState = try await readSetupState(creds: creds, callbacks: callbacks)
         switch setupState {
         case .absent:
-            switch try await probeCompletedInstallation(creds: creds) {
+            switch try await probeCompletedInstallation(creds: creds, callbacks: callbacks) {
             case .complete:
                 callbacks.onLog(.info, .skippingReboot2(setupState: 99))
                 return
@@ -716,35 +1045,29 @@ public actor DeploymentOrchestrator {
                 break
             }
         case .present(let existingState) where existingState >= 3:
-            let marker = try await readPendingRebootBootID(creds: creds, rebootNumber: 2)
+            let marker = try await readPendingRebootBootID(creds: creds, rebootNumber: 2, callbacks: callbacks)
             switch marker {
             case .present(let savedBoot):
-                let currentBoot = try await readBootID(creds: creds)
+                let currentBoot = try await readBootID(creds: creds, callbacks: callbacks)
                 if currentBoot == savedBoot {
                     throw UserFacingError.rebootRequiredBeforeResume(rebootNumber: 2)
                 }
                 callbacks.onLog(.info, .skippingReboot2(setupState: existingState))
                 return
             case .absent:
-                let currentBoot = try await readBootID(creds: creds)
-                try await savePendingRebootBootID(creds: creds, rebootNumber: 2, bootID: currentBoot)
+                let currentBoot = try await readBootID(creds: creds, callbacks: callbacks)
+                try await savePendingRebootBootID(creds: creds, rebootNumber: 2, bootID: currentBoot, callbacks: callbacks)
                 throw UserFacingError.rebootVerificationRequired(rebootNumber: 2)
             }
         case .present:
             break
         }
 
-        // Ensure APT resilience drop-in is present even if resumed directly at Stage 4, and clean orphaned packages from Pass 1 cleanup.
-        let aptConfigScript = HardeningScripts.buildAptPrepareScript(
-            forceIPv4: config.ipv6Policy == .disable,
-            refreshLists: false,
-            autoremoveOrphans: true
-        )
-        _ = try? await ssh.run(credentials: creds, command: aptConfigScript)
+        try await ensureAptResilienceDropIn(creds: creds, repairDpkgState: true, callbacks: callbacks)
 
-        let bootIDBefore = try await readBootID(creds: creds)
-        try await savePendingRebootBootID(creds: creds, rebootNumber: 2, bootID: bootIDBefore)
-        let cmd = "[ -x /root/deployzap/install_amneziawg.sh ] || { echo 'DZ_INSTALLER_MISSING=1' >&2; exit 127; }; bash /root/deployzap/install_amneziawg.sh --yes --no-color --ssh-port=\(activePort)"
+        let bootIDBefore = try await readBootID(creds: creds, callbacks: callbacks)
+        try await savePendingRebootBootID(creds: creds, rebootNumber: 2, bootID: bootIDBefore, callbacks: callbacks)
+        let cmd = "[ -x /root/deployzap/install_amneziawg.sh ] || { echo 'DZ_INSTALLER_MISSING=1' >&2; exit 127; }; grep -q -- '--no-reboot' /root/deployzap/install_amneziawg.sh || { echo 'DZ_INSTALLER_LEGACY_NO_REBOOT=1' >&2; exit 64; }; bash /root/deployzap/install_amneziawg.sh --yes --no-reboot --no-color --ssh-port=\(activePort)"
         callbacks.onLog(.command, .resumingInstallerStep2)
 
         try await runInstallerPassWithRebootAndAptRetry(
@@ -769,100 +1092,87 @@ public actor DeploymentOrchestrator {
         bootIDBefore: String,
         callbacks: DeploymentCallbacks
     ) async throws {
+        let res = try await runInstallerCommandWithAptRetry(
+            command: command,
+            creds: creds,
+            acceptExitCode75: true,
+            prewarmAmneziaPackages: rebootNumber == 2,
+            callbacks: callbacks
+        )
+
+        switch evaluateInstallerPassOutcome(result: res) {
+        case .triggerRebootAndWait:
+            if rebootNumber == 1 {
+                callbacks.onLog(.info, .step1FinishedWaitingReboot1(exitCode: res.exitCode))
+            } else {
+                callbacks.onLog(.info, .step2FinishedWaitingReboot2(exitCode: res.exitCode))
+            }
+            try await triggerControlledReboot(creds: creds, callbacks: callbacks)
+            try await waitForReboot(
+                creds: creds,
+                stage: stage,
+                rebootNumber: rebootNumber,
+                previousBootID: bootIDBefore,
+                expectedSetupState: expectedSetupState,
+                callbacks: callbacks
+            )
+        case .completedWithoutReboot:
+            let setupState = try await readSetupState(creds: creds, callbacks: callbacks)
+            switch setupState {
+            case .absent:
+                switch try await probeCompletedInstallation(creds: creds, callbacks: callbacks) {
+                case .complete:
+                    callbacks.onLog(.success, .baseInstallerCompleted)
+                    return
+                case .inconsistent, .notInstalled:
+                    throw UserFacingError.incompleteInstallStateDetected
+                }
+            case .present(let actualState):
+                throw UserFacingError.rebootStateMismatch(
+                    rebootNumber: rebootNumber,
+                    expectedState: expectedSetupState,
+                    actualState: actualState
+                )
+            }
+        case .failed:
+            throw UserFacingError.remoteCommandFailed(exitCode: res.exitCode)
+        }
+    }
+
+    private func runInstallerCommandWithAptRetry(
+        command: String,
+        creds: SSHCredentials,
+        acceptExitCode75: Bool,
+        prewarmAmneziaPackages: Bool,
+        callbacks: DeploymentCallbacks
+    ) async throws -> SSHCommandResult {
         let maxRetries = max(0, timing.maxAptRetries)
-        var createdTemporaryIPv4Fallback = false
 
         for attempt in 0...maxRetries {
             try Task.checkCancellation()
             let res = try await ssh.run(credentials: creds, command: command) { line in
                 callbacks.onLog(.info, .raw(line))
             }
+            if res.exitCode == 0 || (acceptExitCode75 && res.exitCode == 75) {
+                return res
+            }
 
-            let outcome = await evaluateInstallerPassOutcome(
-                result: res,
-                creds: creds,
-                bootIDBefore: bootIDBefore,
-                expectedSetupState: expectedSetupState
-            )
-            switch outcome {
-            case .rebootAlreadyCompleted:
-                try await verifyPostRebootState(creds: creds, rebootNumber: rebootNumber, expectedSetupState: expectedSetupState)
-                callbacks.onLog(.success, .rebootVerified(rebootNumber: rebootNumber))
-                return
-            case .waitForReboot:
-                if rebootNumber == 1 {
-                    callbacks.onLog(.info, .step1FinishedWaitingReboot1(exitCode: res.exitCode))
-                } else {
-                    callbacks.onLog(.info, .step2FinishedWaitingReboot2(exitCode: res.exitCode))
-                }
-                try await waitForReboot(
-                    creds: creds,
-                    stage: stage,
-                    rebootNumber: rebootNumber,
-                    previousBootID: bootIDBefore,
-                    expectedSetupState: expectedSetupState,
-                    callbacks: callbacks
-                )
-                return
-            case .failed:
-                let combinedOut = res.stdout + "\n" + res.stderr
-                if combinedOut.contains("DZ_INSTALLER_MISSING=1") {
-                    throw UserFacingError.incompleteManualInstallationRequiresCleanup
-                }
-                if HardeningScripts.containsExactRebootCommandFailure(combinedOut) {
-                    if createdTemporaryIPv4Fallback {
-                        _ = try? await ssh.run(credentials: creds, command: HardeningScripts.buildAptCleanupTemporaryFallbackScript())
-                    }
-                    let reportedCode: Int32 = (res.exitCode == 0 || res.exitCode == 255) ? 1 : res.exitCode
-                    throw UserFacingError.remoteCommandFailed(exitCode: reportedCode)
-                }
-                if attempt < maxRetries, HardeningScripts.isTransientAptRepositoryError(combinedOut) {
-                    let retryNumber = attempt + 1
-                    let waitSeconds = max(0, Int((Double(retryNumber) * timing.aptRetryBaseSeconds).rounded()))
-                    callbacks.onLog(
-                        .warning,
-                        .retryingTransientAptError(attempt: retryNumber, maxAttempts: maxRetries, waitSeconds: waitSeconds)
-                    )
-                    if waitSeconds > 0 {
-                        try await Task.sleep(for: .seconds(waitSeconds))
-                    }
-                    let usedIPv6 = HardeningScripts.containsIPv6RepositoryError(combinedOut)
-                    let useTempIPv4 = (config.ipv6Policy != .disable) && usedIPv6
-                    if useTempIPv4 {
-                        createdTemporaryIPv4Fallback = true
-                    }
-                    let refreshScript = HardeningScripts.buildAptPrepareScript(
-                        forceIPv4: config.ipv6Policy == .disable,
-                        refreshLists: true,
-                        temporaryIPv4Fallback: useTempIPv4,
-                        prewarmAmneziaPackages: rebootNumber == 2
-                    )
-                    let refreshRes = try await ssh.run(credentials: creds, command: refreshScript) { line in
-                        if line != "DZ_APT_READY=1" {
-                            callbacks.onLog(.info, .raw(line))
-                        }
-                    }
-                    guard refreshRes.exitCode == 0, refreshRes.stdout.contains("DZ_APT_READY=1") else {
-                        if createdTemporaryIPv4Fallback {
-                            _ = try? await ssh.run(credentials: creds, command: HardeningScripts.buildAptCleanupTemporaryFallbackScript())
-                        }
-                        throw SSHError.userFacing(
-                            UserFacingError.classifySSHStderr(
-                                refreshRes.stderr,
-                                exitCode: refreshRes.exitCode,
-                                host: creds.host,
-                                port: creds.port,
-                                stdout: refreshRes.stdout
-                            ),
-                            rawDetail: refreshRes.stderr
-                        )
-                    }
-                    continue
-                }
-
-                if createdTemporaryIPv4Fallback {
-                    _ = try? await ssh.run(credentials: creds, command: HardeningScripts.buildAptCleanupTemporaryFallbackScript())
-                }
+            let combinedOut = res.stdout + "\n" + res.stderr
+            if combinedOut.contains("DZ_INSTALLER_MISSING=1") {
+                throw UserFacingError.incompleteManualInstallationRequiresCleanup
+            }
+            if combinedOut.contains("DZ_INSTALLER_LEGACY_NO_REBOOT=1") {
+                throw UserFacingError.installerUnsupportedVersion(version: nil)
+            }
+            if res.exitCode == 2 {
+                throw UserFacingError.remoteCommandFailed(exitCode: 2)
+            }
+            if !acceptExitCode75 && res.exitCode == 75 {
+                throw UserFacingError.incompleteInstallStateDetected
+            }
+            // Handle ambiguous SSH transport loss (exit 255) BEFORE APT text matching so we never blindly
+            // re-run an installer that may have already advanced `setup_state` on the VPS.
+            if res.exitCode == 255 {
                 throw SSHError.userFacing(
                     UserFacingError.classifySSHStderr(
                         res.stderr,
@@ -874,147 +1184,6 @@ public actor DeploymentOrchestrator {
                     rawDetail: res.stderr
                 )
             }
-        }
-    }
-
-    private enum InstallerPassOutcome {
-        case waitForReboot
-        case rebootAlreadyCompleted
-        case failed
-    }
-
-    /// Distinguishes an intentional `request_reboot()` exit (`reboot` + `exit 1` or SSH signal/drop)
-    /// from an actual installer failure before reboot, avoiding both false failures and 5-minute hangs.
-    private func evaluateInstallerPassOutcome(
-        result: SSHCommandResult,
-        creds: SSHCredentials,
-        bootIDBefore: String,
-        expectedSetupState: Int
-    ) async -> InstallerPassOutcome {
-        // Check exact `reboot` command failure BEFORE SSH transport drop or generic banners,
-        // so an explicit `reboot` failure (e.g. `v6.3.8` "Команда reboot не удалась.") is reported
-        // immediately even if the SSH session closed right after printing it.
-        let combinedOut = result.stdout + "\n" + result.stderr
-        if HardeningScripts.containsExactRebootCommandFailure(combinedOut) {
-            return .failed
-        }
-
-        // SSH transport drop (255) or systemd shutdown signals (SIGHUP=129, SIGKILL=137, SIGTERM=143).
-        if [255, 129, 137, 143].contains(result.exitCode) {
-            return .waitForReboot
-        }
-
-        let lowerStderr = result.stderr.lowercased()
-        if lowerStderr.contains("closed by remote host")
-            || lowerStderr.contains("connection closed")
-            || lowerStderr.contains("connection reset") {
-            return .waitForReboot
-        }
-
-        // Check broader non-systemd/manual reboot messages below transport drop so stray strings
-        // from unrelated commands never interrupt a legitimate `255` reboot disconnect.
-        if HardeningScripts.containsExplicitRebootFailure(combinedOut) {
-            return .failed
-        }
-
-        if result.exitCode == 0 {
-            return .waitForReboot
-        }
-
-        if combinedOut.contains("Инициирована перезагрузка")
-            || combinedOut.contains("ТРЕБУЕТСЯ ПЕРЕЗАГРУЗКА")
-            || combinedOut.localizedCaseInsensitiveContains("Reboot initiated")
-            || combinedOut.localizedCaseInsensitiveContains("REBOOT REQUIRED") {
-            return .waitForReboot
-        }
-
-        // No reboot text marker: run a single fast state check on the VPS before deciding to fail immediately.
-        let probeCmd = "printf 'BOOT=%s\\nSTATE=%s\\n' \"$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo '')\" \"$(cat /root/awg/setup_state 2>/dev/null || echo 0)\""
-        guard let probe = try? await ssh.run(credentials: creds, command: probeCmd, connectTimeoutSeconds: 6),
-              probe.exitCode == 0 else {
-            // Host is already unreachable over SSH -> likely shutting down for reboot.
-            return .waitForReboot
-        }
-
-        var currentBoot = ""
-        var currentState = 0
-        for line in probe.stdout.split(whereSeparator: \.isNewline) {
-            if line.hasPrefix("BOOT=") {
-                currentBoot = String(line.dropFirst("BOOT=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            } else if line.hasPrefix("STATE="), let st = Int(line.dropFirst("STATE=".count).trimmingCharacters(in: .whitespacesAndNewlines)) {
-                currentState = st
-            }
-        }
-
-        if Self.isValidBootID(currentBoot) && currentBoot != bootIDBefore {
-            if currentState >= expectedSetupState || currentState == 0 {
-                return .rebootAlreadyCompleted
-            }
-            return .failed
-        }
-        if currentState >= expectedSetupState {
-            return .waitForReboot
-        }
-        return .failed
-    }
-
-    // MARK: - Stage 4: Finalize Base Installer (Steps 3-99)
-
-    private func runBaseFinalize(config: DeployConfig, activePort: Int, state: RunState, callbacks: DeploymentCallbacks) async throws {
-        guard let creds = state.activeCredentials else { throw UserFacingError.invalidConfiguration }
-
-        let setupState = try await readSetupState(creds: creds)
-        switch setupState {
-        case .absent:
-            switch try await probeCompletedInstallation(creds: creds) {
-            case .complete:
-                try await finalizeBaseArtifacts(config: config, creds: creds, callbacks: callbacks)
-                callbacks.onLog(.success, .baseInstallerCompleted)
-                return
-            case .inconsistent:
-                throw UserFacingError.incompleteInstallStateDetected
-            case .notInstalled:
-                break
-            }
-        case .present(let existingState) where existingState >= 3:
-            let marker = try await readPendingRebootBootID(creds: creds, rebootNumber: 2)
-            let currentBoot = try await readBootID(creds: creds)
-            switch marker {
-            case .present(let savedBoot):
-                if currentBoot == savedBoot {
-                    throw UserFacingError.rebootRequiredBeforeResume(rebootNumber: 2)
-                }
-            case .absent:
-                try await savePendingRebootBootID(creds: creds, rebootNumber: 2, bootID: currentBoot)
-                throw UserFacingError.rebootVerificationRequired(rebootNumber: 2)
-            }
-        case .present:
-            break
-        }
-
-        // Ensure APT resilience config exists in case Stage 4 was resumed directly.
-        let aptConfigScript = HardeningScripts.buildAptPrepareScript(
-            forceIPv4: config.ipv6Policy == .disable,
-            refreshLists: false
-        )
-        _ = try? await ssh.run(credentials: creds, command: aptConfigScript)
-
-        let cmd = "[ -x /root/deployzap/install_amneziawg.sh ] || { echo 'DZ_INSTALLER_MISSING=1' >&2; exit 127; }; bash /root/deployzap/install_amneziawg.sh --yes --no-color --ssh-port=\(activePort)"
-        callbacks.onLog(.command, .finalizingBaseInstaller)
-
-        let maxRetries = max(0, timing.maxAptRetries)
-        var finalRes: SSHCommandResult?
-        var createdTemporaryIPv4Fallback = false
-        for attempt in 0...maxRetries {
-            try Task.checkCancellation()
-            let res = try await ssh.run(credentials: creds, command: cmd) { line in
-                callbacks.onLog(.info, .raw(line))
-            }
-            if res.exitCode == 0 {
-                finalRes = res
-                break
-            }
-            let combinedOut = res.stdout + "\n" + res.stderr
             if attempt < maxRetries, HardeningScripts.isTransientAptRepositoryError(combinedOut) {
                 let retryNumber = attempt + 1
                 let waitSeconds = max(0, Int((Double(retryNumber) * timing.aptRetryBaseSeconds).rounded()))
@@ -1025,61 +1194,184 @@ public actor DeploymentOrchestrator {
                 if waitSeconds > 0 {
                     try await Task.sleep(for: .seconds(waitSeconds))
                 }
-                let useTempIPv4 = (config.ipv6Policy != .disable) && HardeningScripts.containsIPv6RepositoryError(combinedOut)
-                if useTempIPv4 {
-                    createdTemporaryIPv4Fallback = true
-                }
-                let refreshScript = HardeningScripts.buildAptPrepareScript(
-                    forceIPv4: config.ipv6Policy == .disable,
+                try await runAptPrepare(
+                    creds: creds,
                     refreshLists: true,
-                    temporaryIPv4Fallback: useTempIPv4
+                    prewarmAmneziaPackages: prewarmAmneziaPackages,
+                    callbacks: callbacks
                 )
-                let refreshRes = try await ssh.run(credentials: creds, command: refreshScript) { line in
-                    if line != "DZ_APT_READY=1" {
-                        callbacks.onLog(.info, .raw(line))
-                    }
-                }
-                guard refreshRes.exitCode == 0, refreshRes.stdout.contains("DZ_APT_READY=1") else {
-                    if createdTemporaryIPv4Fallback {
-                        _ = try? await ssh.run(credentials: creds, command: HardeningScripts.buildAptCleanupTemporaryFallbackScript())
-                    }
-                    throw SSHError.userFacing(
-                        UserFacingError.classifySSHStderr(
-                            refreshRes.stderr,
-                            exitCode: refreshRes.exitCode,
-                            host: creds.host,
-                            port: creds.port,
-                            stdout: refreshRes.stdout
-                        ),
-                        rawDetail: refreshRes.stderr
-                    )
-                }
                 continue
             }
-            finalRes = res
+
+            throw SSHError.userFacing(
+                UserFacingError.classifySSHStderr(
+                    res.stderr,
+                    exitCode: res.exitCode,
+                    host: creds.host,
+                    port: creds.port,
+                    stdout: res.stdout
+                ),
+                rawDetail: res.stderr
+            )
+        }
+
+        throw UserFacingError.remoteCommandFailed(exitCode: 1)
+    }
+
+    private enum InstallerPassOutcome {
+        case triggerRebootAndWait
+        case completedWithoutReboot
+        case failed
+    }
+
+    /// Evaluates `--yes --no-reboot` exit codes per `bivlked/amneziawg-installer` v6.3.11+ contract:
+    /// `75` = step saved, host reboot required; `0` = setup completed; anything else (`2` invalid CLI args, etc.) = failure.
+    private func evaluateInstallerPassOutcome(result: SSHCommandResult) -> InstallerPassOutcome {
+        if result.exitCode == 75 {
+            return .triggerRebootAndWait
+        }
+        if result.exitCode == 0 {
+            return .completedWithoutReboot
+        }
+        return .failed
+    }
+
+    private func triggerControlledReboot(creds: SSHCredentials, callbacks: DeploymentCallbacks) async throws {
+        let script = HardeningScripts.buildControlledRebootScript()
+        let res = try await ssh.run(credentials: creds, command: script) { line in
+            if line != "DZ_REBOOT_TRIGGERED=1" {
+                callbacks.onLog(.info, .raw(line))
+            }
+        }
+        if res.exitCode == 0 && res.stdout.contains("DZ_REBOOT_TRIGGERED=1") {
+            return
+        }
+        let preClassified = UserFacingError.classifySSHStderr(
+            res.stderr,
+            exitCode: res.exitCode,
+            host: creds.host,
+            port: creds.port
+        )
+        switch preClassified {
+        case .authenticationFailed, .hostKeyMismatch, .hostNotFound:
+            throw SSHError.userFacing(preClassified, rawDetail: res.stderr)
+        default:
+            break
+        }
+        if [255, 129, 137, 143].contains(res.exitCode) {
+            return
+        }
+        let lowerStderr = res.stderr.lowercased()
+        if lowerStderr.contains("closed by remote host")
+            || lowerStderr.contains("connection closed")
+            || lowerStderr.contains("connection reset") {
+            return
+        }
+        let reportedCode: Int32 = res.exitCode == 0 ? 1 : res.exitCode
+        throw SSHError.userFacing(
+            UserFacingError.classifySSHStderr(
+                res.stderr,
+                exitCode: reportedCode,
+                host: creds.host,
+                port: creds.port,
+                stdout: res.stdout
+            ),
+            rawDetail: res.stderr
+        )
+    }
+
+    private func ensureAptResilienceDropIn(
+        creds: SSHCredentials,
+        repairDpkgState: Bool,
+        callbacks: DeploymentCallbacks
+    ) async throws {
+        try await runAptPrepare(
+            creds: creds,
+            refreshLists: false,
+            repairDpkgState: repairDpkgState,
+            callbacks: callbacks
+        )
+    }
+
+    private func runAptPrepare(
+        creds: SSHCredentials,
+        refreshLists: Bool,
+        repairDpkgState: Bool = false,
+        prewarmAmneziaPackages: Bool = false,
+        upgradeAptSafely: Bool = false,
+        requireReadyMarker: Bool = true,
+        callbacks: DeploymentCallbacks
+    ) async throws {
+        let script = HardeningScripts.buildAptPrepareScript(
+            refreshLists: refreshLists,
+            repairDpkgState: repairDpkgState,
+            prewarmAmneziaPackages: prewarmAmneziaPackages,
+            upgradeAptSafely: upgradeAptSafely
+        )
+        let res = try await ssh.run(credentials: creds, command: script) { line in
+            if line != "DZ_APT_READY=1" {
+                callbacks.onLog(.info, .raw(line))
+            }
+        }
+        guard res.exitCode == 0, (!requireReadyMarker || res.stdout.contains("DZ_APT_READY=1")) else {
+            throw SSHError.userFacing(
+                UserFacingError.classifySSHStderr(
+                    res.stderr,
+                    exitCode: res.exitCode,
+                    host: creds.host,
+                    port: creds.port,
+                    stdout: res.stdout
+                ),
+                rawDetail: res.stderr
+            )
+        }
+    }
+
+    // MARK: - Stage 4: Finalize Base Installer (Steps 3-99)
+
+    private func runBaseFinalize(config: DeployConfig, activePort: Int, state: RunState, callbacks: DeploymentCallbacks) async throws {
+        guard let creds = state.activeCredentials else { throw UserFacingError.invalidConfiguration }
+
+        let setupState = try await readSetupState(creds: creds, callbacks: callbacks)
+        switch setupState {
+        case .absent:
+            switch try await probeCompletedInstallation(creds: creds, callbacks: callbacks) {
+            case .complete:
+                try await finalizeBaseArtifacts(config: config, creds: creds, callbacks: callbacks)
+                callbacks.onLog(.success, .baseInstallerCompleted)
+                return
+            case .inconsistent:
+                throw UserFacingError.incompleteInstallStateDetected
+            case .notInstalled:
+                break
+            }
+        case .present(let existingState) where existingState >= 3:
+            let marker = try await readPendingRebootBootID(creds: creds, rebootNumber: 2, callbacks: callbacks)
+            let currentBoot = try await readBootID(creds: creds, callbacks: callbacks)
+            switch marker {
+            case .present(let savedBoot):
+                if currentBoot == savedBoot {
+                    throw UserFacingError.rebootRequiredBeforeResume(rebootNumber: 2)
+                }
+            case .absent:
+                try await savePendingRebootBootID(creds: creds, rebootNumber: 2, bootID: currentBoot, callbacks: callbacks)
+                throw UserFacingError.rebootVerificationRequired(rebootNumber: 2)
+            }
+        case .present:
             break
         }
 
-        guard let res = finalRes, res.exitCode == 0 else {
-            if createdTemporaryIPv4Fallback {
-                _ = try? await ssh.run(credentials: creds, command: HardeningScripts.buildAptCleanupTemporaryFallbackScript())
-            }
-            let errRes = finalRes ?? SSHCommandResult(exitCode: 1, stdout: "", stderr: "")
-            let errCombined = errRes.stdout + "\n" + errRes.stderr
-            if errCombined.contains("DZ_INSTALLER_MISSING=1") {
-                throw UserFacingError.incompleteManualInstallationRequiresCleanup
-            }
-            throw SSHError.userFacing(
-                UserFacingError.classifySSHStderr(
-                    errRes.stderr,
-                    exitCode: errRes.exitCode,
-                    host: creds.host,
-                    port: creds.port,
-                    stdout: errRes.stdout
-                ),
-                rawDetail: errRes.stderr
-            )
-        }
+        try await ensureAptResilienceDropIn(creds: creds, repairDpkgState: false, callbacks: callbacks)
+
+        let cmd = "[ -x /root/deployzap/install_amneziawg.sh ] || { echo 'DZ_INSTALLER_MISSING=1' >&2; exit 127; }; grep -q -- '--no-reboot' /root/deployzap/install_amneziawg.sh || { echo 'DZ_INSTALLER_LEGACY_NO_REBOOT=1' >&2; exit 64; }; bash /root/deployzap/install_amneziawg.sh --yes --no-reboot --no-color --ssh-port=\(activePort)"
+        callbacks.onLog(.command, .finalizingBaseInstaller)
+        _ = try await runInstallerCommandWithAptRetry(
+            command: cmd,
+            creds: creds,
+            acceptExitCode75: false,
+            prewarmAmneziaPackages: false,
+            callbacks: callbacks
+        )
 
         try await finalizeBaseArtifacts(config: config, creds: creds, callbacks: callbacks)
         callbacks.onLog(.success, .baseInstallerCompleted)
@@ -1091,19 +1383,19 @@ public actor DeploymentOrchestrator {
         callbacks: DeploymentCallbacks
     ) async throws {
         let trimmedDNS = config.clientDNS.trimmingCharacters(in: .whitespacesAndNewlines)
-        var scriptParts: [String] = ["set -euo pipefail"]
+        var dnsCmd: String? = nil
         if !trimmedDNS.isEmpty {
-            guard let dnsCmd = HardeningScripts.buildUpdateClientDNSScript(dnsList: trimmedDNS),
-                  !dnsCmd.isEmpty else {
+            guard let builtDNS = HardeningScripts.buildUpdateClientDNSScript(dnsList: trimmedDNS),
+                  !builtDNS.isEmpty else {
                 throw UserFacingError.invalidConfiguration
             }
-            scriptParts.append(dnsCmd)
+            dnsCmd = builtDNS
         }
-        scriptParts.append(
-            "rm -f /etc/apt/apt.conf.d/99-deployzap-ipv4-fallback.conf /root/deployzap/pending_reboot_1_boot_id /root/deployzap/pending_reboot_2_boot_id 2>/dev/null || true"
-        )
-        let combinedScript = scriptParts.joined(separator: "\n")
+        let combinedScript = HardeningScripts.buildFinalizeBaseArtifactsScript(dnsCmd: dnsCmd)
         let res = try await runWithRateLimitRetry(creds: creds, command: combinedScript, callbacks: callbacks)
+        if res.stdout.contains("DZ_FINALIZE_STATE_PRESENT=") || res.stdout.contains("DZ_FINALIZE_INCOMPLETE=1") {
+            throw UserFacingError.incompleteInstallStateDetected
+        }
         if res.exitCode != 0 {
             if res.exitCode == 255 {
                 throw SSHError.userFacing(
@@ -1221,6 +1513,7 @@ public actor DeploymentOrchestrator {
         config: DeployConfig,
         language: AppLanguage,
         activePort: Int,
+        isResumedStage: Bool = false,
         state: inout RunState,
         callbacks: DeploymentCallbacks
     ) async throws -> DeploymentResult {
@@ -1234,111 +1527,43 @@ public actor DeploymentOrchestrator {
 
         let sanitizedNames = config.clients.map { ClientDevice.sanitizeName($0.name) }
 
-        // Stage 6 (1 SSH call in happy path): create all requested client profiles and fetch their artifacts together.
-        // On ambiguous transport drop (exit 255), verify live peer/conf/PSK state before retrying only missing clients.
-        callbacks.onLog(.command, .creatingClients(names: sanitizedNames))
-        let addAndFetchScript = HardeningScripts.buildAddAndFetchClientsScript(
-            clientNames: sanitizedNames,
-            disablePSK: config.disablePSK
-        )
-        let logFilter = BundleLogFilter()
-        let initialRes = try await ssh.run(credentials: creds, command: addAndFetchScript, connectTimeoutSeconds: 15) { line in
-            if logFilter.shouldEmit(line) {
-                callbacks.onLog(.info, .raw(line))
-            }
-        }
-
         var downloaded: [DownloadedClientFiles] = []
-        if initialRes.exitCode == 0 {
-            for name in sanitizedNames {
-                callbacks.onLog(.info, .downloadingClientConfigs(name: name))
-            }
-            let parsedFiles = HardeningScripts.parseClientBundleOutput(initialRes.stdout)
-            for device in config.clients {
-                let safeName = ClientDevice.sanitizeName(device.name)
-                let files = parsedFiles[safeName] ?? [:]
-                let item = DownloadedClientFiles(
-                    device: device,
-                    confData: files["conf"],
-                    confQRData: files["png"],
-                    vpnURIData: files["vpnuri"],
-                    vpnURIQRData: files["vpnuri.png"]
-                )
-                try item.validate(
-                    saveConf: config.saveConfFiles,
-                    saveQRAndVpnURI: config.saveQRAndVpnURI,
-                    throwConfigDownloadErrorOnMissingConf: true
-                )
-                downloaded.append(item)
-            }
-        } else {
-            let initialClassified = UserFacingError.classifySSHStderr(
-                initialRes.stderr,
-                exitCode: initialRes.exitCode,
-                host: creds.host,
-                port: creds.port
+        if isResumedStage {
+            callbacks.onLog(.command, .creatingClients(names: sanitizedNames))
+            downloaded = try await verifyAndAddMissingClients(
+                config: config,
+                creds: creds,
+                sanitizedNames: sanitizedNames,
+                requireManagedForExisting: true,
+                callbacks: callbacks
             )
-            guard initialRes.exitCode == 255 else {
-                throw SSHError.userFacing(initialClassified, rawDetail: initialRes.stderr)
+        } else {
+            // Stage 6 (1 SSH call in happy path): create all requested client profiles and fetch their artifacts together.
+            // On ambiguous transport drop (exit 255) or `exists` on retry, verify live peer/conf/PSK/managed state before adding missing clients.
+            callbacks.onLog(.command, .creatingClients(names: sanitizedNames))
+            let addAndFetchScript = HardeningScripts.buildAddAndFetchClientsScript(
+                clientNames: sanitizedNames,
+                disablePSK: config.disablePSK
+            )
+            let logFilter = BundleLogFilter()
+            let initialRes = try await ssh.run(credentials: creds, command: addAndFetchScript, connectTimeoutSeconds: 15) { line in
+                if logFilter.shouldEmit(line) {
+                    callbacks.onLog(.info, .raw(line))
+                }
             }
-            switch initialClassified {
-            case .authenticationFailed, .hostKeyMismatch, .hostNotFound:
-                throw SSHError.userFacing(initialClassified, rawDetail: initialRes.stderr)
-            default:
-                break
-            }
 
-            var verifiedByName: [String: DownloadedClientFiles] = [:]
-            var lastRecoveryError: SSHError = .userFacing(initialClassified, rawDetail: initialRes.stderr)
+            let initialCombined = initialRes.stdout + "\n" + initialRes.stderr
+            let initialReportsUnapplied = initialRes.stdout.contains("\"applied\":false") || initialRes.stdout.contains("\"applied\": false")
+            let initialReportsExists = initialCombined.contains("\"status\":\"exists\"") || initialCombined.contains("\"status\": \"exists\"")
 
-            for attempt in 1...2 {
-                try Task.checkCancellation()
-                let waitSeconds = Double(attempt) * timing.rateLimitRetryBaseSeconds
-                callbacks.onLog(
-                    .info,
-                    .retryingSSHRateLimit(
-                        attempt: attempt,
-                        maxAttempts: 2,
-                        waitSeconds: max(0, Int(waitSeconds.rounded()))
-                    )
-                )
-                if waitSeconds > 0 {
-                    try await Task.sleep(for: .seconds(waitSeconds))
+            if initialRes.exitCode == 0 && !initialReportsUnapplied {
+                for name in sanitizedNames {
+                    callbacks.onLog(.info, .downloadingClientConfigs(name: name))
                 }
-
-                let verifyFilter = BundleLogFilter()
-                let verifyScript = HardeningScripts.buildVerifyAndFetchClientsScript(clientNames: sanitizedNames)
-                let verifyRes = try await runWithRateLimitRetry(creds: creds, command: verifyScript, callbacks: callbacks) { line in
-                    if verifyFilter.shouldEmit(line) {
-                        callbacks.onLog(.info, .raw(line))
-                    }
-                }
-                guard verifyRes.exitCode == 0 else {
-                    let cls = UserFacingError.classifySSHStderr(
-                        verifyRes.stderr,
-                        exitCode: verifyRes.exitCode,
-                        host: creds.host,
-                        port: creds.port
-                    )
-                    throw SSHError.userFacing(cls, rawDetail: verifyRes.stderr)
-                }
-
-                let statusMap = HardeningScripts.parseClientStatusOutput(verifyRes.stdout)
-                let existingFiles = HardeningScripts.parseClientBundleOutput(verifyRes.stdout)
-                var missingDevices: [ClientDevice] = []
-                verifiedByName.removeAll()
-
+                let parsedFiles = HardeningScripts.parseClientBundleOutput(initialRes.stdout)
                 for device in config.clients {
                     let safeName = ClientDevice.sanitizeName(device.name)
-                    let st = statusMap[safeName] ?? HardeningScripts.RemoteClientStatus(hasConf: false, isServerPeer: false, hasPSK: false)
-                    if !st.hasConf && !st.isServerPeer {
-                        missingDevices.append(device)
-                        continue
-                    }
-                    guard st.hasConf, st.isServerPeer, st.hasPSK == !config.disablePSK else {
-                        throw UserFacingError.clientStateMismatch(clientName: safeName)
-                    }
-                    let files = existingFiles[safeName] ?? [:]
+                    let files = parsedFiles[safeName] ?? [:]
                     let item = DownloadedClientFiles(
                         device: device,
                         confData: files["conf"],
@@ -1346,84 +1571,81 @@ public actor DeploymentOrchestrator {
                         vpnURIData: files["vpnuri"],
                         vpnURIQRData: files["vpnuri.png"]
                     )
-                    do {
-                        try item.validate(
-                            saveConf: config.saveConfFiles,
-                            saveQRAndVpnURI: config.saveQRAndVpnURI,
-                            throwConfigDownloadErrorOnMissingConf: true
-                        )
-                    } catch {
-                        throw UserFacingError.clientStateMismatch(clientName: safeName)
-                    }
-                    verifiedByName[safeName] = item
+                    try item.validate(
+                        saveConf: config.saveConfFiles,
+                        saveQRAndVpnURI: config.saveQRAndVpnURI,
+                        throwConfigDownloadErrorOnMissingConf: true
+                    )
+                    downloaded.append(item)
                 }
-
-                if missingDevices.isEmpty {
-                    break
-                }
-
-                let missingNames = missingDevices.map { ClientDevice.sanitizeName($0.name) }
-                let missingScript = HardeningScripts.buildAddAndFetchClientsScript(
-                    clientNames: missingNames,
-                    disablePSK: config.disablePSK
+            } else if initialReportsUnapplied || (initialRes.exitCode != 0 && initialRes.exitCode != 255 && initialReportsExists) {
+                downloaded = try await verifyAndAddMissingClients(
+                    config: config,
+                    creds: creds,
+                    sanitizedNames: sanitizedNames,
+                    requireManagedForExisting: true,
+                    callbacks: callbacks
                 )
-                let missingFilter = BundleLogFilter()
-                let addRes = try await ssh.run(credentials: creds, command: missingScript, connectTimeoutSeconds: 15) { line in
-                    if missingFilter.shouldEmit(line) {
-                        callbacks.onLog(.info, .raw(line))
-                    }
-                }
-                if addRes.exitCode == 0 {
-                    let addedFiles = HardeningScripts.parseClientBundleOutput(addRes.stdout)
-                    for device in missingDevices {
-                        let safeName = ClientDevice.sanitizeName(device.name)
-                        let files = addedFiles[safeName] ?? [:]
-                        let item = DownloadedClientFiles(
-                            device: device,
-                            confData: files["conf"],
-                            confQRData: files["png"],
-                            vpnURIData: files["vpnuri"],
-                            vpnURIQRData: files["vpnuri.png"]
-                        )
-                        try item.validate(
-                            saveConf: config.saveConfFiles,
-                            saveQRAndVpnURI: config.saveQRAndVpnURI,
-                            throwConfigDownloadErrorOnMissingConf: true
-                        )
-                        verifiedByName[safeName] = item
-                    }
-                    break
-                }
-
-                let addClassified = UserFacingError.classifySSHStderr(
-                    addRes.stderr,
-                    exitCode: addRes.exitCode,
+            } else {
+                let initialClassified = UserFacingError.classifySSHStderr(
+                    initialRes.stderr,
+                    exitCode: initialRes.exitCode,
                     host: creds.host,
                     port: creds.port
                 )
-                guard addRes.exitCode == 255 else {
-                    throw SSHError.userFacing(addClassified, rawDetail: addRes.stderr)
+                guard initialRes.exitCode == 255 else {
+                    throw SSHError.userFacing(initialClassified, rawDetail: initialRes.stderr)
                 }
-                switch addClassified {
+                switch initialClassified {
                 case .authenticationFailed, .hostKeyMismatch, .hostNotFound:
-                    throw SSHError.userFacing(addClassified, rawDetail: addRes.stderr)
+                    throw SSHError.userFacing(initialClassified, rawDetail: initialRes.stderr)
                 default:
-                    lastRecoveryError = .userFacing(addClassified, rawDetail: addRes.stderr)
+                    break
                 }
-                if attempt == 2 {
+
+                var lastRecoveryError: SSHError = .userFacing(initialClassified, rawDetail: initialRes.stderr)
+                var recovered: [DownloadedClientFiles]?
+
+                for attempt in 1...2 {
+                    try Task.checkCancellation()
+                    let waitSeconds = Double(attempt) * timing.rateLimitRetryBaseSeconds
+                    callbacks.onLog(
+                        .info,
+                        .retryingSSHRateLimit(
+                            attempt: attempt,
+                            maxAttempts: 2,
+                            waitSeconds: max(0, Int(waitSeconds.rounded()))
+                        )
+                    )
+                    if waitSeconds > 0 {
+                        try await Task.sleep(for: .seconds(waitSeconds))
+                    }
+
+                    do {
+                        recovered = try await verifyAndAddMissingClients(
+                            config: config,
+                            creds: creds,
+                            sanitizedNames: sanitizedNames,
+                            requireManagedForExisting: true,
+                            callbacks: callbacks
+                        )
+                        break
+                    } catch let sshErr as SSHError {
+                        switch sshErr.userFacingError {
+                        case .authenticationFailed, .hostKeyMismatch, .hostNotFound, .remoteCommandFailed:
+                            throw sshErr
+                        default:
+                            lastRecoveryError = sshErr
+                        }
+                        if attempt == 2 {
+                            throw lastRecoveryError
+                        }
+                    }
+                }
+                guard let recovered else {
                     throw lastRecoveryError
                 }
-            }
-
-            for name in sanitizedNames {
-                callbacks.onLog(.info, .downloadingClientConfigs(name: name))
-            }
-            for device in config.clients {
-                let safeName = ClientDevice.sanitizeName(device.name)
-                guard let item = verifiedByName[safeName] else {
-                    throw UserFacingError.configDownloadFailed(clientName: safeName)
-                }
-                downloaded.append(item)
+                downloaded = recovered
             }
         }
 
@@ -1459,6 +1681,132 @@ public actor DeploymentOrchestrator {
         return result
     }
 
+    private func verifyAndAddMissingClients(
+        config: DeployConfig,
+        creds: SSHCredentials,
+        sanitizedNames: [String],
+        requireManagedForExisting: Bool,
+        callbacks: DeploymentCallbacks
+    ) async throws -> [DownloadedClientFiles] {
+        let verifyScript = HardeningScripts.buildVerifyAndFetchClientsScript(clientNames: sanitizedNames)
+        let verifyRes = try await runWithRateLimitRetry(creds: creds, command: verifyScript, callbacks: callbacks)
+        guard verifyRes.exitCode == 0 else {
+            throw SSHError.userFacing(
+                UserFacingError.classifySSHStderr(verifyRes.stderr, exitCode: verifyRes.exitCode, host: creds.host, port: creds.port),
+                rawDetail: verifyRes.stderr
+            )
+        }
+
+        let statuses = HardeningScripts.parseClientStatusOutput(verifyRes.stdout)
+        let existingFiles = HardeningScripts.parseClientBundleOutput(verifyRes.stdout)
+        let expectPSK = !config.disablePSK
+
+        var verifiedByName: [String: DownloadedClientFiles] = [:]
+        var missingDevices: [ClientDevice] = []
+
+        for device in config.clients {
+            let safeName = ClientDevice.sanitizeName(device.name)
+            guard let st = statuses[safeName] else {
+                throw UserFacingError.clientStateMismatch(clientName: safeName)
+            }
+            if !st.hasConf && !st.isServerPeer {
+                missingDevices.append(device)
+            } else if st.hasConf && st.isServerPeer && st.hasPSK == expectPSK {
+                if requireManagedForExisting && st.isManaged != true {
+                    throw UserFacingError.clientStateMismatch(clientName: safeName)
+                }
+                let files = existingFiles[safeName] ?? [:]
+                let item = DownloadedClientFiles(
+                    device: device,
+                    confData: files["conf"],
+                    confQRData: files["png"],
+                    vpnURIData: files["vpnuri"],
+                    vpnURIQRData: files["vpnuri.png"]
+                )
+                try item.validate(
+                    saveConf: config.saveConfFiles,
+                    saveQRAndVpnURI: config.saveQRAndVpnURI,
+                    throwConfigDownloadErrorOnMissingConf: true
+                )
+                verifiedByName[safeName] = item
+            } else {
+                throw UserFacingError.clientStateMismatch(clientName: safeName)
+            }
+        }
+
+        if !missingDevices.isEmpty {
+            let missingNames = missingDevices.map { ClientDevice.sanitizeName($0.name) }
+            let addMissingScript = HardeningScripts.buildAddAndFetchClientsScript(
+                clientNames: missingNames,
+                disablePSK: config.disablePSK
+            )
+            let missingLogFilter = BundleLogFilter()
+            let addRes = try await ssh.run(credentials: creds, command: addMissingScript, connectTimeoutSeconds: 15) { line in
+                if missingLogFilter.shouldEmit(line) {
+                    callbacks.onLog(.info, .raw(line))
+                }
+            }
+            guard addRes.exitCode == 0 else {
+                throw SSHError.userFacing(
+                    UserFacingError.classifySSHStderr(addRes.stderr, exitCode: addRes.exitCode, host: creds.host, port: creds.port),
+                    rawDetail: addRes.stderr
+                )
+            }
+
+            let reportsUnapplied = addRes.stdout.contains("\"applied\":false") || addRes.stdout.contains("\"applied\": false")
+            let addedFiles: [String: [String: Data]]
+            if reportsUnapplied {
+                let reverifyScript = HardeningScripts.buildVerifyAndFetchClientsScript(clientNames: missingNames)
+                let reverifyRes = try await runWithRateLimitRetry(creds: creds, command: reverifyScript, callbacks: callbacks)
+                guard reverifyRes.exitCode == 0 else {
+                    throw SSHError.userFacing(
+                        UserFacingError.classifySSHStderr(reverifyRes.stderr, exitCode: reverifyRes.exitCode, host: creds.host, port: creds.port),
+                        rawDetail: reverifyRes.stderr
+                    )
+                }
+                let reverifyStatuses = HardeningScripts.parseClientStatusOutput(reverifyRes.stdout)
+                for device in missingDevices {
+                    let safeName = ClientDevice.sanitizeName(device.name)
+                    guard let st = reverifyStatuses[safeName], st.hasConf, st.isServerPeer, st.hasPSK == expectPSK, st.isManaged == true else {
+                        throw UserFacingError.clientStateMismatch(clientName: safeName)
+                    }
+                }
+                addedFiles = HardeningScripts.parseClientBundleOutput(reverifyRes.stdout)
+            } else {
+                addedFiles = HardeningScripts.parseClientBundleOutput(addRes.stdout)
+            }
+
+            for device in missingDevices {
+                let safeName = ClientDevice.sanitizeName(device.name)
+                let files = addedFiles[safeName] ?? [:]
+                let item = DownloadedClientFiles(
+                    device: device,
+                    confData: files["conf"],
+                    confQRData: files["png"],
+                    vpnURIData: files["vpnuri"],
+                    vpnURIQRData: files["vpnuri.png"]
+                )
+                try item.validate(
+                    saveConf: config.saveConfFiles,
+                    saveQRAndVpnURI: config.saveQRAndVpnURI,
+                    throwConfigDownloadErrorOnMissingConf: true
+                )
+                verifiedByName[safeName] = item
+            }
+        }
+
+        var ordered: [DownloadedClientFiles] = []
+        for device in config.clients {
+            let safeName = ClientDevice.sanitizeName(device.name)
+            callbacks.onLog(.info, .downloadingClientConfigs(name: safeName))
+            guard let item = verifiedByName[safeName] else {
+                throw UserFacingError.clientStateMismatch(clientName: safeName)
+            }
+            ordered.append(item)
+        }
+        return ordered
+    }
+
     // MARK: - Live State Probe & Rate Limit Retry
 
     private func extractUFWConflictRule(stderr: String, stdout: String) -> (Int, String)? {
@@ -1488,6 +1836,7 @@ public actor DeploymentOrchestrator {
 
     private func parseLiveServerProbeOutput(_ stdout: String, activePort: Int, state: inout RunState) throws {
         var ufwActive = false
+        var ufwStatusOK = true
         var ufwPort22Present = true
         var parsedSubnetCIDR: String?
         var parsedAWGPort: Int?
@@ -1495,7 +1844,7 @@ public actor DeploymentOrchestrator {
             if line.hasPrefix("DZ_AWG_ADDR=") {
                 let raw = String(line.dropFirst("DZ_AWG_ADDR=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
                 let cidr = HardeningScripts.normalizeToNetworkCIDR(raw)
-                if !raw.isEmpty && DeployConfig.isValidTunnelCIDR(cidr) {
+                if !raw.isEmpty && DeployConfig.isValidCIDR(cidr, ipv4PrefixRange: 16...30) {
                     parsedSubnetCIDR = cidr
                 }
             } else if line.hasPrefix("DZ_AWG_PORT="),
@@ -1510,6 +1859,8 @@ public actor DeploymentOrchestrator {
                 state.capturedClientIPv4 = HardeningScripts.extractIPv4FromSSHClient(rawClient)
             } else if line.hasPrefix("DZ_UFW_ACTIVE=") {
                 ufwActive = line.dropFirst("DZ_UFW_ACTIVE=".count).trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+            } else if line.hasPrefix("DZ_UFW_STATUS_OK=") {
+                ufwStatusOK = line.dropFirst("DZ_UFW_STATUS_OK=".count).trimmingCharacters(in: .whitespacesAndNewlines) == "1"
             } else if line.hasPrefix("DZ_UFW_PORT22_PRESENT=") {
                 ufwPort22Present = line.dropFirst("DZ_UFW_PORT22_PRESENT=".count).trimmingCharacters(in: .whitespacesAndNewlines) == "1"
             } else if line.hasPrefix("DZ_F2B_ACTIVE=") {
@@ -1522,9 +1873,12 @@ public actor DeploymentOrchestrator {
         guard let validSubnet = parsedSubnetCIDR else {
             throw UserFacingError.liveAWGConfigReadFailed(file: "/etc/amnezia/amneziawg/awg0.conf", field: "Address")
         }
+        if !ufwStatusOK {
+            ufwPort22Present = true
+        }
         state.detectedAWGPort = validPort
         state.detectedAWGSubnetCIDR = validSubnet
-        state.ufwCleanedPort22 = (activePort != 22) && ufwActive && !ufwPort22Present
+        state.ufwCleanedPort22 = (activePort != 22) && ufwActive && ufwStatusOK && !ufwPort22Present
         state.hasProbedLiveState = true
     }
 
@@ -1579,41 +1933,213 @@ public actor DeploymentOrchestrator {
         return lastResult
     }
 
-    // MARK: - Reboot Polling Helpers
+    // MARK: - Reboot Polling & Bounded State Probe Helpers
 
-    public static func isValidBootID(_ raw: String) -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !trimmed.isEmpty && !trimmed.contains(where: \.isWhitespace)
+    private struct SSHProbeTimeoutError: Error {}
+
+    private func runBoundedSSH(
+        creds: SSHCredentials,
+        command: String,
+        connectTimeoutSeconds: Int,
+        wallClockTimeoutSeconds: Double? = nil,
+        hostKeyPolicy: SSHHostKeyPolicy = .strict,
+        onOutputLine: (@Sendable (String) -> Void)? = nil
+    ) async throws -> SSHCommandResult {
+        let timeout = wallClockTimeoutSeconds ?? timing.probeCommandTimeoutSeconds
+        let transport = self.ssh
+        return try await withAsyncTimeout(
+            seconds: timeout,
+            timeoutError: { SSHProbeTimeoutError() }
+        ) {
+            try await transport.run(
+                credentials: creds,
+                command: command,
+                connectTimeoutSeconds: connectTimeoutSeconds,
+                hostKeyPolicy: hostKeyPolicy,
+                onOutputLine: onOutputLine
+            )
+        }
     }
 
-    private func readBootID(creds: SSHCredentials) async throws -> String {
-        let res = try await ssh.run(credentials: creds, command: "cat /proc/sys/kernel/random/boot_id", connectTimeoutSeconds: 10)
+    private func runStateProbeWithRetry(
+        creds: SSHCredentials,
+        command: String,
+        probeLabel: String,
+        connectTimeoutSeconds: Int = 8,
+        maxRetries: Int = 2,
+        callbacks: DeploymentCallbacks? = nil
+    ) async throws -> SSHCommandResult {
+        var lastError: Error?
+        var lastResult: SSHCommandResult?
+
+        for attempt in 0...maxRetries {
+            try Task.checkCancellation()
+            let attemptStart = Date()
+            var failureReason = ""
+
+            do {
+                let res = try await runBoundedSSH(
+                    creds: creds,
+                    command: command,
+                    connectTimeoutSeconds: connectTimeoutSeconds
+                )
+                if res.exitCode != 255 {
+                    return res
+                }
+                let classified = UserFacingError.classifySSHStderr(
+                    res.stderr,
+                    exitCode: 255,
+                    host: creds.host,
+                    port: creds.port
+                )
+                switch classified {
+                case .authenticationFailed, .hostKeyMismatch, .hostNotFound:
+                    throw SSHError.userFacing(classified, rawDetail: res.stderr)
+                default:
+                    lastResult = res
+                    lastError = nil
+                    let detail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    failureReason = detail.isEmpty ? "ssh exit 255" : detail
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let err as SSHError {
+                switch err.userFacingError {
+                case .authenticationFailed, .hostKeyMismatch, .hostNotFound:
+                    throw err
+                default:
+                    lastError = err
+                    lastResult = nil
+                    failureReason = L10n(.en).errorMessage(err.userFacingError)
+                }
+            } catch is SSHProbeTimeoutError {
+                let err = SSHProbeTimeoutError()
+                lastError = err
+                lastResult = nil
+                failureReason = "timeout"
+            } catch {
+                lastError = error
+                lastResult = nil
+                failureReason = error.localizedDescription
+            }
+
+            if attempt < maxRetries {
+                let elapsed = max(0, Int(Date().timeIntervalSince(attemptStart).rounded()))
+                let waitSeconds = Double(attempt + 1) * timing.stateProbeRetryBaseSeconds
+                callbacks?.onLog(
+                    .warning,
+                    .retryingStateProbe(
+                        target: probeLabel,
+                        attempt: attempt + 1,
+                        maxAttempts: maxRetries,
+                        reason: failureReason,
+                        elapsedSeconds: elapsed,
+                        waitSeconds: max(0, Int(waitSeconds.rounded()))
+                    )
+                )
+                if waitSeconds > 0 {
+                    try await Task.sleep(for: .seconds(waitSeconds))
+                }
+            }
+        }
+
+        if let lastResult {
+            return lastResult
+        }
+        throw lastError ?? SSHProbeTimeoutError()
+    }
+
+    private static func isFatalProbeSSHError(_ error: UserFacingError) -> Bool {
+        switch error {
+        case .authenticationFailed, .hostKeyMismatch, .hostNotFound:
+            return true
+        default:
+            return false
+        }
+    }
+
+    public static func canonicalBootID(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count == 36, let uuid = UUID(uuidString: trimmed) else { return nil }
+        return uuid.uuidString.lowercased()
+    }
+
+    public static func isValidBootID(_ raw: String) -> Bool {
+        canonicalBootID(raw) != nil
+    }
+
+    private func readBootID(creds: SSHCredentials, callbacks: DeploymentCallbacks? = nil) async throws -> String {
+        let res: SSHCommandResult
+        do {
+            res = try await runStateProbeWithRetry(
+                creds: creds,
+                command: "cat /proc/sys/kernel/random/boot_id",
+                probeLabel: "/proc/sys/kernel/random/boot_id",
+                connectTimeoutSeconds: 10,
+                callbacks: callbacks
+            )
+        } catch is SSHProbeTimeoutError {
+            throw SSHError.userFacing(.connectionTimeout)
+        }
         guard res.exitCode == 0 else {
             throw SSHError.userFacing(
                 UserFacingError.classifySSHStderr(res.stderr, exitCode: res.exitCode, host: creds.host, port: creds.port),
                 rawDetail: res.stderr
             )
         }
-        let trimmed = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard Self.isValidBootID(trimmed) else {
+        guard let canonical = Self.canonicalBootID(res.stdout) else {
             throw UserFacingError.remoteStateReadFailed(path: "/proc/sys/kernel/random/boot_id")
         }
-        return trimmed
+        return canonical
     }
 
-    private func probeCompletedInstallation(creds: SSHCredentials) async throws -> HardeningScripts.CompletedInstallProbeResult {
-        let path = "/root/awg/manage_amneziawg.sh"
-        let cmd = HardeningScripts.buildCompletedInstallProbeScript()
+    private func executeStateProbe(
+        creds: SSHCredentials,
+        command: String,
+        path: String,
+        connectTimeoutSeconds: Int = 8,
+        callbacks: DeploymentCallbacks? = nil
+    ) async throws -> SSHCommandResult {
         let res: SSHCommandResult
         do {
-            res = try await ssh.run(credentials: creds, command: cmd, connectTimeoutSeconds: 8)
+            res = try await runStateProbeWithRetry(
+                creds: creds,
+                command: command,
+                probeLabel: path,
+                connectTimeoutSeconds: connectTimeoutSeconds,
+                callbacks: callbacks
+            )
         } catch is CancellationError {
             throw CancellationError()
+        } catch let sshErr as SSHError where Self.isFatalProbeSSHError(sshErr.userFacingError) {
+            throw sshErr
         } catch {
             throw UserFacingError.remoteStateReadFailed(path: path)
         }
-        guard res.exitCode == 0,
-              let parsed = HardeningScripts.parseCompletedInstallProbeOutput(res.stdout) else {
+        guard res.exitCode == 0 else {
+            if res.exitCode == 255 {
+                let classified = UserFacingError.classifySSHStderr(res.stderr, exitCode: 255, host: creds.host, port: creds.port)
+                if Self.isFatalProbeSSHError(classified) {
+                    throw SSHError.userFacing(classified, rawDetail: res.stderr)
+                }
+            }
+            throw UserFacingError.remoteStateReadFailed(path: path)
+        }
+        return res
+    }
+
+    private func probeCompletedInstallation(
+        creds: SSHCredentials,
+        callbacks: DeploymentCallbacks? = nil
+    ) async throws -> HardeningScripts.CompletedInstallProbeResult {
+        let path = "/root/awg/manage_amneziawg.sh"
+        let res = try await executeStateProbe(
+            creds: creds,
+            command: HardeningScripts.buildCompletedInstallProbeScript(),
+            path: path,
+            callbacks: callbacks
+        )
+        guard let parsed = HardeningScripts.parseCompletedInstallProbeOutput(res.stdout) else {
             throw UserFacingError.remoteStateReadFailed(path: path)
         }
         return parsed
@@ -1622,9 +2148,10 @@ public actor DeploymentOrchestrator {
     private func verifyPostRebootState(
         creds: SSHCredentials,
         rebootNumber: Int,
-        expectedSetupState: Int
+        expectedSetupState: Int,
+        callbacks: DeploymentCallbacks? = nil
     ) async throws {
-        let setupState = try await readSetupState(creds: creds)
+        let setupState = try await readSetupState(creds: creds, callbacks: callbacks)
         switch setupState {
         case .present(let st):
             guard st >= expectedSetupState else {
@@ -1635,7 +2162,7 @@ public actor DeploymentOrchestrator {
                 )
             }
         case .absent:
-            let installStatus = try await probeCompletedInstallation(creds: creds)
+            let installStatus = try await probeCompletedInstallation(creds: creds, callbacks: callbacks)
             guard installStatus == .complete else {
                 throw UserFacingError.rebootStateMismatch(
                     rebootNumber: rebootNumber,
@@ -1660,23 +2187,20 @@ public actor DeploymentOrchestrator {
         "/root/deployzap/pending_reboot_\(rebootNumber)_boot_id"
     }
 
-    private func savePendingRebootBootID(creds: SSHCredentials, rebootNumber: Int, bootID: String) async throws {
+    private func savePendingRebootBootID(
+        creds: SSHCredentials,
+        rebootNumber: Int,
+        bootID: String,
+        callbacks: DeploymentCallbacks? = nil
+    ) async throws {
         let path = pendingRebootMarkerPath(rebootNumber: rebootNumber)
-        let trimmedBootID = bootID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedBootID.isEmpty else {
+        guard let canonicalBootID = Self.canonicalBootID(bootID) else {
             throw UserFacingError.remoteStateReadFailed(path: path)
         }
         let tmpTemplate = "/root/deployzap/pending_reboot_\(rebootNumber)_boot_id.XXXXXX"
-        let cmd = "mkdir -p /root/deployzap && umask 077 && TMP=$(mktemp \(HardeningScripts.shellQuote(tmpTemplate))) && printf '%s\\n' \(HardeningScripts.shellQuote(trimmedBootID)) > \"$TMP\" && mv -f \"$TMP\" \(HardeningScripts.shellQuote(path)) && test -s \(HardeningScripts.shellQuote(path)) && echo 'DZ_PENDING_REBOOT_SAVED=1'"
-        let res: SSHCommandResult
-        do {
-            res = try await ssh.run(credentials: creds, command: cmd, connectTimeoutSeconds: 8)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            throw UserFacingError.remoteStateReadFailed(path: path)
-        }
-        guard res.exitCode == 0, res.stdout.contains("DZ_PENDING_REBOOT_SAVED=1") else {
+        let cmd = "mkdir -p /root/deployzap && umask 077 && TMP=$(mktemp \(HardeningScripts.shellQuote(tmpTemplate))) && printf '%s\\n' \(HardeningScripts.shellQuote(canonicalBootID)) > \"$TMP\" && mv -f \"$TMP\" \(HardeningScripts.shellQuote(path)) && test -s \(HardeningScripts.shellQuote(path)) && echo 'DZ_PENDING_REBOOT_SAVED=1'"
+        let res = try await executeStateProbe(creds: creds, command: cmd, path: path, callbacks: callbacks)
+        guard res.stdout.contains("DZ_PENDING_REBOOT_SAVED=1") else {
             throw UserFacingError.remoteStateReadFailed(path: path)
         }
     }
@@ -1684,7 +2208,8 @@ public actor DeploymentOrchestrator {
     private func readPendingRebootBootID(
         creds: SSHCredentials,
         rebootNumber: Int,
-        fallbackBivlkedStep2Path: String? = nil
+        fallbackBivlkedStep2Path: String? = nil,
+        callbacks: DeploymentCallbacks? = nil
     ) async throws -> RemoteMarkerReadResult {
         let path = pendingRebootMarkerPath(rebootNumber: rebootNumber)
         var cmd = "if [ -e \(HardeningScripts.shellQuote(path)) ]; then V=$(cat \(HardeningScripts.shellQuote(path))) && printf 'DZ_PENDING_REBOOT_BOOT=%s\\n' \"$V\";"
@@ -1692,45 +2217,25 @@ public actor DeploymentOrchestrator {
             cmd += " elif [ -e \(HardeningScripts.shellQuote(fallback)) ]; then V=$(cat \(HardeningScripts.shellQuote(fallback))) && printf 'DZ_PENDING_REBOOT_BOOT=%s\\n' \"$V\";"
         }
         cmd += " else printf 'DZ_PENDING_REBOOT_ABSENT=1\\n'; fi"
-        let res: SSHCommandResult
-        do {
-            res = try await ssh.run(credentials: creds, command: cmd, connectTimeoutSeconds: 8)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            throw UserFacingError.remoteStateReadFailed(path: path)
-        }
-        guard res.exitCode == 0 else {
-            throw UserFacingError.remoteStateReadFailed(path: path)
-        }
+        let res = try await executeStateProbe(creds: creds, command: cmd, path: path, callbacks: callbacks)
         let lines = res.stdout.split(whereSeparator: \.isNewline).map(String.init)
         if lines.contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines) == "DZ_PENDING_REBOOT_ABSENT=1" }) {
             return .absent
         }
         for line in lines where line.hasPrefix("DZ_PENDING_REBOOT_BOOT=") {
-            let val = String(line.dropFirst("DZ_PENDING_REBOOT_BOOT=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !val.isEmpty else {
+            let val = String(line.dropFirst("DZ_PENDING_REBOOT_BOOT=".count))
+            guard let canonical = Self.canonicalBootID(val) else {
                 throw UserFacingError.remoteStateReadFailed(path: path)
             }
-            return .present(val)
+            return .present(canonical)
         }
         throw UserFacingError.remoteStateReadFailed(path: path)
     }
 
-    private func readSetupState(creds: SSHCredentials) async throws -> SetupStateReadResult {
+    private func readSetupState(creds: SSHCredentials, callbacks: DeploymentCallbacks? = nil) async throws -> SetupStateReadResult {
         let path = "/root/awg/setup_state"
         let cmd = "if [ -e /root/awg/setup_state ]; then V=$(cat /root/awg/setup_state) && printf 'DZ_SETUP_STATE=%s\\n' \"$V\"; else printf 'DZ_SETUP_STATE_ABSENT=1\\n'; fi"
-        let res: SSHCommandResult
-        do {
-            res = try await ssh.run(credentials: creds, command: cmd, connectTimeoutSeconds: 8)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            throw UserFacingError.remoteStateReadFailed(path: path)
-        }
-        guard res.exitCode == 0 else {
-            throw UserFacingError.remoteStateReadFailed(path: path)
-        }
+        let res = try await executeStateProbe(creds: creds, command: cmd, path: path, callbacks: callbacks)
         let lines = res.stdout.split(whereSeparator: \.isNewline).map(String.init)
         if lines.contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines) == "DZ_SETUP_STATE_ABSENT=1" }) {
             return .absent
@@ -1742,25 +2247,6 @@ public actor DeploymentOrchestrator {
             }
             return .present(state)
         }
-        throw UserFacingError.remoteStateReadFailed(path: path)
-    }
-
-    private func remoteFileExists(creds: SSHCredentials, path: String) async throws -> Bool {
-        let cmd = "if [ -f \(HardeningScripts.shellQuote(path)) ]; then echo 'DZ_FILE_EXISTS=1'; else echo 'DZ_FILE_EXISTS=0'; fi"
-        let res: SSHCommandResult
-        do {
-            res = try await ssh.run(credentials: creds, command: cmd, connectTimeoutSeconds: 8)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            throw UserFacingError.remoteStateReadFailed(path: path)
-        }
-        guard res.exitCode == 0 else {
-            throw UserFacingError.remoteStateReadFailed(path: path)
-        }
-        let lines = res.stdout.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        if lines.contains("DZ_FILE_EXISTS=1") { return true }
-        if lines.contains("DZ_FILE_EXISTS=0") { return false }
         throw UserFacingError.remoteStateReadFailed(path: path)
     }
 
@@ -1788,43 +2274,62 @@ public actor DeploymentOrchestrator {
                 .running(detail: .waitingForReboot(port: creds.port, attempt: attempt))
             )
 
-            if let res = try? await ssh.run(
-                credentials: creds,
-                command: "cat /proc/sys/kernel/random/boot_id",
-                connectTimeoutSeconds: 6
-            ), res.exitCode == 0 {
-                let currentBootID = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-                if Self.isValidBootID(currentBootID) && currentBootID != previousBootID {
+            var pollRes: SSHCommandResult?
+            do {
+                let res = try await runBoundedSSH(
+                    creds: creds,
+                    command: "cat /proc/sys/kernel/random/boot_id",
+                    connectTimeoutSeconds: 6
+                )
+                if res.exitCode == 255 {
+                    let classified = UserFacingError.classifySSHStderr(res.stderr, exitCode: 255, host: creds.host, port: creds.port)
+                    if Self.isFatalProbeSSHError(classified) {
+                        throw SSHError.userFacing(classified, rawDetail: res.stderr)
+                    }
+                }
+                pollRes = res
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let sshErr as SSHError where Self.isFatalProbeSSHError(sshErr.userFacingError) {
+                throw sshErr
+            } catch {
+                pollRes = nil
+            }
+
+            if let res = pollRes, res.exitCode == 0,
+               let canonicalCurrent = Self.canonicalBootID(res.stdout) {
+                let canonicalPrev = Self.canonicalBootID(previousBootID)
+                if canonicalCurrent != canonicalPrev {
                     if timing.rebootStabilizeSeconds > 0 {
                         try await Task.sleep(for: .seconds(timing.rebootStabilizeSeconds))
                     }
                     try await verifyPostRebootState(
                         creds: creds,
                         rebootNumber: rebootNumber,
-                        expectedSetupState: expectedSetupState
+                        expectedSetupState: expectedSetupState,
+                        callbacks: callbacks
                     )
                     callbacks.onLog(.success, .rebootVerified(rebootNumber: rebootNumber))
                     return
                 }
-                if currentBootID == previousBootID {
+                if canonicalCurrent == canonicalPrev {
                     sameBootStableCount += 1
                     // If SSH remained up with unchanged boot_id across 3 polls, verify whether installer actually
                     // reached reboot state and whether systemd is still running/degraded (reboot failed to start).
                     if sameBootStableCount >= 3 {
-                        if let setupRes = try? await readSetupState(creds: creds) {
-                            switch setupRes {
-                            case .present(let st) where st < expectedSetupState:
+                        let setupRes = try await readSetupState(creds: creds, callbacks: callbacks)
+                        switch setupRes {
+                        case .present(let st) where st < expectedSetupState:
+                            throw UserFacingError.remoteCommandFailed(exitCode: 1)
+                        case .absent:
+                            if (try await probeCompletedInstallation(creds: creds, callbacks: callbacks)) != .complete {
                                 throw UserFacingError.remoteCommandFailed(exitCode: 1)
-                            case .absent:
-                                if (try? await probeCompletedInstallation(creds: creds)) != .complete {
-                                    throw UserFacingError.remoteCommandFailed(exitCode: 1)
-                                }
-                            case .present:
-                                break
                             }
+                        case .present:
+                            break
                         }
-                        if let sysRes = try? await ssh.run(
-                            credentials: creds,
+                        if let sysRes = try? await runBoundedSSH(
+                            creds: creds,
                             command: "systemctl is-system-running 2>/dev/null || true",
                             connectTimeoutSeconds: 6
                         ), sysRes.exitCode == 0 {

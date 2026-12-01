@@ -29,6 +29,7 @@ final class DeployZapAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private static let logExpansionDelta: CGFloat = 220
 
     private weak var viewModel: AppViewModel?
+    private weak var mainWindow: NSWindow?
     private var didClampInitialWindowSize = false
     private var isLogExpanded = false
     private var heightBeforeLogExpansion: CGFloat?
@@ -46,17 +47,31 @@ final class DeployZapAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     private func attachWindowDelegates() {
-        for window in NSApp.windows where window.isVisible || window.contentView != nil {
+        for window in NSApp.windows where window.canBecomeMain && !(window is NSPanel) {
             if window.delegate !== self {
                 window.delegate = self
             }
+            mainWindow = window
         }
     }
 
     private func primaryWindow() -> NSWindow? {
-        NSApp.windows.first(where: { $0.delegate === self })
-            ?? NSApp.keyWindow
-            ?? NSApp.windows.first(where: { $0.isVisible || $0.contentView != nil })
+        if let mainWindow {
+            return mainWindow
+        }
+        return NSApp.mainWindow ?? NSApp.keyWindow
+    }
+
+    private func applyWindowHeight(_ targetHeight: CGFloat, to win: NSWindow, visible: NSRect?, animate: Bool) {
+        let minY = visible?.minY ?? 0
+        let newY = max(minY, win.frame.maxY - targetHeight)
+        isProgrammaticResize = true
+        defer { isProgrammaticResize = false }
+        win.setFrame(
+            NSRect(x: win.frame.origin.x, y: newY, width: win.frame.width, height: targetHeight),
+            display: true,
+            animate: animate
+        )
     }
 
     private func clampInitialWindowHeightIfNeeded() {
@@ -68,14 +83,7 @@ final class DeployZapAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         didClampInitialWindowSize = true
         if win.frame.height > visible.height {
             let clampedH = max(win.minSize.height, visible.height)
-            let newY = max(visible.minY, win.frame.maxY - clampedH)
-            isProgrammaticResize = true
-            defer { isProgrammaticResize = false }
-            win.setFrame(
-                NSRect(x: win.frame.origin.x, y: newY, width: win.frame.width, height: clampedH),
-                display: true,
-                animate: false
-            )
+            applyWindowHeight(clampedH, to: win, visible: visible, animate: false)
         }
     }
 
@@ -104,17 +112,8 @@ final class DeployZapAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
             let maxH = visible?.height ?? (win.frame.height + Self.logExpansionDelta)
             let targetH = min(win.frame.height + Self.logExpansionDelta, maxH)
-            let minY = visible?.minY ?? 0
-            let newY = max(minY, win.frame.maxY - targetH)
-
             lastProgrammaticTargetHeight = targetH
-            isProgrammaticResize = true
-            win.setFrame(
-                NSRect(x: win.frame.origin.x, y: newY, width: win.frame.width, height: targetH),
-                display: true,
-                animate: shouldAnimate
-            )
-            isProgrammaticResize = false
+            applyWindowHeight(targetH, to: win, visible: visible, animate: shouldAnimate)
         } else {
             guard isLogExpanded else { return }
             isLogExpanded = false
@@ -128,17 +127,8 @@ final class DeployZapAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             }
 
             let targetH = min(savedH, visible?.height ?? savedH)
-            let minY = visible?.minY ?? 0
-            let newY = max(minY, win.frame.maxY - targetH)
-
             lastProgrammaticTargetHeight = targetH
-            isProgrammaticResize = true
-            win.setFrame(
-                NSRect(x: win.frame.origin.x, y: newY, width: win.frame.width, height: targetH),
-                display: true,
-                animate: shouldAnimate
-            )
-            isProgrammaticResize = false
+            applyWindowHeight(targetH, to: win, visible: visible, animate: shouldAnimate)
         }
     }
 
