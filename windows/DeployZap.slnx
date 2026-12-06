@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/DeployZap.Core/DeployZap.Core.csproj" />
+    <Project Path="src/DeployZap.App/DeployZap.App.csproj" />
+    <Project Path="src/DeployZap.Askpass/DeployZap.Askpass.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/DeployZap.Core.Tests/DeployZap.Core.Tests.csproj" />
+  </Folder>
+</Solution>

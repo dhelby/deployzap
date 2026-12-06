@@ -1,0 +1,196 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<local:WizardPage x:Class="DeployZap.App.Views.SummaryView" x:Name="Page"
+                  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                  xmlns:local="using:DeployZap.App.Views">
+  <Grid>
+    <StackPanel Spacing="14" Visibility="{Binding DeploymentResult, Converter={StaticResource NullToVisibility}}">
+      <Border Style="{StaticResource CardBorderStyle}">
+        <Grid ColumnSpacing="14">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+          <Border Width="44" Height="44" CornerRadius="12" VerticalAlignment="Center"
+                  Background="{ThemeResource DzOkBadgeBrush}"
+                  BorderBrush="{ThemeResource DzOkStrokeBrush}" BorderThickness="1">
+            <FontIcon Glyph="&#xE73E;" FontSize="20" Foreground="{ThemeResource DzOkBrush}" />
+          </Border>
+          <Grid Grid.Column="1" VerticalAlignment="Center" RowSpacing="4">
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+              </Grid.ColumnDefinitions>
+              <TextBlock Text="{Binding DeploymentResult.ServerName}" FontSize="16" FontWeight="Bold"
+                         TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" MaxWidth="240" />
+              <TextBlock Grid.Column="1" Text="{Binding DeploymentResult.Host}" Style="{StaticResource MonoTextStyle}" FontWeight="Medium"
+                         Foreground="{ThemeResource DzTextSecondaryBrush}" VerticalAlignment="Center"
+                         TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" Margin="8,0,0,0" />
+            </Grid>
+            <Button Grid.Row="1" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                    VerticalAlignment="Center" Background="Transparent" BorderThickness="0" Padding="0" MinHeight="0"
+                    Click="OpenFolder_Click" ToolTipService.ToolTip="{Binding Text[OpenFolder]}">
+              <Grid ColumnSpacing="5">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="Auto" />
+                  <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <FontIcon Glyph="&#xE8DA;" FontSize="11" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" VerticalAlignment="Center" />
+                <TextBlock Grid.Column="1" Text="{Binding DeploymentResult.ExportDirectory}" FontFamily="Consolas" FontSize="12"
+                           Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" VerticalAlignment="Center"
+                           TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"
+                           ToolTipService.ToolTip="{Binding DeploymentResult.ExportDirectory}" />
+              </Grid>
+            </Button>
+          </Grid>
+          <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+            <Button Click="SaveLog_Click" Style="{StaticResource SecondaryButtonStyle}" IsEnabled="{Binding HasLogs}">
+              <StackPanel Orientation="Horizontal" Spacing="5"><FontIcon Glyph="&#xE74E;" FontSize="11" /><TextBlock Text="{Binding Text[SaveLog]}" /></StackPanel>
+            </Button>
+            <Border Style="{StaticResource BadgeBorderStyle}" Background="{ThemeResource DzOkBadgeBrush}" BorderBrush="{ThemeResource DzOkStrokeBrush}">
+              <StackPanel Orientation="Horizontal" Spacing="5">
+                <FontIcon Glyph="&#xE72E;" FontSize="11" Foreground="{ThemeResource DzOkBrush}" />
+                <TextBlock Text="{Binding Text[StatusDeploymentComplete]}" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource DzOkBrush}" />
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </Grid>
+      </Border>
+
+      <Grid ColumnSpacing="12">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+        <Border Grid.Column="0" Style="{StaticResource CardBorderStyle}">
+          <StackPanel Spacing="12">
+            <Grid ColumnSpacing="8">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+              <TextBlock Text="{Binding Text[ResultAccess], Converter={StaticResource UppercaseText}}" Style="{StaticResource SectionHeaderStyle}" VerticalAlignment="Center" />
+              <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center"
+                          Visibility="{Binding DeploymentResult.ServerAccessFilePath, Converter={StaticResource NullToVisibility}}">
+                <FontIcon Glyph="&#xE73E;" FontSize="11" Foreground="{ThemeResource DzOkBrush}" VerticalAlignment="Center" />
+                <TextBlock Text="{Binding Text[AccessFileCompact]}" FontSize="12" FontWeight="Medium" Foreground="{ThemeResource DzOkBrush}" VerticalAlignment="Center" />
+              </StackPanel>
+            </Grid>
+            <StackPanel Spacing="4">
+              <TextBlock Text="SSH" Style="{StaticResource FieldLabelStyle}" Margin="0" />
+              <TextBlock Style="{StaticResource MonoTextStyle}" FontSize="13" FontWeight="SemiBold" IsTextSelectionEnabled="True">
+                <Run Text="{Binding DeploymentResult.RootUser}" /><Run Text="@" /><Run Text="{Binding DeploymentResult.Host}" /><Run Text=":" /><Run Text="{Binding DeploymentResult.FinalSSHPort}" />
+              </TextBlock>
+            </StackPanel>
+            <StackPanel Spacing="5">
+              <TextBlock Text="{Binding Text[Password]}" Style="{StaticResource FieldLabelStyle}" Margin="0" />
+              <Grid ColumnSpacing="6">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                <PasswordBox x:Name="SummaryPassword" PasswordRevealMode="Hidden" IsHitTestVisible="False" />
+                <Button Grid.Column="1" Style="{StaticResource IconButtonStyle}" Click="RevealPassword_Click" ToolTipService.ToolTip="{Binding Text[Show]}">
+                  <FontIcon x:Name="SummaryPasswordEye" Glyph="&#xE7B3;" FontSize="12" />
+                </Button>
+                <Button Grid.Column="2" Style="{StaticResource IconButtonStyle}" Click="CopyPassword_Click" ToolTipService.ToolTip="{Binding Text[Copy]}">
+                  <FontIcon Glyph="&#xE8C8;" FontSize="11" />
+                </Button>
+              </Grid>
+            </StackPanel>
+            <Button Click="CopySSH_Click" Style="{StaticResource SecondaryButtonStyle}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center">
+              <StackPanel Orientation="Horizontal" Spacing="6"><FontIcon Glyph="&#xE756;" FontSize="11" /><TextBlock Text="{Binding Text[CopySSHCommand]}" /></StackPanel>
+            </Button>
+          </StackPanel>
+        </Border>
+
+        <Border Grid.Column="1" Style="{StaticResource CardBorderStyle}">
+          <StackPanel Spacing="12">
+            <Grid ColumnSpacing="8">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+              <TextBlock Text="{Binding Text[ResultSecurity], Converter={StaticResource UppercaseText}}" Style="{StaticResource SectionHeaderStyle}" VerticalAlignment="Center" />
+              <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center"
+                          Visibility="{Binding DeploymentResult.UfwCleanedPort22, Converter={StaticResource BoolToVisibility}}">
+                <FontIcon Glyph="&#xE73E;" FontSize="11" Foreground="{ThemeResource DzOkBrush}" VerticalAlignment="Center" />
+                <TextBlock Text="{Binding SummaryUfwStatus}" FontSize="12" FontWeight="Medium" Foreground="{ThemeResource DzOkBrush}" VerticalAlignment="Center" />
+              </StackPanel>
+              <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center"
+                          Visibility="{Binding SummaryUfwUnconfirmed, Converter={StaticResource BoolToVisibility}}">
+                <FontIcon Glyph="&#xE7BA;" FontSize="11" Foreground="{ThemeResource DzWarningBrush}" VerticalAlignment="Center" />
+                <TextBlock Text="{Binding SummaryUfwStatus}" FontSize="12" FontWeight="Medium" Foreground="{ThemeResource DzWarningBrush}" VerticalAlignment="Center" />
+              </StackPanel>
+              <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center"
+                          Visibility="{Binding SummaryUfwKept, Converter={StaticResource BoolToVisibility}}">
+                <FontIcon Glyph="&#xE73E;" FontSize="11" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" VerticalAlignment="Center" />
+                <TextBlock Text="{Binding SummaryUfwStatus}" FontSize="12" FontWeight="Medium" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" VerticalAlignment="Center" />
+              </StackPanel>
+            </Grid>
+            <StackPanel Spacing="4">
+              <TextBlock Text="{Binding Text[ProtocolPort]}" Style="{StaticResource FieldLabelStyle}" Margin="0" />
+              <TextBlock FontSize="13" FontWeight="SemiBold">
+                <Run Text="AmneziaWG " /><Run Text="{Binding DeploymentResult.AWGProtocol}" />
+              </TextBlock>
+              <TextBlock Style="{StaticResource MonoTextStyle}" Foreground="{ThemeResource DzTextSecondaryBrush}" IsTextSelectionEnabled="True">
+                <Run Text="UDP :" /><Run Text="{Binding DeploymentResult.AWGPort}" /><Run Text=" · " /><Run Text="{Binding DeploymentResult.AWGSubnetCIDR}" />
+              </TextBlock>
+            </StackPanel>
+            <StackPanel Spacing="4">
+              <StackPanel Orientation="Horizontal" Spacing="6">
+                <TextBlock Text="{Binding Text[Fail2ban]}" Style="{StaticResource FieldLabelStyle}" Margin="0" />
+                <Ellipse Width="6" Height="6" Fill="{ThemeResource DzOkBrush}" VerticalAlignment="Center"
+                         Visibility="{Binding DeploymentResult.Fail2banActive, Converter={StaticResource BoolToVisibility}}" />
+              </StackPanel>
+              <TextBlock Text="{Binding SummaryFail2banSummary}" FontSize="13" FontWeight="Medium" TextWrapping="Wrap" />
+            </StackPanel>
+            <StackPanel Spacing="4">
+              <TextBlock Text="{Binding Text[Exclusions]}" Style="{StaticResource FieldLabelStyle}" Margin="0" />
+              <TextBlock Text="{Binding SummaryExclusions}" Style="{StaticResource MonoTextStyle}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+            </StackPanel>
+          </StackPanel>
+        </Border>
+      </Grid>
+
+      <Border Style="{StaticResource CardBorderStyle}">
+        <StackPanel Spacing="12">
+          <TextBlock Text="{Binding SummaryClientsTitle, Converter={StaticResource UppercaseText}}" Style="{StaticResource SectionHeaderStyle}" />
+          <ItemsControl ItemsSource="{Binding DeploymentResult.ExportedClients}">
+            <ItemsControl.ItemTemplate>
+              <DataTemplate>
+                <Border Style="{StaticResource SubtleCardBorderStyle}" Margin="0,0,0,8">
+                  <Grid ColumnSpacing="10">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="30" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                    <Border Width="30" Height="30" CornerRadius="8" VerticalAlignment="Center" Background="{ThemeResource DzAccentBadgeBrush}">
+                      <FontIcon Glyph="{Binding DeviceType, Converter={StaticResource ClientDeviceGlyph}}" FontSize="13" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                    </Border>
+                    <TextBlock Grid.Column="1" Text="{Binding Name}" FontFamily="Consolas" FontSize="13" FontWeight="Medium"
+                               TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                    <Border Grid.Column="2" Style="{StaticResource BadgeBorderStyle}" VerticalAlignment="Center">
+                      <TextBlock Text="{Binding Converter={StaticResource ExportedClientFormats}}" FontFamily="Consolas" FontSize="12"
+                                 Foreground="{ThemeResource DzTextSecondaryBrush}" />
+                    </Border>
+                    <Button Grid.Column="3" Tag="{Binding}" Click="ShowQR_Click" Style="{StaticResource SecondaryButtonStyle}" Width="94" VerticalAlignment="Center">
+                      <StackPanel Orientation="Horizontal" Spacing="5"><FontIcon Glyph="&#xED14;" FontSize="11" /><TextBlock Text="{Binding DataContext.Text[ShowQR], ElementName=Page}" /></StackPanel>
+                    </Button>
+                    <Button Grid.Column="4" Tag="{Binding}" Click="CopyVpnUri_Click" Style="{StaticResource SecondaryButtonStyle}" Width="92" VerticalAlignment="Center"
+                            ToolTipService.ToolTip="vpn://" Visibility="{Binding VpnURIContent, Converter={StaticResource StringToVisibility}}">
+                      <StackPanel Orientation="Horizontal" Spacing="5"><FontIcon Glyph="&#xE71B;" FontSize="11" /><TextBlock Text="vpn://" /></StackPanel>
+                    </Button>
+                  </Grid>
+                </Border>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+        </StackPanel>
+      </Border>
+    </StackPanel>
+
+    <Border Style="{StaticResource CardBorderStyle}" Padding="20" Visibility="{Binding DeploymentResult, Converter={StaticResource NullToVisibility}, ConverterParameter=Invert}">
+      <StackPanel Spacing="12">
+        <StackPanel Orientation="Horizontal" Spacing="12">
+          <Border Width="40" Height="40" CornerRadius="10" Background="{ThemeResource DzWarningBadgeBrush}"
+                  BorderBrush="{ThemeResource DzWarningStrokeBrush}" BorderThickness="1">
+            <FontIcon Glyph="&#xE7BA;" FontSize="18" Foreground="{ThemeResource DzWarningBrush}" />
+          </Border>
+          <StackPanel VerticalAlignment="Center" Spacing="3">
+            <TextBlock Text="{Binding Text[NoResultTitle]}" FontSize="16" FontWeight="Bold" />
+            <TextBlock Text="{Binding Text[NoResultSubtitle]}" Style="{StaticResource CaptionTextStyle}" />
+          </StackPanel>
+        </StackPanel>
+        <Button Content="{Binding Text[NoResultAction]}" Click="BackToServer_Click" Style="{StaticResource SecondaryButtonStyle}" HorizontalAlignment="Left" />
+      </StackPanel>
+    </Border>
+  </Grid>
+</local:WizardPage>

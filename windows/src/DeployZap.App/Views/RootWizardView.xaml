@@ -1,0 +1,202 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<UserControl x:Class="DeployZap.App.Views.RootWizardView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:views="using:DeployZap.App.Views"
+             xmlns:infra="using:DeployZap.App.Infrastructure"
+             Foreground="{ThemeResource DzTextPrimaryBrush}">
+  <Grid Background="{ThemeResource DzCanvasBrush}">
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="244" />
+      <ColumnDefinition Width="*" />
+    </Grid.ColumnDefinitions>
+
+    <Border Grid.Column="0" Width="232" Margin="12,12,0,12" Padding="10,0"
+            HorizontalAlignment="Left" CornerRadius="18"
+            Background="{ThemeResource DzCardBrush}"
+            BorderBrush="{ThemeResource DzBorderBrush}" BorderThickness="1">
+      <Grid>
+        <Grid.RowDefinitions>
+          <RowDefinition Height="24" />
+          <RowDefinition Height="Auto" />
+          <RowDefinition Height="Auto" />
+          <RowDefinition Height="*" />
+          <RowDefinition Height="Auto" />
+          <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="5" Margin="5,0,0,16">
+          <Image x:Name="BrandMark" Width="34" Height="34" Stretch="Uniform" VerticalAlignment="Center" />
+          <TextBlock Text="DeployZap" FontSize="19" FontWeight="Bold" VerticalAlignment="Center"
+                     Foreground="{ThemeResource DzHeadingBrush}" />
+        </StackPanel>
+
+        <ItemsControl Grid.Row="2" ItemsSource="{Binding Steps}">
+          <ItemsControl.ItemTemplate>
+            <DataTemplate>
+              <Button Tag="{Binding Id}" Click="Step_Click" IsEnabled="{Binding CanJump}"
+                      Style="{StaticResource StepButtonStyle}" Margin="0,1" BorderThickness="1"
+                      BorderBrush="{Binding IsActive, Converter={StaticResource BoolToBrush}, ConverterParameter=DzActiveStepStrokeBrush|Transparent}"
+                      Background="{Binding IsActive, Converter={StaticResource BoolToBrush}, ConverterParameter=DzActiveStepBrush|Transparent}">
+                <Grid ColumnSpacing="10">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="24" />
+                    <ColumnDefinition Width="*" />
+                  </Grid.ColumnDefinitions>
+                  <Grid Width="24" Height="24" VerticalAlignment="Center">
+                    <Border CornerRadius="12" BorderBrush="{ThemeResource DzStrongBorderBrush}" BorderThickness="1"
+                            Visibility="{Binding ShowPendingRing, Converter={StaticResource BoolToVisibility}}" />
+                    <Border CornerRadius="12" Background="{ThemeResource AccentFillColorDefaultBrush}"
+                            Visibility="{Binding IsActive, Converter={StaticResource BoolToVisibility}}" />
+                    <Border CornerRadius="12" Background="{ThemeResource DzOkBadgeBrush}"
+                            BorderBrush="{ThemeResource DzOkStrokeBrush}" BorderThickness="1"
+                            Visibility="{Binding IsDone, Converter={StaticResource BoolToVisibility}}" />
+                    <FontIcon Glyph="&#xE73E;" FontSize="11" Foreground="{ThemeResource DzOkBrush}"
+                              HorizontalAlignment="Center" VerticalAlignment="Center"
+                              Visibility="{Binding IsDone, Converter={StaticResource BoolToVisibility}}" />
+                    <TextBlock Text="{Binding Number}" FontFamily="Cascadia Mono, Consolas" FontSize="12" FontWeight="SemiBold"
+                               HorizontalAlignment="Center" VerticalAlignment="Center" TextAlignment="Center"
+                               Foreground="{Binding IsActive, Converter={StaticResource BoolToBrush}, ConverterParameter=TextOnAccentFillColorPrimaryBrush|DzTextSecondaryBrush}"
+                               Visibility="{Binding ShowNumber, Converter={StaticResource BoolToVisibility}}" />
+                  </Grid>
+                  <TextBlock Grid.Column="1" Text="{Binding Title}" VerticalAlignment="Center"
+                             FontSize="13" FontWeight="{Binding IsActive, Converter={StaticResource BoolFontWeight}}"
+                             Foreground="{Binding IsActive, Converter={StaticResource BoolToBrush}, ConverterParameter=DzTextPrimaryBrush|DzTextSecondaryBrush}"
+                             TextTrimming="CharacterEllipsis" />
+                </Grid>
+              </Button>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+
+        <Border x:Name="TargetCard" Grid.Row="4" Visibility="Collapsed" Margin="0,0,0,10" Padding="12"
+                CornerRadius="12" Background="{ThemeResource DzSubtleCardBrush}"
+                BorderBrush="{ThemeResource DzBorderBrush}" BorderThickness="1">
+          <StackPanel Spacing="4">
+            <Grid>
+              <TextBlock Text="{Binding Text[TargetServer], Converter={StaticResource UppercaseText}}" Style="{StaticResource SectionHeaderStyle}" />
+              <Ellipse Width="7" Height="7" HorizontalAlignment="Right" Fill="{ThemeResource DzOkBrush}" />
+            </Grid>
+            <TextBlock x:Name="TargetHostText" FontFamily="Consolas" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+            <Grid>
+              <TextBlock x:Name="TargetPortText" FontFamily="Consolas" FontSize="12"
+                         Foreground="{ThemeResource DzTextSubtleBrush}" TextTrimming="CharacterEllipsis" />
+              <TextBlock x:Name="TargetClientsText" FontSize="12" HorizontalAlignment="Right"
+                         Foreground="{ThemeResource DzTextSubtleBrush}" />
+            </Grid>
+          </StackPanel>
+        </Border>
+
+        <Grid Grid.Row="5" ColumnSpacing="8" Margin="0,0,0,10">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="84" />
+          </Grid.ColumnDefinitions>
+          <Border Grid.Column="0" Height="30" CornerRadius="15" Padding="3" VerticalAlignment="Center"
+                  Background="{ThemeResource DzSegmentBrush}"
+                  BorderBrush="{ThemeResource DzBorderBrush}" BorderThickness="1">
+            <Grid ColumnSpacing="2">
+              <Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition /><ColumnDefinition /></Grid.ColumnDefinitions>
+              <RadioButton x:Name="ThemeSystem" Grid.Column="0" GroupName="Theme" AutomationProperties.AutomationId="ThemeSystem" Style="{StaticResource PillSegmentRadioStyle}"
+                           Checked="Theme_Checked" ToolTipService.ToolTip="{Binding Text[ThemeSystem]}"
+                           AutomationProperties.Name="{Binding Text[ThemeSystem]}">
+                <FontIcon Glyph="&#xE793;" FontSize="11" />
+              </RadioButton>
+              <RadioButton x:Name="ThemeDark" Grid.Column="1" GroupName="Theme" AutomationProperties.AutomationId="ThemeDark" Style="{StaticResource PillSegmentRadioStyle}"
+                           Checked="Theme_Checked" ToolTipService.ToolTip="{Binding Text[ThemeDark]}"
+                           AutomationProperties.Name="{Binding Text[ThemeDark]}">
+                <FontIcon Glyph="&#xE708;" FontSize="11" />
+              </RadioButton>
+              <RadioButton x:Name="ThemeLight" Grid.Column="2" GroupName="Theme" AutomationProperties.AutomationId="ThemeLight" Style="{StaticResource PillSegmentRadioStyle}"
+                           Checked="Theme_Checked" ToolTipService.ToolTip="{Binding Text[ThemeLight]}"
+                           AutomationProperties.Name="{Binding Text[ThemeLight]}">
+                <FontIcon Glyph="&#xE706;" FontSize="11" />
+              </RadioButton>
+            </Grid>
+          </Border>
+          <Border Grid.Column="1" Height="30" CornerRadius="15" Padding="3" VerticalAlignment="Center"
+                  Background="{ThemeResource DzSegmentBrush}"
+                  BorderBrush="{ThemeResource DzBorderBrush}" BorderThickness="1">
+            <Grid ColumnSpacing="2">
+              <Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition /></Grid.ColumnDefinitions>
+              <RadioButton x:Name="LanguageRu" Grid.Column="0" GroupName="Language" Content="RU" FontSize="12" AutomationProperties.AutomationId="LanguageRu" Style="{StaticResource PillSegmentRadioStyle}"
+                           Checked="Language_Checked" />
+              <RadioButton x:Name="LanguageEn" Grid.Column="1" GroupName="Language" Content="EN" FontSize="12" AutomationProperties.AutomationId="LanguageEn" Style="{StaticResource PillSegmentRadioStyle}"
+                           Checked="Language_Checked" />
+            </Grid>
+          </Border>
+        </Grid>
+      </Grid>
+    </Border>
+
+    <Grid Grid.Column="1">
+      <ScrollViewer x:Name="PageScroller" Padding="24,40,24,84" VerticalScrollBarVisibility="Auto">
+        <StackPanel Spacing="16">
+          <StackPanel Spacing="4">
+            <TextBlock Text="{Binding CurrentStepTitle}" Style="{StaticResource PageTitleStyle}" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding CurrentStepSubtitle}" Style="{StaticResource PageSubtitleStyle}" TextWrapping="Wrap" />
+          </StackPanel>
+          <Grid x:Name="PagesHost">
+            <views:WelcomeView x:Name="WelcomePage" />
+            <views:ServerAccessView x:Name="ServerAccessPage" Visibility="Collapsed" />
+            <views:HardeningView x:Name="HardeningPage" Visibility="Collapsed" />
+            <views:VpnConfigView x:Name="VpnConfigPage" Visibility="Collapsed" />
+            <views:ClientsExportView x:Name="ClientsExportPage" Visibility="Collapsed" />
+            <views:DeploymentView x:Name="DeploymentPage" Visibility="Collapsed" />
+            <views:SummaryView x:Name="SummaryPage" Visibility="Collapsed" />
+          </Grid>
+        </StackPanel>
+      </ScrollViewer>
+
+      <Border VerticalAlignment="Bottom" Margin="24,0,24,12" Padding="12,8" CornerRadius="22"
+              Background="{ThemeResource DzCardBrush}"
+              BorderBrush="{ThemeResource DzBorderBrush}" BorderThickness="1">
+        <Grid ColumnSpacing="10">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" />
+          </Grid.ColumnDefinitions>
+          <Button Grid.Column="0" Click="Back_Click" Style="{StaticResource SecondaryButtonStyle}"
+                  IsEnabled="{Binding IsStep1Busy, Converter={StaticResource InverseBool}}"
+                  Visibility="{Binding IsBackVisible, Converter={StaticResource BoolToVisibility}}">
+            <StackPanel Orientation="Horizontal" Spacing="5">
+              <FontIcon Glyph="&#xE76B;" FontSize="11" /><TextBlock Text="{Binding Text[Back]}" />
+            </StackPanel>
+          </Button>
+          <Button Grid.Column="1" Click="Another_Click" Style="{StaticResource SecondaryButtonStyle}"
+                  Visibility="{Binding IsAnotherVisible, Converter={StaticResource BoolToVisibility}}">
+            <StackPanel Orientation="Horizontal" Spacing="5">
+              <FontIcon Glyph="&#xE710;" FontSize="12" /><TextBlock Text="{Binding Text[AnotherServer]}" />
+            </StackPanel>
+          </Button>
+          <TextBlock Grid.Column="2" Text="{Binding CurrentStepProgress}" VerticalAlignment="Center" Margin="6,0"
+                     FontFamily="Consolas" FontSize="12" Foreground="{ThemeResource DzTextSecondaryBrush}" />
+          <Button Grid.Column="3" Click="Next_Click" Style="{StaticResource PrimaryButtonStyle}"
+                  IsEnabled="{Binding IsPrimaryEnabled}"
+                  Visibility="{Binding IsPrimaryVisible, Converter={StaticResource BoolToVisibility}}">
+            <StackPanel Orientation="Horizontal" Spacing="6">
+              <ProgressRing x:Name="PrimaryRing" Width="14" Height="14" IsIndeterminate="True" Visibility="Collapsed"
+                           Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}" />
+              <FontIcon x:Name="PrimaryGlyph" Glyph="&#xE945;" FontSize="11" Visibility="Collapsed" />
+              <TextBlock Text="{Binding PrimaryActionLabel}" />
+              <FontIcon x:Name="NextChevron" Glyph="&#xE76C;" FontSize="11" />
+            </StackPanel>
+          </Button>
+        </Grid>
+      </Border>
+    </Grid>
+
+    <Border x:Name="Toast" Grid.ColumnSpan="2"
+            HorizontalAlignment="Center" VerticalAlignment="Top"
+            Margin="0,14,0,0" Padding="13,7" CornerRadius="8"
+            Visibility="Collapsed" IsHitTestVisible="False"
+            Background="{ThemeResource DzCardBrush}"
+            BorderBrush="{ThemeResource DzBorderBrush}" BorderThickness="1">
+      <StackPanel Orientation="Horizontal" Spacing="7">
+        <FontIcon Glyph="&#xE73E;" FontSize="12" Foreground="{ThemeResource DzOkBrush}"
+                  VerticalAlignment="Center" />
+        <TextBlock x:Name="ToastText" FontSize="12" FontWeight="SemiBold"
+                   Foreground="{ThemeResource DzTextPrimaryBrush}" VerticalAlignment="Center" />
+      </StackPanel>
+    </Border>
+  </Grid>
+</UserControl>

@@ -1,0 +1,175 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<local:WizardPage x:Class="DeployZap.App.Views.ServerAccessView" x:Name="Page"
+                  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                  xmlns:local="using:DeployZap.App.Views">
+  <StackPanel Spacing="14">
+    <Border Style="{StaticResource CardBorderStyle}">
+      <StackPanel Spacing="14">
+        <TextBlock Text="{Binding Text[SSHConnectionDetails], Converter={StaticResource UppercaseText}}" Style="{StaticResource SectionHeaderStyle}" />
+        <Grid ColumnSpacing="12" RowSpacing="14">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="2*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+          <Grid.RowDefinitions><RowDefinition /><RowDefinition /></Grid.RowDefinitions>
+          <StackPanel Grid.Row="0" Grid.Column="0">
+            <TextBlock Text="{Binding Text[Host]}" Style="{StaticResource FieldLabelStyle}" />
+            <TextBox Text="{Binding Config.Host, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="203.0.113.10" FontFamily="Consolas" Height="30"
+                     IsEnabled="{Binding IsStep1Busy, Converter={StaticResource InverseBool}}" />
+          </StackPanel>
+          <StackPanel Grid.Row="0" Grid.Column="1">
+            <TextBlock Text="{Binding Text[CurrentSSHPort]}" Style="{StaticResource FieldLabelStyle}" />
+            <TextBox Text="{Binding Config.CurrentSSHPort, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="22" FontFamily="Consolas" Height="30"
+                     IsEnabled="{Binding IsStep1Busy, Converter={StaticResource InverseBool}}" />
+          </StackPanel>
+          <Grid Grid.Row="1" Grid.Column="0" ColumnSpacing="8">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+            <StackPanel>
+              <TextBlock Text="{Binding Text[CurrentPassword]}" Style="{StaticResource FieldLabelStyle}" />
+              <PasswordBox x:Name="CurrentPasswordBox" PasswordChanged="CurrentPassword_Changed" PasswordRevealMode="Hidden" Height="30"
+                           IsEnabled="{Binding IsStep1Busy, Converter={StaticResource InverseBool}}" />
+            </StackPanel>
+            <Button Grid.Column="1" Style="{StaticResource IconButtonStyle}" VerticalAlignment="Bottom" Click="RevealCurrentPassword_Click" ToolTipService.ToolTip="{Binding Text[Show]}"
+                    IsEnabled="{Binding IsStep1Busy, Converter={StaticResource InverseBool}}">
+              <FontIcon x:Name="CurrentPasswordEye" Glyph="&#xE7B3;" FontSize="13" />
+            </Button>
+          </Grid>
+          <StackPanel Grid.Row="1" Grid.Column="1">
+            <TextBlock Text="{Binding Text[SSHUser]}" Style="{StaticResource FieldLabelStyle}" />
+            <TextBox Text="{Binding Config.SshUser, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="root" FontFamily="Consolas" Height="30"
+                     IsEnabled="{Binding IsStep1Busy, Converter={StaticResource InverseBool}}" />
+          </StackPanel>
+        </Grid>
+
+        <Border Style="{StaticResource BadgeBorderStyle}" Background="{ThemeResource DzOkBadgeBrush}"
+                BorderBrush="{ThemeResource DzOkStrokeBrush}" VerticalAlignment="Center" MaxWidth="560" HorizontalAlignment="Left"
+                Visibility="{Binding InspectionSummary, Converter={StaticResource StringToVisibility}}">
+          <TextBlock Text="{Binding InspectionSummary}" FontFamily="Consolas" FontSize="12" Foreground="{ThemeResource DzOkBrush}" TextTrimming="CharacterEllipsis" />
+        </Border>
+
+        <Border x:Name="CleanPanel" Visibility="Collapsed" Padding="12" CornerRadius="12" Background="{ThemeResource DzOkBadgeBrush}">
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <FontIcon Glyph="&#xE73E;" Foreground="{ThemeResource DzOkBrush}" FontSize="13" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding Text[CleanServer]}" FontSize="13" Foreground="{ThemeResource DzOkBrush}" FontWeight="SemiBold" VerticalAlignment="Center" />
+          </StackPanel>
+        </Border>
+
+        <Border x:Name="ExistingPanel" Visibility="Collapsed" Padding="12" CornerRadius="12" BorderThickness="1"
+                Background="{Binding ExistingInstallationIsThirdParty, Converter={StaticResource BoolToBrush}, ConverterParameter=DzErrorBadgeBrush|DzWarningBadgeBrush}"
+                BorderBrush="{Binding ExistingInstallationIsThirdParty, Converter={StaticResource BoolToBrush}, ConverterParameter=DzErrorBrush|DzWarningBrush}">
+          <StackPanel Spacing="8">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+              <FontIcon Glyph="&#xE7BA;" FontSize="13" VerticalAlignment="Center"
+                        Foreground="{Binding ExistingInstallationIsThirdParty, Converter={StaticResource BoolToBrush}, ConverterParameter=DzErrorBrush|DzWarningBrush}" />
+              <TextBlock Text="{Binding ExistingInstallationText}" FontWeight="SemiBold" TextWrapping="Wrap" VerticalAlignment="Center"
+                         Foreground="{Binding ExistingInstallationIsThirdParty, Converter={StaticResource BoolToBrush}, ConverterParameter=DzErrorBrush|DzWarningBrush}" />
+              <Border Style="{StaticResource BadgeBorderStyle}" Padding="8,3" VerticalAlignment="Center"
+                      Visibility="{Binding ExistingVersionBadge, Converter={StaticResource StringToVisibility}}">
+                <TextBlock Text="{Binding ExistingVersionBadge}" FontFamily="Consolas" FontSize="12" />
+              </Border>
+              <Border Style="{StaticResource BadgeBorderStyle}" Padding="8,3" VerticalAlignment="Center"
+                      Visibility="{Binding ExistingProtocolBadge, Converter={StaticResource StringToVisibility}}">
+                <TextBlock Text="{Binding ExistingProtocolBadge}" FontFamily="Consolas" FontSize="12" />
+              </Border>
+            </StackPanel>
+            <ItemsControl ItemsSource="{Binding ExistingChips}" Visibility="{Binding HasExistingChips, Converter={StaticResource BoolToVisibility}}">
+              <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                  <ItemsWrapGrid Orientation="Horizontal" />
+                </ItemsPanelTemplate>
+              </ItemsControl.ItemsPanel>
+              <ItemsControl.ItemTemplate>
+                <DataTemplate>
+                  <Border Style="{StaticResource BadgeBorderStyle}" Margin="0,0,6,6" Padding="8,3">
+                    <TextBlock Text="{Binding Text}" FontSize="12" FontFamily="{Binding FontName}" />
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+            <TextBlock Text="{Binding ExistingInstallationSubtitle}" Style="{StaticResource CaptionTextStyle}" />
+            <Button Click="Cleanup_Click" Style="{StaticResource SecondaryButtonStyle}" IsEnabled="{Binding CanCleanup}" HorizontalAlignment="Left">
+              <StackPanel Orientation="Horizontal" Spacing="7">
+                <ProgressRing Visibility="{Binding IsCleaningServer, Converter={StaticResource BoolToVisibility}}" Width="14" Height="14" IsIndeterminate="True" />
+                <TextBlock Text="{Binding Text[Cleaning]}"
+                           Visibility="{Binding IsCleaningServer, Converter={StaticResource BoolToVisibility}}" />
+                <TextBlock Text="{Binding ExistingCleanupText}"
+                           Visibility="{Binding IsCleaningServer, Converter={StaticResource BoolToVisibility}, ConverterParameter=Invert}" />
+              </StackPanel>
+            </Button>
+            <InfoBar IsOpen="{Binding CleanupErrorText, Converter={StaticResource StringToVisibility}}" Visibility="{Binding CleanupErrorText, Converter={StaticResource StringToVisibility}}" IsClosable="False" Severity="Error" Message="{Binding CleanupErrorText}" />
+            <ScrollViewer MaxHeight="96" Visibility="{Binding IsCleaningServer, Converter={StaticResource BoolToVisibility}}" Background="{ThemeResource DzTerminalBrush}" CornerRadius="8" Padding="8">
+              <ItemsControl ItemsSource="{Binding CleanupLogs}" FontFamily="Consolas" FontSize="12" Foreground="#FFD8E2F0" />
+            </ScrollViewer>
+          </StackPanel>
+        </Border>
+
+        <InfoBar IsOpen="{Binding SSHTestErrorText, Converter={StaticResource StringToVisibility}}" Visibility="{Binding SSHTestErrorText, Converter={StaticResource StringToVisibility}}" IsClosable="False" Severity="Error" Message="{Binding SSHTestErrorText}" />
+        <InfoBar IsOpen="{Binding HistoryPersistenceWarning, Converter={StaticResource StringToVisibility}}" Visibility="{Binding HistoryPersistenceWarning, Converter={StaticResource StringToVisibility}}" IsClosable="False" Severity="Warning" Message="{Binding HistoryPersistenceWarning}" />
+
+        <Border Visibility="{Binding PendingResumeStage, Converter={StaticResource NullToVisibility}}" Padding="12" CornerRadius="12"
+                Background="{ThemeResource DzAccentBadgeBrush}" BorderBrush="{ThemeResource DzAccentStrokeBrush}" BorderThickness="1">
+          <Grid ColumnSpacing="10">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+            <FontIcon Glyph="&#xE72C;" FontSize="13" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" VerticalAlignment="Center" />
+            <TextBlock Grid.Column="1" Text="{Binding Text[ResumePrompt]}" FontSize="12" TextWrapping="Wrap" VerticalAlignment="Center" />
+            <Button Grid.Column="2" Content="{Binding Text[ResumeDeployment]}" Style="{StaticResource SecondaryButtonStyle}" Click="ResumePending_Click" IsEnabled="{Binding CanResumePendingNow}" />
+          </Grid>
+        </Border>
+
+        <InfoBar IsOpen="{Binding ShowNotRootWarning}" Visibility="{Binding ShowNotRootWarning, Converter={StaticResource BoolToVisibility}}" IsClosable="False" Severity="Error" Message="{Binding Text[P1NotRootWarn]}" />
+        <InfoBar IsOpen="{Binding ShowUnsupportedOSWarning}" Visibility="{Binding ShowUnsupportedOSWarning, Converter={StaticResource BoolToVisibility}}" IsClosable="False" Severity="Warning" Message="{Binding Text[P1UnsupportedOSWarn]}" />
+      </StackPanel>
+    </Border>
+
+    <Border Style="{StaticResource CardBorderStyle}" Visibility="{Binding HasHistory, Converter={StaticResource BoolToVisibility}}">
+      <StackPanel Spacing="10">
+        <Grid>
+          <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+          <StackPanel Spacing="2">
+            <TextBlock Text="{Binding Text[RecentServers], Converter={StaticResource UppercaseText}}" Style="{StaticResource SectionHeaderStyle}" />
+            <TextBlock Text="{Binding Text[HistorySubtitle]}" Style="{StaticResource CaptionTextStyle}" />
+          </StackPanel>
+          <Button Grid.Column="1" Content="{Binding Text[ClearHistory]}" Background="Transparent" BorderThickness="0"
+                  MinHeight="0" Padding="4,0" FontSize="12" Foreground="{ThemeResource DzTextSecondaryBrush}"
+                  VerticalAlignment="Center" Click="ClearHistory_Click" IsEnabled="{Binding IsStep1Busy, Converter={StaticResource InverseBool}}" />
+        </Grid>
+        <ItemsControl x:Name="HistoryItems" ItemsSource="{Binding HistoryEntries}">
+          <ItemsControl.ItemTemplate>
+            <DataTemplate>
+              <Border Style="{StaticResource SubtleCardBorderStyle}" Margin="0,0,0,8">
+                <Grid ColumnSpacing="10">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                  <StackPanel VerticalAlignment="Center" Spacing="3">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                      <TextBlock Text="{Binding DisplayHost}" FontFamily="Consolas" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                      <Border CornerRadius="12" Padding="8,2" BorderThickness="1" VerticalAlignment="Center"
+                              Background="{Binding Converter={StaticResource HistoryStatusBrush}, ConverterParameter=fill}"
+                              BorderBrush="{Binding Converter={StaticResource HistoryStatusBrush}, ConverterParameter=stroke}">
+                        <TextBlock Text="{Binding Converter={StaticResource HistoryStatus}}" FontSize="12" FontWeight="SemiBold"
+                                   Foreground="{Binding Converter={StaticResource HistoryStatusBrush}, ConverterParameter=foreground}" />
+                      </Border>
+                    </StackPanel>
+                    <TextBlock FontSize="12" Foreground="{ThemeResource DzTextSecondaryBrush}" TextTrimming="CharacterEllipsis"
+                               Text="{Binding Converter={StaticResource HistoryDetail}}" />
+                  </StackPanel>
+                  <Button Grid.Column="1" Tag="{Binding}" Click="ResumeHistory_Click" Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center" Content="{Binding DataContext.Text[Resume], ElementName=Page}"
+                          Visibility="{Binding Status.ResumeStage, Converter={StaticResource NullToVisibility}}" IsEnabled="{Binding DataContext.CanResumeDeployment, ElementName=Page}" />
+                  <Button Grid.Column="2" Tag="{Binding}" Click="SaveHistoryLog_Click" Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center"
+                          Content="{Binding DataContext.Text[HistoryLog], ElementName=Page}"
+                          IsEnabled="{Binding Converter={StaticResource HistoryLogAvailable}}"
+                          ToolTipService.ToolTip="{Binding DataContext.Text[HistoryLogHelp], ElementName=Page}" />
+                  <Button Grid.Column="3" Tag="{Binding Id}" Click="DeleteHistory_Click" Style="{StaticResource IconButtonStyle}" VerticalAlignment="Center" ToolTipService.ToolTip="{Binding DataContext.Text[ClearHistory], ElementName=Page}">
+                    <FontIcon Glyph="&#xE74D;" FontSize="11" />
+                  </Button>
+                </Grid>
+              </Border>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+      </StackPanel>
+    </Border>
+
+    <StackPanel Orientation="Horizontal" Spacing="7" Margin="16,2,16,0">
+      <FontIcon Glyph="&#xE72E;" FontSize="12" Foreground="{ThemeResource DzTextSecondaryBrush}" VerticalAlignment="Top" Margin="0,1,0,0" />
+      <TextBlock Text="{Binding Text[P1Hint]}" Style="{StaticResource CaptionTextStyle}" />
+    </StackPanel>
+  </StackPanel>
+</local:WizardPage>

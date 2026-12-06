@@ -1,0 +1,194 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<local:WizardPage x:Class="DeployZap.App.Views.VpnConfigView"
+                  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                  xmlns:local="using:DeployZap.App.Views">
+  <StackPanel Spacing="14">
+    <Border Style="{StaticResource CardBorderStyle}">
+      <StackPanel Spacing="14">
+        <TextBlock Text="{Binding Text[AmneziaConfiguration], Converter={StaticResource UppercaseText}}" Style="{StaticResource SectionHeaderStyle}" />
+        <Grid ColumnSpacing="12" RowSpacing="14">
+          <Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition /></Grid.ColumnDefinitions>
+          <Grid.RowDefinitions><RowDefinition /><RowDefinition /></Grid.RowDefinitions>
+          <StackPanel Grid.Row="0" Grid.Column="0">
+            <TextBlock Text="{Binding Text[Protocol]}" Style="{StaticResource FieldLabelStyle}" />
+            <Border CornerRadius="15" Padding="3" Background="{ThemeResource DzSegmentBrush}" BorderBrush="{ThemeResource DzBorderBrush}" BorderThickness="1">
+              <Grid ColumnSpacing="2"><Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition /></Grid.ColumnDefinitions>
+                <RadioButton x:Name="Protocol31" GroupName="Protocol" Grid.Column="0" Tag="V31" Content="AWG 3.1" Checked="Protocol_Checked" Style="{StaticResource PillSegmentRadioStyle}" />
+                <RadioButton x:Name="Protocol20" GroupName="Protocol" Grid.Column="1" Tag="V20" Content="AWG 2.0" Checked="Protocol_Checked" Style="{StaticResource PillSegmentRadioStyle}" />
+              </Grid>
+            </Border>
+          </StackPanel>
+          <StackPanel Grid.Row="0" Grid.Column="1">
+            <TextBlock Text="{Binding Text[Obfuscation]}" Style="{StaticResource FieldLabelStyle}" />
+            <Border CornerRadius="15" Padding="3" Background="{ThemeResource DzSegmentBrush}" BorderBrush="{ThemeResource DzBorderBrush}" BorderThickness="1">
+              <Grid ColumnSpacing="2"><Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition /></Grid.ColumnDefinitions>
+                <RadioButton x:Name="PresetDefault" GroupName="Preset" Grid.Column="0" Tag="Default" Content="{Binding Text[PresetDefault]}" Checked="Preset_Checked" Style="{StaticResource PillSegmentRadioStyle}" />
+                <RadioButton x:Name="PresetMobile" GroupName="Preset" Grid.Column="1" Tag="Mobile" Content="{Binding Text[PresetMobile]}" Checked="Preset_Checked" Style="{StaticResource PillSegmentRadioStyle}" />
+              </Grid>
+            </Border>
+          </StackPanel>
+          <StackPanel Grid.Row="1" Grid.Column="0">
+            <TextBlock Text="{Binding Text[AWGPort]}" Style="{StaticResource FieldLabelStyle}" />
+            <Border CornerRadius="15" Padding="3" Background="{ThemeResource DzSegmentBrush}" BorderBrush="{ThemeResource DzBorderBrush}" BorderThickness="1">
+              <Grid ColumnSpacing="2"><Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition /><ColumnDefinition /></Grid.ColumnDefinitions>
+                <RadioButton x:Name="PortRandom" GroupName="AWGPort" Grid.Column="0" Tag="Random" Content="{Binding Text[PortRandom]}" Checked="PortMode_Checked" Style="{StaticResource PillSegmentRadioStyle}" />
+                <RadioButton x:Name="Port443" GroupName="AWGPort" Grid.Column="1" Tag="Port443" Content="443" Checked="PortMode_Checked" Style="{StaticResource PillSegmentRadioStyle}" />
+                <RadioButton x:Name="PortCustom" GroupName="AWGPort" Grid.Column="2" Tag="Custom" Content="{Binding Text[PortCustom]}" Checked="PortMode_Checked" Style="{StaticResource PillSegmentRadioStyle}" />
+              </Grid>
+            </Border>
+            <StackPanel Visibility="{Binding Config.AwgPortMode, Converter={StaticResource EnumToVisibility}, ConverterParameter=Custom}" Margin="0,2,0,0">
+              <TextBox Text="{Binding Config.CustomAWGPort, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="39743" FontFamily="Consolas" Height="30" />
+              <InfoBar IsOpen="True" IsClosable="False" Severity="Error" Message="{Binding Text[InvalidPort]}"
+                       Visibility="{Binding Config.CustomAWGPortNumber, Converter={StaticResource NullToVisibility}}" />
+            </StackPanel>
+          </StackPanel>
+          <StackPanel Grid.Row="1" Grid.Column="1">
+            <TextBlock Text="{Binding Text[ServerName]}" Style="{StaticResource FieldLabelStyle}" />
+            <TextBox Text="{Binding Config.ServerName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="DeployZap VPN" Height="30" />
+            <InfoBar IsOpen="True" IsClosable="False" Severity="Error" Message="{Binding Text[EmptyServerName]}"
+                     Visibility="{Binding Config.ServerName, Converter={StaticResource StringToVisibility}, ConverterParameter=Invert}" />
+          </StackPanel>
+        </Grid>
+
+        <StackPanel>
+          <TextBlock Text="{Binding Text[Routing]}" Style="{StaticResource FieldLabelStyle}" />
+          <Border CornerRadius="15" Padding="3" Background="{ThemeResource DzSegmentBrush}" BorderBrush="{ThemeResource DzBorderBrush}" BorderThickness="1">
+            <Grid ColumnSpacing="2"><Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition /><ColumnDefinition /></Grid.ColumnDefinitions>
+              <RadioButton x:Name="RouteAll" GroupName="Routing" Grid.Column="0" Tag="All" Content="{Binding Text[RouteAll]}" Checked="Routing_Checked" Style="{StaticResource PillSegmentRadioStyle}" />
+              <RadioButton x:Name="RouteAmnezia" GroupName="Routing" Grid.Column="1" Tag="Amnezia" Content="{Binding Text[RouteAmnezia]}" Checked="Routing_Checked" Style="{StaticResource PillSegmentRadioStyle}" />
+              <RadioButton x:Name="RouteCustom" GroupName="Routing" Grid.Column="2" Tag="Custom" Content="{Binding Text[RouteCustom]}" Checked="Routing_Checked" Style="{StaticResource PillSegmentRadioStyle}" />
+            </Grid>
+          </Border>
+          <StackPanel Visibility="{Binding Config.RoutingMode, Converter={StaticResource EnumToVisibility}, ConverterParameter=Custom}" Margin="0,4,0,0">
+            <TextBlock Text="{Binding Text[CustomRoutes]}" Style="{StaticResource FieldLabelStyle}" />
+            <TextBox Text="{Binding Config.CustomRouteCIDRs, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="{Binding Text[CustomRoutesPlaceholder]}" FontFamily="Consolas" Height="30" />
+            <InfoBar IsOpen="True" IsClosable="False" Severity="Error" Message="{Binding Text[InvalidRoutes]}"
+                     Visibility="{Binding Config.IsCustomRoutesValid, Converter={StaticResource BoolToVisibility}, ConverterParameter=Invert}" />
+          </StackPanel>
+        </StackPanel>
+        <InfoBar IsOpen="{Binding Config.HasPortConflictWithAWG}" IsClosable="False" Severity="Error" Message="{Binding Text[PortConflictError]}"
+                 Visibility="{Binding Config.HasPortConflictWithAWG, Converter={StaticResource BoolToVisibility}}" />
+        <Rectangle Height="1" Fill="{ThemeResource DzBorderBrush}" />
+        <Grid ColumnSpacing="12">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+          <TextBlock Text="{Binding Text[CleanPackages]}" FontSize="13" FontWeight="Medium" VerticalAlignment="Center" TextWrapping="Wrap" />
+          <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" IsOn="{Binding Config.CleanUbuntuPackages, Mode=TwoWay}" />
+        </Grid>
+      </StackPanel>
+    </Border>
+
+    <Border Style="{StaticResource CardBorderStyle}">
+      <StackPanel Spacing="10">
+        <StackPanel Orientation="Horizontal" Spacing="8">
+          <TextBlock Text="{Binding Text[F2bCardTitle], Converter={StaticResource UppercaseText}}" Style="{StaticResource SectionHeaderStyle}" VerticalAlignment="Center" />
+          <Border Style="{StaticResource BadgeBorderStyle}" Background="{ThemeResource DzOkBadgeBrush}" BorderBrush="{ThemeResource DzOkStrokeBrush}"><TextBlock Text="{Binding Text[F2bAutoBadge]}" FontSize="12" FontWeight="Medium" Foreground="{ThemeResource DzOkBrush}" /></Border>
+        </StackPanel>
+        <local:DzFlowPanel HorizontalSpacing="6" VerticalSpacing="6">
+          <Border Style="{StaticResource BadgeBorderStyle}"><TextBlock Text="{Binding Fail2BanChip1}" FontSize="12" /></Border>
+          <Border Style="{StaticResource BadgeBorderStyle}"><TextBlock Text="{Binding Fail2BanChip2}" FontSize="12" /></Border>
+          <Border Style="{StaticResource BadgeBorderStyle}"><TextBlock Text="{Binding Fail2BanChip3}" FontSize="12" /></Border>
+          <Border Style="{StaticResource BadgeBorderStyle}"><TextBlock Text="{Binding Fail2BanChip4}" FontSize="12" /></Border>
+        </local:DzFlowPanel>
+      </StackPanel>
+    </Border>
+
+    <Border Style="{StaticResource CardBorderStyle}">
+      <StackPanel Spacing="14">
+        <Button Style="{StaticResource StepButtonStyle}" Padding="0" MinHeight="0" HorizontalAlignment="Stretch"
+                HorizontalContentAlignment="Stretch" UseSystemFocusVisuals="False" Click="ToggleAdvanced_Click"
+                AutomationProperties.AutomationId="AdvancedToggle" AutomationProperties.Name="{Binding Text[Advanced]}">
+          <Grid ColumnSpacing="12">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+              <FontIcon Glyph="&#xE76C;" FontSize="11" Foreground="{ThemeResource DzTextSecondaryBrush}"
+                        Visibility="{Binding ShowAdvancedSettings, Converter={StaticResource BoolToVisibility}, ConverterParameter=Invert}" />
+              <FontIcon Glyph="&#xE70D;" FontSize="11" Foreground="{ThemeResource DzTextSecondaryBrush}"
+                        Visibility="{Binding ShowAdvancedSettings, Converter={StaticResource BoolToVisibility}}" />
+              <TextBlock Text="{Binding Text[Advanced]}" Style="{StaticResource CardTitleStyle}" VerticalAlignment="Center" />
+              <Border Style="{StaticResource BadgeBorderStyle}" Background="{ThemeResource DzErrorBadgeBrush}" BorderBrush="{ThemeResource DzErrorStrokeBrush}"
+                      Visibility="{Binding ShowAdvancedErrorBadge, Converter={StaticResource BoolToVisibility}}">
+                <StackPanel Orientation="Horizontal" Spacing="4">
+                  <FontIcon Glyph="&#xE7BA;" FontSize="11" Foreground="{ThemeResource DzErrorBrush}" />
+                  <TextBlock Text="{Binding Text[AdvancedError]}" FontSize="12" FontWeight="Medium" Foreground="{ThemeResource DzErrorBrush}" />
+                </StackPanel>
+              </Border>
+            </StackPanel>
+            <TextBlock Grid.Column="1" Text="DNS · IPv6 · CPS · Fail2ban" Style="{StaticResource CaptionTextStyle}" TextWrapping="NoWrap"
+                       VerticalAlignment="Center"
+                       Visibility="{Binding ShowAdvancedSettings, Converter={StaticResource BoolToVisibility}, ConverterParameter=Invert}" />
+          </Grid>
+        </Button>
+        <StackPanel Spacing="14" Visibility="{Binding ShowAdvancedSettings, Converter={StaticResource BoolToVisibility}}">
+          <Rectangle Height="1" Fill="{ThemeResource DzBorderBrush}" />
+          <TextBlock Text="{Binding Text[NetworkTunnel], Converter={StaticResource UppercaseText}}" Style="{StaticResource SectionHeaderStyle}" />
+          <Grid ColumnSpacing="12">
+            <Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition /></Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="0">
+              <TextBlock Text="{Binding Text[TunnelSubnet]}" Style="{StaticResource FieldLabelStyle}" />
+              <TextBox Text="{Binding Config.TunnelSubnet, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" FontFamily="Consolas" PlaceholderText="10.9.9.1/24" Height="30" />
+              <InfoBar IsOpen="True" IsClosable="False" Severity="Error" Message="{Binding Text[InvalidSubnet]}" Visibility="{Binding Config.IsTunnelSubnetValid, Converter={StaticResource BoolToVisibility}, ConverterParameter=Invert}" />
+            </StackPanel>
+            <StackPanel Grid.Column="1">
+              <TextBlock Text="{Binding Text[ClientDNS]}" Style="{StaticResource FieldLabelStyle}" />
+              <TextBox Text="{Binding Config.ClientDNS, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" FontFamily="Consolas" PlaceholderText="1.1.1.1, 1.0.0.1" Height="30" />
+              <InfoBar IsOpen="True" IsClosable="False" Severity="Error" Message="{Binding Text[InvalidDNS]}" Visibility="{Binding Config.IsClientDNSValid, Converter={StaticResource BoolToVisibility}, ConverterParameter=Invert}" />
+            </StackPanel>
+          </Grid>
+          <StackPanel>
+            <TextBlock Text="{Binding Text[IPv6Policy]}" Style="{StaticResource FieldLabelStyle}" />
+            <Border CornerRadius="15" Padding="3" Background="{ThemeResource DzSegmentBrush}" BorderBrush="{ThemeResource DzBorderBrush}" BorderThickness="1">
+              <Grid ColumnSpacing="2"><Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition /><ColumnDefinition /></Grid.ColumnDefinitions>
+                <RadioButton x:Name="IPv6Disable" GroupName="IPv6" Grid.Column="0" Tag="Disable" Content="{Binding Text[IPv6Disable]}" Checked="IPv6_Checked" Style="{StaticResource PillSegmentRadioStyle}" />
+                <RadioButton x:Name="IPv6Host" GroupName="IPv6" Grid.Column="1" Tag="AllowHost" Content="{Binding Text[IPv6Host]}" Checked="IPv6_Checked" Style="{StaticResource PillSegmentRadioStyle}" />
+                <RadioButton x:Name="IPv6Tunnel" GroupName="IPv6" Grid.Column="2" Tag="EnableTunnel" Content="{Binding Text[IPv6Tunnel]}" Checked="IPv6_Checked" Style="{StaticResource PillSegmentRadioStyle}" />
+              </Grid>
+            </Border>
+          </StackPanel>
+          <TextBlock Text="{Binding Text[ProtocolOptions], Converter={StaticResource UppercaseText}}" Style="{StaticResource SectionHeaderStyle}" />
+          <Border Style="{StaticResource SubtleCardBorderStyle}">
+            <StackPanel Spacing="10">
+              <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                <TextBlock Text="{Binding Text[IsolateClients]}" FontSize="13" FontWeight="Medium" VerticalAlignment="Center" TextWrapping="Wrap" />
+                <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" IsOn="{Binding Config.IsolateClients, Mode=TwoWay}" />
+              </Grid>
+              <Rectangle Height="1" Fill="{ThemeResource DzBorderBrush}" />
+              <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                <TextBlock Text="{Binding Text[DisableCPS]}" FontSize="13" FontWeight="Medium" VerticalAlignment="Center" TextWrapping="Wrap" />
+                <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" IsOn="{Binding Config.DisableCPS, Mode=TwoWay}" />
+              </Grid>
+              <Rectangle Height="1" Fill="{ThemeResource DzBorderBrush}" />
+              <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                <TextBlock Text="{Binding Text[DisablePSK]}" FontSize="13" FontWeight="Medium" VerticalAlignment="Center" TextWrapping="Wrap" />
+                <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" IsOn="{Binding Config.DisablePSK, Mode=TwoWay}" />
+              </Grid>
+            </StackPanel>
+          </Border>
+          <StackPanel>
+            <TextBlock Text="{Binding Text[CustomEndpoint]}" Style="{StaticResource FieldLabelStyle}" />
+            <TextBox Text="{Binding Config.CustomEndpoint, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" FontFamily="Consolas" PlaceholderText="{Binding Text[CustomEndpointPlaceholder]}" Height="30" />
+          </StackPanel>
+          <Rectangle Height="1" Fill="{ThemeResource DzBorderBrush}" />
+          <TextBlock Text="{Binding Text[Fail2banPolicy], Converter={StaticResource UppercaseText}}" Style="{StaticResource SectionHeaderStyle}" />
+          <Grid ColumnSpacing="12">
+            <Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition /><ColumnDefinition /></Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="0"><TextBlock Text="{Binding Text[BanTime]}" Style="{StaticResource FieldLabelStyle}" /><TextBox Text="{Binding Config.Fail2banBanTime, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" FontFamily="Consolas" PlaceholderText="1y" Height="30" /></StackPanel>
+            <StackPanel Grid.Column="1"><TextBlock Text="{Binding Text[FindTime]}" Style="{StaticResource FieldLabelStyle}" /><TextBox Text="{Binding Config.Fail2banFindTime, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" FontFamily="Consolas" PlaceholderText="2h" Height="30" /></StackPanel>
+            <StackPanel Grid.Column="2"><TextBlock Text="{Binding Text[MaxRetry]}" Style="{StaticResource FieldLabelStyle}" />
+              <!-- shortcut: Compact spin popup stays open after focus leaves. Hidden until WinUI light-dismisses UpDownPopup. -->
+              <NumberBox Minimum="1" Maximum="10" SmallChange="1" SpinButtonPlacementMode="Hidden" Value="{Binding Config.Fail2banMaxRetry, Mode=TwoWay}" Height="30" FontFamily="Consolas" FontSize="13" FontWeight="SemiBold" CornerRadius="7" Background="{ThemeResource DzInputBrush}" BorderBrush="{ThemeResource DzStrongBorderBrush}" /></StackPanel>
+          </Grid>
+          <InfoBar IsOpen="True" IsClosable="False" Severity="Error" Message="{Binding Text[InvalidFail2banDuration]}" Visibility="{Binding Config.AreFail2banDurationsValid, Converter={StaticResource BoolToVisibility}, ConverterParameter=Invert}" />
+          <StackPanel>
+            <TextBlock Text="{Binding Text[IgnoreIPs]}" Style="{StaticResource FieldLabelStyle}" />
+            <TextBox Text="{Binding Config.Fail2banExtraIgnoreIPs, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" FontFamily="Consolas" PlaceholderText="{Binding Text[IgnoreIPsPlaceholder]}" Height="30" />
+            <InfoBar IsOpen="True" IsClosable="False" Severity="Error" Message="{Binding Text[InvalidIgnoreIPs]}" Visibility="{Binding Config.IsFail2banIgnoreListValid, Converter={StaticResource BoolToVisibility}, ConverterParameter=Invert}" />
+          </StackPanel>
+        </StackPanel>
+      </StackPanel>
+    </Border>
+  </StackPanel>
+</local:WizardPage>

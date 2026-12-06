@@ -1,0 +1,10 @@
+.dotnet/
+.dotnet-win/
+.dotnet-home/
+.nuget/
+artifacts/
+**/bin/
+**/obj/
+*.user
+*.suo
+log/

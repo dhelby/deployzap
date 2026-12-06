@@ -1,0 +1,4 @@
+﻿OpenSSH_for_Windows_9.5p2, LibreSSL 3.8.2.
+Copied from the Windows OpenSSH Client component (C:\Windows\System32\OpenSSH).
+BSD license: see LICENSE.txt and NOTICE.txt.
+Only ssh.exe is shipped. DeployZap launches it with -F NUL and does not use the other OpenSSH tools.

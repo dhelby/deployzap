@@ -1,0 +1,53 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.26100.0</TargetPlatformMinVersion>
+    <TargetPlatformIdentifier>Windows</TargetPlatformIdentifier>
+    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
+    <UseWinUI>true</UseWinUI>
+    <EnableMsixTooling>true</EnableMsixTooling>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AssemblyName>DeployZap</AssemblyName>
+    <RootNamespace>DeployZap.App</RootNamespace>
+    <ApplicationIcon>Assets/App.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.WindowsAppSDK" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../DeployZap.Core/DeployZap.Core.csproj" />
+    <ProjectReference Include="../DeployZap.Askpass/DeployZap.Askpass.csproj" ReferenceOutputAssembly="false" OutputItemType="Content" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="Assets/*" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="$(MSBuildThisFileDirectory)..\..\third_party\OpenSSH\ssh.exe" Link="ssh.exe" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="false" />
+    <Content Include="$(MSBuildThisFileDirectory)..\..\third_party\OpenSSH\LICENSE.txt" Link="OpenSSH-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="false" />
+    <Content Include="$(MSBuildThisFileDirectory)..\..\third_party\OpenSSH\NOTICE.txt" Link="OpenSSH-NOTICE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="false" />
+  </ItemGroup>
+  <Target Name="SwapBundledAskpass" BeforeTargets="_ComputeFilesToBundle" Condition="'$(PublishSingleFile)' == 'true' and '$(AskpassBundlePath)' != ''">
+    <Error Condition="!Exists('$(AskpassBundlePath)')" Text="Self-contained Askpass bundle was not found: $(AskpassBundlePath)" />
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(Filename)%(Extension)' == 'DeployZap.Askpass.exe'" />
+      <ResolvedFileToPublish Include="$(AskpassBundlePath)">
+        <RelativePath>DeployZap.Askpass.exe</RelativePath>
+        <ExcludeFromSingleFile>false</ExcludeFromSingleFile>
+      </ResolvedFileToPublish>
+    </ItemGroup>
+  </Target>
+  <Target Name="BundleOpenSSHClient" BeforeTargets="_ComputeFilesToBundle" Condition="'$(PublishSingleFile)' == 'true'">
+    <PropertyGroup>
+      <_BundledSSH>$(MSBuildThisFileDirectory)..\..\third_party\OpenSSH\ssh.exe</_BundledSSH>
+    </PropertyGroup>
+    <Error Condition="!Exists('$(_BundledSSH)')" Text="Bundled OpenSSH client was not found: $(_BundledSSH)" />
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(Filename)%(Extension)' == 'ssh.exe'" />
+      <ResolvedFileToPublish Include="$(_BundledSSH)">
+        <RelativePath>ssh.exe</RelativePath>
+        <ExcludeFromSingleFile>false</ExcludeFromSingleFile>
+      </ResolvedFileToPublish>
+    </ItemGroup>
+  </Target>
+</Project>

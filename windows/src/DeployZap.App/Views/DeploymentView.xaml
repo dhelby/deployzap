@@ -1,0 +1,172 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<local:WizardPage x:Class="DeployZap.App.Views.DeploymentView"
+                  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                  xmlns:local="using:DeployZap.App.Views">
+  <StackPanel Spacing="14">
+    <Border Style="{StaticResource CardBorderStyle}">
+      <StackPanel Spacing="12">
+        <Grid ColumnSpacing="10">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="16" /><ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" />
+          </Grid.ColumnDefinitions>
+          <Grid Width="16" Height="16" VerticalAlignment="Center">
+            <Ellipse Width="9" Height="9" Fill="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                     Visibility="{Binding IsDeploying, Converter={StaticResource BoolToVisibility}}" />
+            <Ellipse Width="9" Height="9" Fill="{ThemeResource DzErrorBrush}"
+                     Visibility="{Binding CanRetry, Converter={StaticResource BoolToVisibility}}" />
+            <Ellipse Width="9" Height="9" Fill="{ThemeResource DzOkBrush}"
+                     Visibility="{Binding DeploymentResult, Converter={StaticResource NullToVisibility}}" />
+          </Grid>
+          <TextBlock Grid.Column="1" Text="{Binding DeploymentHeader}" Style="{StaticResource CardTitleStyle}"
+                     VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+          <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+            <TextBlock Text="{Binding ElapsedTime}" Style="{StaticResource MonoTextStyle}"
+                       Foreground="{ThemeResource DzTextSecondaryBrush}" />
+            <TextBlock MinWidth="38" TextAlignment="Right" FontFamily="Consolas" FontSize="12" FontWeight="Bold"
+                       Foreground="{Binding CanRetry, Converter={StaticResource BoolToBrush}, ConverterParameter=DzErrorBrush|AccentTextFillColorPrimaryBrush}">
+              <Run Text="{Binding DeploymentProgressText, Mode=OneWay}" /><Run Text="%" />
+            </TextBlock>
+          </StackPanel>
+          <Button Grid.Column="3" Content="{Binding Text[Cancel]}" Click="Cancel_Click" Style="{StaticResource SecondaryButtonStyle}"
+                  Visibility="{Binding IsDeploying, Converter={StaticResource BoolToVisibility}}"
+                  IsEnabled="{Binding IsCancellingDeployment, Converter={StaticResource InverseBool}}" />
+        </Grid>
+        <ProgressBar Minimum="0" Maximum="100" Value="{Binding DeploymentProgress}" Height="7"
+                     Foreground="{Binding CanRetry, Converter={StaticResource BoolToBrush}, ConverterParameter=DzErrorBrush|AccentTextFillColorPrimaryBrush}" />
+        <Border Visibility="{Binding CanRetry, Converter={StaticResource BoolToVisibility}}" Padding="12" CornerRadius="12"
+                Background="{ThemeResource DzErrorBadgeBrush}" BorderBrush="{ThemeResource DzErrorStrokeBrush}" BorderThickness="1">
+          <StackPanel Spacing="10">
+            <Grid ColumnSpacing="8">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+              <FontIcon Glyph="&#xEA39;" FontSize="14" Foreground="{ThemeResource DzErrorBrush}" VerticalAlignment="Top" Margin="0,2,0,0" />
+              <StackPanel Grid.Column="1" Spacing="4">
+                <TextBlock Text="{Binding DeploymentErrorTitle}" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource DzErrorBrush}" />
+                <TextBlock Text="{Binding DeploymentErrorText}" FontSize="12" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+              </StackPanel>
+            </Grid>
+            <Grid ColumnSpacing="8">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+              <Button Click="ShowLogFromError_Click" Style="{StaticResource SecondaryButtonStyle}" IsEnabled="{Binding HasLogs}">
+                <StackPanel Orientation="Horizontal" Spacing="5"><FontIcon Glyph="&#xE756;" FontSize="11" /><TextBlock Text="{Binding Text[ShowLog]}" /></StackPanel>
+              </Button>
+              <Button Grid.Column="2" Click="Retry_Click" Style="{StaticResource PrimaryButtonStyle}" IsEnabled="{Binding IsCancellingDeployment, Converter={StaticResource InverseBool}}">
+                <StackPanel Orientation="Horizontal" Spacing="6"><FontIcon Glyph="&#xE72C;" FontSize="11" /><TextBlock Text="{Binding Text[Retry]}" /></StackPanel>
+              </Button>
+            </Grid>
+          </StackPanel>
+        </Border>
+      </StackPanel>
+    </Border>
+
+    <Border Style="{StaticResource CardBorderStyle}">
+      <ItemsControl ItemsSource="{Binding Stages}">
+        <ItemsControl.ItemTemplate>
+          <DataTemplate>
+            <Border CornerRadius="12" Padding="8,0" Margin="-8,0"
+                    Background="{Binding Status, Converter={StaticResource StageStatusBackground}}">
+              <Grid ColumnSpacing="12" MinHeight="48">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="24" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                <Grid Width="24">
+                  <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+                  <Rectangle Width="2" MinHeight="9" VerticalAlignment="Stretch"
+                             Fill="{Binding TopConnectorCompleted, Converter={StaticResource BoolToBrush}, ConverterParameter=DzOkConnectorBrush|DzBorderBrush}"
+                             Visibility="{Binding HasTopConnector, Converter={StaticResource BoolToVisibility}}" />
+                  <Grid Grid.Row="1" Width="24" Height="24" Margin="0,2">
+                    <Border CornerRadius="12" BorderBrush="{ThemeResource DzStrongBorderBrush}" BorderThickness="1"
+                            Visibility="{Binding Status, Converter={StaticResource StageStatusVisibility}, ConverterParameter=Pending}">
+                      <TextBlock Text="{Binding Number}" FontFamily="Consolas" FontSize="12" FontWeight="Medium"
+                                 Foreground="{ThemeResource DzTextSecondaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Border>
+                    <Border CornerRadius="12" Background="{ThemeResource DzAccentBadgeBrush}"
+                            Visibility="{Binding Status, Converter={StaticResource StageStatusVisibility}, ConverterParameter=Running}">
+                      <ProgressRing Width="16" Height="16" IsIndeterminate="True" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                                    HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Border>
+                    <Border CornerRadius="12" Background="{ThemeResource DzOkBadgeBrush}" BorderBrush="{ThemeResource DzOkStrokeBrush}" BorderThickness="1"
+                            Visibility="{Binding Status, Converter={StaticResource StageStatusVisibility}, ConverterParameter=Completed}">
+                      <FontIcon Glyph="&#xE73E;" FontSize="11" Foreground="{ThemeResource DzOkBrush}" />
+                    </Border>
+                    <Border CornerRadius="12" Background="{ThemeResource DzErrorBadgeBrush}" BorderBrush="{ThemeResource DzErrorStrokeBrush}" BorderThickness="1"
+                            Visibility="{Binding Status, Converter={StaticResource StageStatusVisibility}, ConverterParameter=Failed}">
+                      <FontIcon Glyph="&#xEA39;" FontSize="11" Foreground="{ThemeResource DzErrorBrush}" />
+                    </Border>
+                  </Grid>
+                  <Rectangle Grid.Row="2" Width="2" MinHeight="9" VerticalAlignment="Stretch"
+                             Fill="{Binding BottomConnectorCompleted, Converter={StaticResource BoolToBrush}, ConverterParameter=DzOkConnectorBrush|DzBorderBrush}"
+                             Visibility="{Binding HasBottomConnector, Converter={StaticResource BoolToVisibility}}" />
+                </Grid>
+                <Grid Grid.Column="1" VerticalAlignment="Center" Margin="0,8">
+                  <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                  </Grid.RowDefinitions>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                  </Grid.ColumnDefinitions>
+                  <TextBlock Text="{Binding Title}" FontSize="13" FontWeight="{Binding Status, Converter={StaticResource StageStatusFontWeight}}"
+                             Foreground="{Binding Status, Converter={StaticResource StageStatusBrush}}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" />
+                  <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="5" Margin="0,3,0,0"
+                              Visibility="{Binding DetailText, Converter={StaticResource StringToVisibility}}">
+                    <FontIcon Glyph="&#xE895;" FontSize="11" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                    <TextBlock Text="{Binding DetailText}" FontSize="12" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                  </StackPanel>
+                </Grid>
+                <TextBlock Grid.Column="2" Text="{Binding DurationText}" FontFamily="Consolas" FontSize="12" FontWeight="Medium"
+                           Foreground="{ThemeResource DzTextSecondaryBrush}" VerticalAlignment="Center" />
+              </Grid>
+            </Border>
+          </DataTemplate>
+        </ItemsControl.ItemTemplate>
+      </ItemsControl>
+    </Border>
+
+    <Border Style="{StaticResource CardBorderStyle}" Padding="0">
+      <StackPanel>
+        <Grid Padding="16,12" ColumnSpacing="8">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+          <Button HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Background="Transparent" BorderThickness="0" Padding="0" Click="ToggleLog_Click">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+              <FontIcon Glyph="&#xE76C;" FontSize="11" Foreground="{ThemeResource DzTextSecondaryBrush}"
+                        Visibility="{Binding ShowTerminalLog, Converter={StaticResource BoolToVisibility}, ConverterParameter=Invert}" />
+              <FontIcon Glyph="&#xE70D;" FontSize="11" Foreground="{ThemeResource DzTextSecondaryBrush}"
+                        Visibility="{Binding ShowTerminalLog, Converter={StaticResource BoolToVisibility}}" />
+              <FontIcon Glyph="&#xE756;" FontSize="12" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+              <TextBlock Text="{Binding Text[DeploymentLog]}" Style="{StaticResource CardTitleStyle}" VerticalAlignment="Center" />
+              <TextBlock FontFamily="Consolas" FontSize="12" Foreground="{ThemeResource DzTextSecondaryBrush}" VerticalAlignment="Center">
+                <Run Text="(" /><Run Text="{Binding Logs.Count}" /><Run Text=")" />
+              </TextBlock>
+            </StackPanel>
+          </Button>
+          <Button Grid.Column="1" Click="SaveLog_Click" Style="{StaticResource SecondaryButtonStyle}" IsEnabled="{Binding HasLogs}">
+            <StackPanel Orientation="Horizontal" Spacing="5"><FontIcon Glyph="&#xE74E;" FontSize="11" /><TextBlock Text="{Binding Text[SaveLog]}" /></StackPanel>
+          </Button>
+          <Button Grid.Column="2" Click="CopyLog_Click" Style="{StaticResource SecondaryButtonStyle}" IsEnabled="{Binding HasLogs}">
+            <StackPanel Orientation="Horizontal" Spacing="5"><FontIcon Glyph="&#xE8C8;" FontSize="11" /><TextBlock Text="{Binding Text[CopyLog]}" /></StackPanel>
+          </Button>
+        </Grid>
+        <Grid Visibility="{Binding ShowTerminalLog, Converter={StaticResource BoolToVisibility}}">
+          <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="220" /></Grid.RowDefinitions>
+          <Rectangle Height="1" Fill="{ThemeResource DzBorderBrush}" />
+          <Border Grid.Row="1" Background="{ThemeResource DzTerminalBrush}" CornerRadius="0,0,18,18">
+            <ScrollViewer x:Name="LogScroller" Padding="16" VerticalScrollBarVisibility="Auto">
+              <ItemsControl x:Name="LogItems" ItemsSource="{Binding Logs}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <Grid ColumnSpacing="8" Margin="0,1">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="58" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                      <TextBlock Text="{Binding Timestamp}" FontFamily="Consolas" FontSize="12" Foreground="#FFA8B6CC" />
+                      <TextBlock Grid.Column="1" Text="{Binding Text}" FontFamily="Consolas" FontSize="12"
+                                 Foreground="{Binding Level, Converter={StaticResource LogLevelBrush}}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                    </Grid>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </ScrollViewer>
+          </Border>
+        </Grid>
+      </StackPanel>
+    </Border>
+  </StackPanel>
+</local:WizardPage>

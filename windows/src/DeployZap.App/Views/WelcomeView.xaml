@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<local:WizardPage x:Class="DeployZap.App.Views.WelcomeView"
+                  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                  xmlns:local="using:DeployZap.App.Views">
+  <StackPanel Spacing="14">
+    <Border Style="{StaticResource CardBorderStyle}">
+      <Grid ColumnSpacing="12">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+        <Ellipse Width="8" Height="8" Fill="{ThemeResource DzOkBrush}" VerticalAlignment="Center" />
+        <TextBlock Grid.Column="1" Text="{Binding Text[WelcomeRequirements]}" FontSize="13" TextWrapping="Wrap" VerticalAlignment="Center" />
+        <Border Grid.Column="2" Style="{StaticResource BadgeBorderStyle}" Background="{ThemeResource DzAccentBadgeBrush}" VerticalAlignment="Center" BorderBrush="{ThemeResource DzAccentStrokeBrush}">
+          <TextBlock FontFamily="Consolas" FontSize="12" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}">
+            <Run Text="AWG " /><Run Text="{Binding DisplayedAWGProtocolVersion}" />
+          </TextBlock>
+        </Border>
+      </Grid>
+    </Border>
+
+    <Grid ColumnSpacing="12" RowSpacing="12">
+      <Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition /></Grid.ColumnDefinitions>
+      <Grid.RowDefinitions><RowDefinition /><RowDefinition /></Grid.RowDefinitions>
+      <Border Grid.Row="0" Grid.Column="0" Style="{StaticResource CardBorderStyle}">
+        <StackPanel Spacing="9">
+          <StackPanel Orientation="Horizontal" Spacing="10">
+            <Border Width="30" Height="30" CornerRadius="8" Background="{ThemeResource DzAccentBadgeBrush}" VerticalAlignment="Center">
+              <FontIcon Glyph="&#xE72E;" FontSize="13" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+            </Border>
+            <TextBlock Text="{Binding Text[WelcomeCard1Title]}" Style="{StaticResource CardTitleStyle}" TextWrapping="Wrap" VerticalAlignment="Center" />
+          </StackPanel>
+          <TextBlock Text="{Binding Text[WelcomeCard1Desc]}" Style="{StaticResource CaptionTextStyle}" />
+        </StackPanel>
+      </Border>
+      <Border Grid.Row="0" Grid.Column="1" Style="{StaticResource CardBorderStyle}">
+        <StackPanel Spacing="9">
+          <StackPanel Orientation="Horizontal" Spacing="10">
+            <Border Width="30" Height="30" CornerRadius="8" Background="{ThemeResource DzAccentBadgeBrush}" VerticalAlignment="Center">
+              <FontIcon Glyph="&#xE945;" FontSize="13" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+            </Border>
+            <TextBlock Text="{Binding Text[WelcomeCard2Title]}" Style="{StaticResource CardTitleStyle}" TextWrapping="Wrap" VerticalAlignment="Center" />
+          </StackPanel>
+          <TextBlock Style="{StaticResource CaptionTextStyle}">
+            <Run Text="{Binding Text[WelcomeCard2Prefix]}" /><Hyperlink NavigateUri="https://bivlked.github.io/amneziawg-installer/"><Run Text="{Binding Text[WelcomeCard2Link]}" /></Hyperlink><Run Text="{Binding Text[WelcomeCard2Suffix]}" />
+          </TextBlock>
+        </StackPanel>
+      </Border>
+      <Border Grid.Row="1" Grid.Column="0" Style="{StaticResource CardBorderStyle}">
+        <StackPanel Spacing="9">
+          <StackPanel Orientation="Horizontal" Spacing="10">
+            <Border Width="30" Height="30" CornerRadius="8" Background="{ThemeResource DzOkBadgeBrush}" VerticalAlignment="Center">
+              <FontIcon Glyph="&#xE701;" FontSize="13" Foreground="{ThemeResource DzOkBrush}" />
+            </Border>
+            <TextBlock Text="{Binding Text[WelcomeCard3Title]}" Style="{StaticResource CardTitleStyle}" TextWrapping="Wrap" VerticalAlignment="Center" />
+          </StackPanel>
+          <TextBlock Text="{Binding Text[WelcomeCard3Desc]}" Style="{StaticResource CaptionTextStyle}" />
+        </StackPanel>
+      </Border>
+      <Border Grid.Row="1" Grid.Column="1" Style="{StaticResource CardBorderStyle}">
+        <StackPanel Spacing="9">
+          <StackPanel Orientation="Horizontal" Spacing="10">
+            <Border Width="30" Height="30" CornerRadius="8" Background="{ThemeResource DzAccentBadgeBrush}" VerticalAlignment="Center">
+              <FontIcon Glyph="&#xE8FD;" FontSize="13" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+            </Border>
+            <TextBlock Text="{Binding Text[WelcomeCard4Title]}" Style="{StaticResource CardTitleStyle}" TextWrapping="Wrap" VerticalAlignment="Center" />
+          </StackPanel>
+          <TextBlock Text="{Binding Text[WelcomeCard4Desc]}" Style="{StaticResource CaptionTextStyle}" />
+        </StackPanel>
+      </Border>
+    </Grid>
+  </StackPanel>
+</local:WizardPage>
