@@ -12,6 +12,10 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>DeployZap</AssemblyName>
     <RootNamespace>DeployZap.App</RootNamespace>
+    <!-- Unpackaged single-file WinUI resolves resources.pri, not {exe}.pri.
+         A renamed download (DeployZap-v1.0.1-windows-x64.exe) otherwise crashes at startup.
+         https://github.com/microsoft/WindowsAppSDK/issues/6248 -->
+    <ProjectPriFileName Condition="'$(PublishSingleFile)' == 'true'">resources.pri</ProjectPriFileName>
     <ApplicationIcon>Assets/App.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
