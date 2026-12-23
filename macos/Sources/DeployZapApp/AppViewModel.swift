@@ -345,11 +345,27 @@ public final class AppViewModel {
         NSApp.keyWindow?.makeFirstResponder(nil)
     }
 
+    public static func formatAppVersion(infoDictionary: [String: Any]?) -> String {
+        let short = (infoDictionary?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let build = (infoDictionary?["CFBundleVersion"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !short.isEmpty && !build.isEmpty {
+            return "DeployZap \(short) (\(build))"
+        }
+        if !short.isEmpty {
+            return "DeployZap \(short)"
+        }
+        return "DeployZap dev"
+    }
+
     private func buildSessionLogHeader() -> String {
         let iso = ISO8601DateFormatter().string(from: Date())
+        let appVersion = Self.formatAppVersion(infoDictionary: Bundle.main.infoDictionary)
         return [
             "============================================================",
             "DeployZap — Deployment Log",
+            "App:       \(appVersion)",
             "Date:      \(iso)",
             "Host:      \(config.trimmedHost)",
             "SSH Port:  \(config.targetSSHPortNumber.map(String.init) ?? config.currentSSHPort)",
@@ -410,6 +426,7 @@ public final class AppViewModel {
         hasReportedLogWriteWarning = false
         let host = config.trimmedHost
         let header = buildSessionLogHeader()
+        let appVersion = Self.formatAppVersion(infoDictionary: Bundle.main.infoDictionary)
         let existingURL = currentSessionLogPath.map { URL(fileURLWithPath: $0) }
         let stageNumber = stage.rawValue + 1
         let previous = sessionLogQueueTask
@@ -419,7 +436,8 @@ public final class AppViewModel {
                 existingFileURL: existingURL,
                 host: host,
                 stageNumber: stageNumber,
-                headerText: header
+                headerText: header,
+                appVersion: appVersion
             )
             let writeWarning = await sessionLogWriter.lastWriteError
             await MainActor.run {
@@ -630,6 +648,15 @@ public final class AppViewModel {
                         return
                     }
                     let scriptVersion = HardeningScripts.parseInstallerScriptVersion(dlRes.stdout)
+                    if let versionError = HardeningScripts.validateInstallerMinimumVersion(
+                        trustedComment: trustedComment,
+                        fallbackScriptVersion: scriptVersion
+                    ) {
+                        _ = try? await self.sshService.run(credentials: creds, command: "rm -f /root/deployzap/install_amneziawg.sh.pending /root/deployzap/install_amneziawg.sh.minisig")
+                        self.cleanupError = versionError
+                        self.isCleaningServer = false
+                        return
+                    }
                     let verifyLine = "[DeployZap] " + L10n(self.language).logText(.installerSignatureVerified(
                         trustedComment: trustedComment,
                         scriptVersion: scriptVersion,
@@ -640,21 +667,14 @@ public final class AppViewModel {
                     if self.cleanupLogs.count > 200 {
                         self.cleanupLogs.removeFirst(self.cleanupLogs.count - 200)
                     }
-                    let promoteRes = try await self.sshService.run(
-                        credentials: creds,
-                        command: "set -euo pipefail; mv /root/deployzap/install_amneziawg.sh.pending /root/deployzap/install_amneziawg.sh; chmod +x /root/deployzap/install_amneziawg.sh"
-                    )
-                    guard promoteRes.exitCode == 0 else {
-                        self.cleanupError = UserFacingError.classifySSHStderr(promoteRes.stderr, exitCode: promoteRes.exitCode, host: creds.host, port: creds.port)
-                        self.isCleaningServer = false
-                        return
-                    }
-                    scriptToRun = HardeningScripts.buildBivlkedUninstallScript()
+                    scriptToRun = HardeningScripts.buildBivlkedUninstallScript(promotePendingFirst: true)
                 } else {
                     scriptToRun = thirdPartyScript
                 }
 
+                let cleanupLogFilter = BundleLogFilter()
                 let res = try await self.sshService.run(credentials: creds, command: scriptToRun, connectTimeoutSeconds: 20) { [weak self] line in
+                    guard cleanupLogFilter.shouldEmit(line) else { return }
                     Task { @MainActor in
                         guard let self else { return }
                         self.fullCleanupLogLines.append(line)

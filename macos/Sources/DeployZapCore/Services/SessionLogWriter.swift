@@ -142,7 +142,8 @@ public actor SessionLogWriter {
         existingFileURL: URL?,
         host: String,
         stageNumber: Int,
-        headerText: String? = nil
+        headerText: String? = nil,
+        appVersion: String? = nil
     ) -> URL? {
         close()
         lastWriteError = nil
@@ -152,7 +153,13 @@ public actor SessionLogWriter {
                 let handle = try FileHandle(forWritingTo: existingFileURL)
                 try handle.seekToEnd()
                 let stamp = fileTimestampFormatter.string(from: Date())
-                let marker = "\n=== Resuming Deployment from Stage \(stageNumber) (\(stamp)) ===\n"
+                let versionSuffix: String
+                if let trimmed = appVersion?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                    versionSuffix = ", \(trimmed)"
+                } else {
+                    versionSuffix = ""
+                }
+                let marker = "\n=== Resuming Deployment from Stage \(stageNumber) (\(stamp)\(versionSuffix)) ===\n"
                 try handle.write(contentsOf: Data(marker.utf8))
                 currentFileHandle = handle
                 return existingFileURL

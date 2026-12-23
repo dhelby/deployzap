@@ -183,7 +183,7 @@ public actor SSHService: SSHTransport {
         if includeKeepAlive {
             args.append(contentsOf: [
                 "-o", "ServerAliveInterval=15",
-                "-o", "ServerAliveCountMax=3"
+                "-o", "ServerAliveCountMax=6"
             ])
         }
         args.append(contentsOf: [

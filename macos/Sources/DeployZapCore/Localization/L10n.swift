@@ -1267,6 +1267,10 @@ public struct L10n: Sendable {
             return isRU
                 ? "Пропуск этапа 1 и перезагрузки #1 (состояние установки: \(setupState))"
                 : "Skipping pass 1 and reboot #1 (setup state: \(setupState))"
+        case .resumingPendingReboot(let rebootNumber):
+            return isRU
+                ? "Шаг \(rebootNumber) уже завершён на сервере — выполняем отложенную перезагрузку #\(rebootNumber)..."
+                : "Pass \(rebootNumber) already completed on server — triggering pending reboot #\(rebootNumber)..."
         case .downloadingInstaller:
             return isRU ? "Загрузка установщика AmneziaWG..." : "Downloading AmneziaWG installer..."
         case .installerSignatureVerified(let comment, let scriptVersion, let blake2b512Hex):

@@ -174,6 +174,7 @@ public enum LogMessage: Equatable, Sendable {
     case reconnectedSSHPort(port: Int)
     case sshPortUnchanged(port: Int)
     case skippingReboot1(setupState: Int)
+    case resumingPendingReboot(rebootNumber: Int)
     case downloadingInstaller
     case installerSignatureVerified(trustedComment: String, scriptVersion: String? = nil, blake2b512Hex: String? = nil)
     case preparingAptSources

@@ -722,6 +722,8 @@ public enum HardeningScripts {
         return nil
     }
 
+    public static let minimumInstallerVersion: (major: Int, minor: Int, patch: Int) = (6, 3, 11)
+
     public static func isInstallerVersionAtLeast(
         _ version: (major: Int, minor: Int, patch: Int),
         minimum: (major: Int, minor: Int, patch: Int)
@@ -731,12 +733,33 @@ public enum HardeningScripts {
         return version.patch >= minimum.patch
     }
 
+    /// Validates that the Minisign-authenticated trusted comment carries a semantic version
+    /// at or above `minimum`. Returns `nil` when valid, or `.installerUnsupportedVersion`.
+    public static func validateInstallerMinimumVersion(
+        trustedComment: String,
+        fallbackScriptVersion: String?,
+        minimum: (major: Int, minor: Int, patch: Int) = minimumInstallerVersion
+    ) -> UserFacingError? {
+        guard let parsedVer = parseInstallerTrustedCommentVersion(trustedComment),
+              isInstallerVersionAtLeast(parsedVer, minimum: minimum) else {
+            let reported = parseInstallerTrustedCommentVersion(trustedComment)
+                .map { "\($0.major).\($0.minor).\($0.patch)" } ?? fallbackScriptVersion
+            return .installerUnsupportedVersion(version: reported)
+        }
+        return nil
+    }
+
     /// Runs official `bivlked/amneziawg-installer --uninstall --yes` after creating and verifying
     /// a mandatory DeployZap backup archive as defense-in-depth (since `v6.3.13`, upstream
     /// `--uninstall --yes` also aborts with exit code 1 if its own backup fails).
-    public static func buildBivlkedUninstallScript() -> String {
-        """
+    public static func buildBivlkedUninstallScript(promotePendingFirst: Bool = false) -> String {
+        let promoteLines = promotePendingFirst ? """
+        mv /root/deployzap/install_amneziawg.sh.pending /root/deployzap/install_amneziawg.sh
+        chmod +x /root/deployzap/install_amneziawg.sh
+        """ : ""
+        return """
         set -euo pipefail
+        \(promoteLines)
         SCRIPT="/root/deployzap/install_amneziawg.sh"
         test -x "$SCRIPT"
 
@@ -1195,17 +1218,24 @@ public enum HardeningScripts {
         refreshLists: Bool,
         repairDpkgState: Bool = false,
         prewarmAmneziaPackages: Bool = false,
-        upgradeAptSafely: Bool = false
+        upgradeAptSafely: Bool = false,
+        promotePendingInstaller: Bool = false
     ) -> String {
         var lines: [String] = [
-            "set -euo pipefail",
+            "set -euo pipefail"
+        ]
+        if promotePendingInstaller {
+            lines.append("mv /root/deployzap/install_amneziawg.sh.pending /root/deployzap/install_amneziawg.sh")
+            lines.append("chmod +x /root/deployzap/install_amneziawg.sh")
+        }
+        lines.append(contentsOf: [
             "export DEBIAN_FRONTEND=noninteractive",
             "mkdir -p /etc/apt/apt.conf.d",
             aptPatchCheckShellFunctions,
             // Write Acquire::Retries "0" + ForceIPv4 BEFORE any apt-get call so failures never remove protection.
             "dz_write_apt_resilience_dropin",
             "test -s /etc/apt/apt.conf.d/99-deployzap-resilience.conf && grep -q 'Acquire::Retries \"0\";' /etc/apt/apt.conf.d/99-deployzap-resilience.conf"
-        ]
+        ])
 
         if upgradeAptSafely {
             // CVE-2026-109518: upgrade `apt` itself with retries explicitly disabled while keeping
@@ -1350,6 +1380,23 @@ public enum HardeningScripts {
             "fi"
         ])
         return lines.joined(separator: "\n")
+    }
+
+    /// Checks whether the base installer or dpkg/apt is still running on the VPS before
+    /// triggering an automatic pending reboot on stage resume.
+    public static func buildInstallerBusyCheckScript() -> String {
+        """
+        set -euo pipefail
+        BUSY=0
+        if pgrep -f 'install_amneziawg\\.sh' >/dev/null 2>&1; then BUSY=1; fi
+        if pgrep -x dpkg >/dev/null 2>&1 || pgrep -x apt-get >/dev/null 2>&1; then BUSY=1; fi
+        if command -v fuser >/dev/null 2>&1; then
+          if fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || fuser /var/lib/dpkg/lock >/dev/null 2>&1; then
+            BUSY=1
+          fi
+        fi
+        echo "DZ_INSTALLER_BUSY=${BUSY}"
+        """
     }
 
     /// Triggers a controlled server reboot after `install_amneziawg.sh --yes --no-reboot` exits with code 75.

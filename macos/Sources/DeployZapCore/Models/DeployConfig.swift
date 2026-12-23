@@ -126,12 +126,26 @@ public struct DeployConfig: Sendable, Equatable, Codable {
 
     // MARK: - Validation per Step
 
+    /// Rejects empty values, leading `-`, `:`, whitespace, newlines, and ASCII control characters
+    /// so `sshUser` is safe both as an OpenSSH login name and before `:` in `chpasswd` stdin,
+    /// while still permitting non-`root` UID-0 accounts.
+    public static func isValidSSHUser(_ raw: String) -> Bool {
+        if raw.contains(where: \.isNewline) {
+            return false
+        }
+        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+        guard !trimmed.isEmpty, trimmed.count <= 64, !trimmed.hasPrefix("-") else {
+            return false
+        }
+        return trimmed.unicodeScalars.allSatisfy { scalar in
+            scalar.value > 0x20 && scalar.value < 0x7F && scalar != ":"
+        }
+    }
+
     public var isStep1Valid: Bool {
-        let user = sshUser.trimmingCharacters(in: .whitespacesAndNewlines)
         return !trimmedHost.isEmpty &&
         !trimmedHost.hasPrefix("-") &&
-        !user.isEmpty &&
-        !user.hasPrefix("-") &&
+        Self.isValidSSHUser(sshUser) &&
         !currentPassword.isEmpty &&
         Self.isASCIIPassword(currentPassword) &&
         initialSSHPortNumber != nil

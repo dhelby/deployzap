@@ -11363,4 +11363,340 @@ struct SecurityAndRecoveryTests {
         #expect(ufwMidSweepFail.exitCode != 0)
         #expect(ufwMidSweepFail.stderr.contains("DZ_UFW_STATUS_READ_FAILED=1"))
     }
+
+    // MARK: - v1.0.2 Live-Run Reliability & Grok P2 Closures
+
+    @Test("v1.0.2 P1 #1: Clean preflight + Stage 3 stays under UFW limit and retries Connection refused across download, aptPrepare, installer, and reboot")
+    func v102Stage3UFWLimitBatchingAndConnectionRefusedRetry() async throws {
+        #expect(OrchestratorTiming.production.rateLimitRefusedWaitSeconds == 35)
+        #expect(fastTiming.rateLimitRefusedWaitSeconds == 0)
+
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.102"
+        cfg.currentSSHPort = "226"
+        cfg.changeSSHPort = false
+        cfg.changeRootPassword = false
+        cfg.currentPassword = "Pass123!"
+
+        actor RefusedTracker {
+            var dlAttempts = 0
+            var aptAttempts = 0
+            var installAttempts = 0
+            var rebootAttempts = 0
+            var rebootTriggered = false
+
+            func nextDL() -> Int { dlAttempts += 1; return dlAttempts }
+            func nextApt() -> Int { aptAttempts += 1; return aptAttempts }
+            func nextInstall() -> Int { installAttempts += 1; return installAttempts }
+            func nextReboot() -> Int { rebootAttempts += 1; return rebootAttempts }
+            func markRebootTriggered() { rebootTriggered = true }
+            func didReboot() -> Bool { rebootTriggered }
+        }
+        let tracker = RefusedTracker()
+
+        let mock = MockSSHTransport(
+            inspection: ServerInspection(
+                osID: "ubuntu",
+                osVersion: "26.04",
+                osPrettyName: "Ubuntu 26.04.1 LTS",
+                kernel: "7.0.0-48-generic",
+                arch: "x86_64",
+                clientPublicIPv4: "198.51.100.5",
+                isRootUser: true,
+                existingInstallation: .clean
+            ),
+            pinnedInitial: [("203.0.113.102", 226)]
+        ) { _, cmd, _, _ in
+            if cmd.contains("DZ_INSTALLER_B2SUM") {
+                if await tracker.nextDL() == 1 {
+                    return SSHCommandResult(exitCode: 255, stdout: "", stderr: "ssh: connect to host 203.0.113.102 port 226: Connection refused")
+                }
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: "SCRIPT_VERSION=\"6.8.0\"\nDZ_INSTALLER_B2SUM=\(realBivlkedV637Blake2bHex)\n===DZ_MINISIG_BEGIN===\n\(realBivlkedV637Minisig)\n===DZ_MINISIG_END===\n",
+                    stderr: ""
+                )
+            }
+            if cmd.contains("99-deployzap-resilience.conf") && cmd.contains("mv /root/deployzap/install_amneziawg.sh.pending") {
+                if await tracker.nextApt() == 1 {
+                    return SSHCommandResult(exitCode: 255, stdout: "", stderr: "ssh: connect to host 203.0.113.102 port 226: Connection refused")
+                }
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_PATCHED=1\nDZ_APT_READY=1\n", stderr: "")
+            }
+            if cmd == "cat /proc/sys/kernel/random/boot_id" {
+                let rebooted = await tracker.didReboot()
+                let boot = rebooted ? "00000000-0000-4000-8000-000000000202" : "00000000-0000-4000-8000-000000000201"
+                return SSHCommandResult(exitCode: 0, stdout: "\(boot)\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_SAVED=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_SAVED=1\n", stderr: "")
+            }
+            if cmd.contains("bash /root/deployzap/install_amneziawg.sh ") {
+                let n = await tracker.nextInstall()
+                if n == 1 {
+                    return SSHCommandResult(exitCode: 255, stdout: "", stderr: "ssh: connect to host 203.0.113.102 port 226: Connection refused")
+                }
+                if cmd.contains("--protocol=") {
+                    return SSHCommandResult(exitCode: 75, stdout: "INFO: Состояние: следующий шаг - 2\n", stderr: "")
+                }
+                return SSHCommandResult(exitCode: 1, stdout: "", stderr: "stop-at-stage-4")
+            }
+            if cmd.contains("DZ_REBOOT_TRIGGERED=1") {
+                if await tracker.nextReboot() == 1 {
+                    return SSHCommandResult(exitCode: 255, stdout: "", stderr: "ssh: connect to host 203.0.113.102 port 226: Connection refused")
+                }
+                await tracker.markRebootTriggered()
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_REBOOT_TRIGGERED=1\n", stderr: "")
+            }
+            if cmd.contains("cat /root/awg/setup_state") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=2\n", stderr: "")
+            }
+            if cmd.contains("DZ_APT_READY=1") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        do {
+            _ = try await DeploymentOrchestrator(
+                ssh: mock,
+                timing: fastTiming,
+                minimumInstallerVersion: nil
+            ).run(
+                config: cfg,
+                currentLanguage: { .en },
+                startFromStage: .preflight,
+                callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected controlled stop at Stage 4")
+        } catch let err as DeploymentError {
+            if case .remoteStepFailed(let stage, _) = err {
+                #expect(stage == .baseStep2Reboot2)
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+
+        let calls = await mock.calls
+        // Preflight confirmed clean -> redundant Stage 3 setup_state & completed-install probes were skipped before download
+        let firstDownloadIdx = calls.firstIndex { $0.command.contains("DZ_INSTALLER_B2SUM") }
+        #expect(firstDownloadIdx == 0, "Expected downloadScript to be first SSH run call after clean preflight")
+        // Promote was combined with APT prepare (no standalone mv-only call)
+        #expect(!calls.contains { $0.command == "set -euo pipefail; mv /root/deployzap/install_amneziawg.sh.pending /root/deployzap/install_amneziawg.sh; chmod +x /root/deployzap/install_amneziawg.sh" })
+        #expect(await tracker.dlAttempts == 2)
+        #expect(await tracker.aptAttempts == 2)
+        #expect(await tracker.installAttempts >= 2)
+        #expect(await tracker.rebootAttempts == 2)
+    }
+
+    @Test("v1.0.2 P1 #2: Stage 3 & Stage 4 auto-trigger pending reboot when idle (DZ_INSTALLER_BUSY=0), fail closed when busy, and SSH keepalive uses 6 retries")
+    func v102AutoPendingRebootRecoveryAndKeepAlive() async throws {
+        // SSH keepalive raised to ServerAliveCountMax=6 (90s)
+        let creds = SSHCredentials(host: "203.0.113.102", port: 226, username: "root", password: "Pass123!")
+        let sshArgs = SSHService.buildSSHArguments(
+            credentials: creds,
+            knownHostsPath: "/tmp/known_hosts",
+            connectTimeoutSeconds: 15,
+            hostKeyPolicy: .strict,
+            includeKeepAlive: true,
+            remoteCommand: "echo ok"
+        )
+        #expect(sshArgs.contains("ServerAliveInterval=15"))
+        #expect(sshArgs.contains("ServerAliveCountMax=6"))
+
+        var cfg = DeployConfig()
+        cfg.host = "203.0.113.102"
+        cfg.currentSSHPort = "226"
+        cfg.changeSSHPort = false
+        cfg.changeRootPassword = false
+        cfg.currentPassword = "Pass123!"
+
+        // Case A: Stage 4 resume with setup_state=3, boot_id unchanged, DZ_INSTALLER_BUSY=0 -> triggers Reboot #2 and advances to Stage 5
+        actor RebootRecoveryState {
+            var rebooted = false
+            var rebootCalls = 0
+            func trigger() { rebooted = true; rebootCalls += 1 }
+            func isRebooted() -> Bool { rebooted }
+        }
+        let recoveryState = RebootRecoveryState()
+        let recoveryMock = MockSSHTransport(pinnedInitial: [("203.0.113.102", 226)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=3\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_BOOT=") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000301\n", stderr: "")
+            }
+            if cmd == "cat /proc/sys/kernel/random/boot_id" {
+                let boot = await recoveryState.isRebooted()
+                    ? "00000000-0000-4000-8000-000000000302"
+                    : "00000000-0000-4000-8000-000000000301"
+                return SSHCommandResult(exitCode: 0, stdout: "\(boot)\n", stderr: "")
+            }
+            if cmd.contains("DZ_INSTALLER_BUSY=") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_INSTALLER_BUSY=0\n", stderr: "")
+            }
+            if cmd.contains("DZ_REBOOT_TRIGGERED=1") {
+                await recoveryState.trigger()
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_REBOOT_TRIGGERED=1\n", stderr: "")
+            }
+            if cmd.contains("bash /root/deployzap/install_amneziawg.sh ") {
+                return SSHCommandResult(exitCode: 1, stdout: "", stderr: "stop-at-stage-5")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "DZ_APT_READY=1\n", stderr: "")
+        }
+
+        do {
+            _ = try await DeploymentOrchestrator(ssh: recoveryMock, timing: fastTiming).run(
+                config: cfg,
+                currentLanguage: { .ru },
+                startFromStage: .baseStep2Reboot2,
+                callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected controlled stop at Stage 5 after automatic Reboot #2")
+        } catch let err as DeploymentError {
+            if case .remoteStepFailed(let stage, _) = err {
+                #expect(stage == .baseFinalize)
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+        #expect(await recoveryState.rebootCalls == 1)
+
+        // Case B: Stage 4 resume when installer/dpkg is still running (DZ_INSTALLER_BUSY=1) -> refuses to reboot & throws rebootRequiredBeforeResume(2)
+        let busyMock = MockSSHTransport(pinnedInitial: [("203.0.113.102", 226)]) { _, cmd, _, _ in
+            if cmd.contains("cat /root/awg/setup_state") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_SETUP_STATE=3\n", stderr: "")
+            }
+            if cmd.contains("DZ_PENDING_REBOOT_BOOT=") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_PENDING_REBOOT_BOOT=00000000-0000-4000-8000-000000000301\n", stderr: "")
+            }
+            if cmd == "cat /proc/sys/kernel/random/boot_id" {
+                return SSHCommandResult(exitCode: 0, stdout: "00000000-0000-4000-8000-000000000301\n", stderr: "")
+            }
+            if cmd.contains("DZ_INSTALLER_BUSY=") {
+                return SSHCommandResult(exitCode: 0, stdout: "DZ_INSTALLER_BUSY=1\n", stderr: "")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        do {
+            _ = try await DeploymentOrchestrator(ssh: busyMock, timing: fastTiming).run(
+                config: cfg,
+                currentLanguage: { .en },
+                startFromStage: .baseStep2Reboot2,
+                callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected rebootRequiredBeforeResume(2) when installer is busy")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .rebootRequiredBeforeResume(rebootNumber: 2))
+        }
+        #expect(!(await busyMock.calls.contains { $0.command.contains("DZ_REBOOT_TRIGGERED=1") }))
+    }
+
+    @Test("v1.0.2 P2 #1-#4: sshUser/chpasswd validation, resume log version, cleanup min version & BundleLogFilter")
+    func v102GrokP2SecurityAndLoggingClosures() async throws {
+        // P2 #1: DeployConfig.isValidSSHUser + Core chpasswd boundary
+        #expect(DeployConfig.isValidSSHUser("root"))
+        #expect(DeployConfig.isValidSSHUser("admin_0"))
+        #expect(!DeployConfig.isValidSSHUser(""))
+        #expect(!DeployConfig.isValidSSHUser("-root"))
+        #expect(!DeployConfig.isValidSSHUser("root:evil"))
+        #expect(!DeployConfig.isValidSSHUser("root\nadmin:pass"))
+        #expect(!DeployConfig.isValidSSHUser("root\r"))
+        #expect(!DeployConfig.isValidSSHUser("root\u{07}"))
+        #expect(!DeployConfig.isValidSSHUser("root user"))
+
+        var badUserCfg = DeployConfig()
+        badUserCfg.host = "203.0.113.102"
+        badUserCfg.sshUser = "root:injected"
+        badUserCfg.currentSSHPort = "22"
+        badUserCfg.currentPassword = "Pass123!"
+        #expect(!badUserCfg.isStep1Valid)
+
+        let noopMock = MockSSHTransport(pinnedInitial: [("203.0.113.102", 22)]) { _, _, _, _ in
+            SSHCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        do {
+            _ = try await DeploymentOrchestrator(ssh: noopMock, timing: fastTiming).run(
+                config: badUserCfg,
+                currentLanguage: { .en },
+                startFromStage: .hardening,
+                callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected invalidConfiguration for sshUser containing colon")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .invalidConfiguration)
+        }
+        #expect((await noopMock.calls).isEmpty)
+
+        // Direct Core call with non-ASCII / too-short newRootPassword must fail before chpasswd
+        var badPassCfg = DeployConfig()
+        badPassCfg.host = "203.0.113.102"
+        badPassCfg.sshUser = "root"
+        badPassCfg.currentSSHPort = "22"
+        badPassCfg.currentPassword = "Pass123!"
+        badPassCfg.changeRootPassword = true
+        badPassCfg.newRootPassword = "пароль12345"
+        badPassCfg.changeSSHPort = false
+        do {
+            _ = try await DeploymentOrchestrator(ssh: noopMock, timing: fastTiming).run(
+                config: badPassCfg,
+                currentLanguage: { .en },
+                startFromStage: .hardening,
+                callbacks: makeNoopCallbacks()
+            )
+            Issue.record("Expected invalidConfiguration for non-ASCII newRootPassword at chpasswd boundary")
+        } catch let err as DeploymentError {
+            #expect(err.userFacingError == .invalidConfiguration)
+        }
+        #expect(!(await noopMock.calls.contains { $0.command == "chpasswd" }))
+
+        // P2 #2: SessionLogWriter.resumeSession writes appVersion into resume marker
+        let logDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeployZapResumeVer-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: logDir) }
+        let writer = SessionLogWriter(logsDirectory: logDir)
+        let startedURL = await writer.startSession(
+            host: "203.0.113.102",
+            headerText: "DeployZap — Deployment Log\nApp:       DeployZap 1.0.2 (20261223233000)\n"
+        )
+        #expect(startedURL != nil)
+        let resumedURL = await writer.resumeSession(
+            existingFileURL: startedURL,
+            host: "203.0.113.102",
+            stageNumber: 4,
+            appVersion: "DeployZap 1.0.2 (20261223233000)"
+        )
+        await writer.close()
+        #expect(resumedURL == startedURL)
+        let logBody = try String(contentsOf: try #require(startedURL), encoding: .utf8)
+        #expect(logBody.contains("App:       DeployZap 1.0.2 (20261223233000)"))
+        #expect(logBody.contains("=== Resuming Deployment from Stage 4 ("))
+        #expect(logBody.contains("DeployZap 1.0.2 (20261223233000)) ==="))
+
+        // P2 #3: Shared minimum version validator + combined promote in cleanup script
+        #expect(HardeningScripts.validateInstallerMinimumVersion(
+            trustedComment: "amneziawg-installer v6.3.7 install_amneziawg.sh",
+            fallbackScriptVersion: "6.3.7"
+        ) == .installerUnsupportedVersion(version: "6.3.7"))
+        #expect(HardeningScripts.validateInstallerMinimumVersion(
+            trustedComment: "amneziawg-installer v6.3.11 install_amneziawg.sh",
+            fallbackScriptVersion: "6.3.11"
+        ) == nil)
+        #expect(HardeningScripts.validateInstallerMinimumVersion(
+            trustedComment: "amneziawg-installer v6.8.0 install_amneziawg.sh",
+            fallbackScriptVersion: "6.8.0"
+        ) == nil)
+        let uninstallWithPromote = HardeningScripts.buildBivlkedUninstallScript(promotePendingFirst: true)
+        #expect(uninstallWithPromote.contains("mv /root/deployzap/install_amneziawg.sh.pending /root/deployzap/install_amneziawg.sh"))
+        #expect(uninstallWithPromote.contains("chmod +x /root/deployzap/install_amneziawg.sh"))
+
+        // P2 #4: Public BundleLogFilter preserves uninstall/backup lines and strips bundle payloads
+        let filter = BundleLogFilter()
+        #expect(filter.shouldEmit("[DeployZap] Verified backup saved: /root/awg_bivlked_backup.tar.gz"))
+        #expect(!filter.shouldEmit("DZ_CLIENT_STATUS:alpha:1:1:1:1"))
+        #expect(filter.shouldEmit("ERROR: something failed"))
+        #expect(!filter.shouldEmit("===DZ_BUNDLE_START==="))
+        #expect(!filter.shouldEmit("PrivateKey = SECRET"))
+    }
 }
